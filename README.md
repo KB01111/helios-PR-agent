@@ -123,7 +123,9 @@ private repos, the GitHub token needs `repo` scope.
   repository's manual run receipt. The dashboard's Dokploy and Cloudflare Access
   credentials stay on the Worker.
   The queue response includes a `run_id`. Read `/api/runs/{run_id}` on the
-  dashboard for status, coverage and publication results.
+  dashboard for status, coverage and publication results. On GitHub, later
+  pushes update the same review history comment with the new commit and scope.
+  An incremental request for an already-reviewed commit returns without adding a comment.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking
