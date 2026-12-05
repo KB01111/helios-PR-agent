@@ -16,7 +16,7 @@ import {
 } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
-import { DEFAULT_DESIGN_SETTINGS, DesignSettingsFields } from "@/components/design-settings";
+import { DEFAULT_DESIGN_SETTINGS, DesignSettingsFields, normalizeMaxScreenshots } from "@/components/design-settings";
 import {
   Badge,
   Button,
@@ -476,6 +476,7 @@ function AgentEditor({
     if (isDesign) {
       body.design = {
         ...design,
+        max_screenshots: normalizeMaxScreenshots(design.max_screenshots),
         routes: design.routes.map((route) => route.trim()).filter(Boolean),
         ui_globs: design.ui_globs.map((glob) => glob.trim()).filter(Boolean),
         preview_url: design.preview_url.trim() || DEFAULT_DESIGN_SETTINGS.preview_url,
@@ -521,6 +522,7 @@ function AgentEditor({
                         ...prev,
                         agent_kind: "code",
                         ...tpl.patch,
+                        ...(tpl.patch.agent_kind === "design" && prev.trigger === "manual" ? { trigger: "on_commit" } : {}),
                         ...(patchTools ? { tools: patchTools.filter((t) => BUILTIN_TOOL_IDS.has(t)) } : {}),
                       }));
                       if (patchTools) {

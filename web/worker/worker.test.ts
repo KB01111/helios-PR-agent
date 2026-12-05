@@ -179,7 +179,11 @@ describe("autoConfigureGitHubApp", () => {
   const backend = { id: "backup", label: "Backup", url: "https://b.dev", token: "tok", ready: true } as const;
   const ok = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
 
-  it("auto-fixes placeholder webhook and creates default agent without auto-enabling repos by default", async () => {
+  it.each([
+    { designOnly: false, enableRepos: false, createsReviewer: true },
+    { designOnly: true, enableRepos: false, createsReviewer: false },
+    { designOnly: true, enableRepos: true, createsReviewer: true },
+  ])("configures the webhook and respects code-review opt-in: %o", async ({ designOnly, enableRepos, createsReviewer }) => {
     let fixedHook = false;
     let updatedRepos: string[] = [];
     const f = (async (url: string, init?: RequestInit) => {
@@ -210,7 +214,9 @@ describe("autoConfigureGitHubApp", () => {
           problems: [],
         });
       }
-      if (url.endsWith("/agents") && m === "GET") return ok([]);
+      if (url.endsWith("/agents") && m === "GET") {
+        return ok(designOnly ? [{ id: "visual", agent_kind: "design", target_repos: ["acme/api"] }] : []);
+      }
       if (url.endsWith("/agents") && m === "POST") return ok({ id: "ag-1", name: "Default reviewer", target_repos: [] });
       if (url.endsWith("/agents/ag-1") && m === "PUT") {
         updatedRepos = JSON.parse(init?.body as string).target_repos;
@@ -219,14 +225,15 @@ describe("autoConfigureGitHubApp", () => {
       return new Response("not found", { status: 404 });
     }) as unknown as typeof fetch;
 
-    const res = await autoConfigureGitHubApp(backend, {}, f);
+    const res = await autoConfigureGitHubApp(backend, { enableRepos }, f);
     expect(res.configured).toBe(true);
     expect(res.ok).toBe(true);
     expect(res.webhook_fixed).toBe(true);
-    expect(res.agent_created).toBe(true);
-    expect(res.newly_enabled).toEqual([]);
-    expect(updatedRepos).toEqual([]);
-    expect(res.total_enabled).toBe(0);
+    const expectedRepos = enableRepos ? ["acme/api", "acme/web"] : [];
+    expect(res.agent_created).toBe(createsReviewer);
+    expect(res.newly_enabled).toEqual(expectedRepos);
+    expect(updatedRepos).toEqual(expectedRepos);
+    expect(res.total_enabled).toBe(expectedRepos.length);
     expect(res.installed_count).toBe(3);
   });
 });

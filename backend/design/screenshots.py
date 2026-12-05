@@ -38,29 +38,33 @@ async def upload_screenshots(client: httpx.AsyncClient, *, repo: str, base_sha: 
         filename = f"{shot['name'].removesuffix('.png')}-{digest}.png"
         path = f".pr-agent/design/pr-{pr_number}/{head_sha}/{agent_path}/{filename}"
         contents = f"{api}/contents/{path}"
-        # A retry can reuse a blob from an earlier delivery. A concurrent branch
-        # update may return a conflict, so check the path again before retrying.
-        for _ in range(2):
-            existing = await client.get(contents, headers=headers, params={"ref": DESIGN_BRANCH})
-            if existing.status_code == 200:
-                break
-            if existing.status_code != 404:
-                break
-            saved = await client.put(contents, headers=headers, json={
-                "message": f"chore(design): attach screenshot for PR #{pr_number}",
-                "branch": DESIGN_BRANCH,
-                "content": data,
-            })
-            if saved.status_code in {200, 201}:
-                break
-            if saved.status_code not in {409, 422}:
-                logs.append(f"design: screenshot upload returned HTTP {saved.status_code}.")
-                break
-        else:
-            existing = await client.get(contents, headers=headers, params={"ref": DESIGN_BRANCH})
-        if existing.status_code != 200 and not (
-            existing.status_code == 404 and saved.status_code in {200, 201}
-        ):
+        try:
+            # A retry can reuse a blob from an earlier delivery. A concurrent branch
+            # update may return a conflict, so check the path again before retrying.
+            for _ in range(2):
+                existing = await client.get(contents, headers=headers, params={"ref": DESIGN_BRANCH})
+                if existing.status_code == 200:
+                    break
+                if existing.status_code != 404:
+                    break
+                saved = await client.put(contents, headers=headers, json={
+                    "message": f"chore(design): attach screenshot for PR #{pr_number}",
+                    "branch": DESIGN_BRANCH,
+                    "content": data,
+                })
+                if saved.status_code in {200, 201}:
+                    break
+                if saved.status_code not in {409, 422}:
+                    logs.append(f"design: screenshot upload returned HTTP {saved.status_code}.")
+                    break
+            else:
+                existing = await client.get(contents, headers=headers, params={"ref": DESIGN_BRANCH})
+            if existing.status_code != 200 and not (
+                existing.status_code == 404 and saved.status_code in {200, 201}
+            ):
+                continue
+        except httpx.TransportError as exc:
+            logs.append(f"design: screenshot upload transport error ({type(exc).__name__}).")
             continue
         url = f"https://github.com/{repo}/blob/{DESIGN_BRANCH}/{quote(path)}"
         uploaded.append({

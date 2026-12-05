@@ -228,7 +228,8 @@ export function AgentsPage({ active }: { active: boolean }) {
       patch({
         kind,
         mode: form.mode === "review_only" ? "ephemeral" : form.mode,
-        design: { ...form.design, enabled: true, screenshots: true },
+        trigger: form.trigger === "manual" ? "on_commit" : form.trigger,
+        design: { ...form.design, screenshots: true },
       });
     } else {
       patch({ kind });
@@ -246,7 +247,7 @@ export function AgentsPage({ active }: { active: boolean }) {
     setForm({
       name: a.name || "",
       prompt: a.system_prompt || "",
-      trigger: a.trigger || "on_commit",
+      trigger: a.agent_kind === "design" && a.trigger === "manual" ? "on_commit" : a.trigger || "on_commit",
       label: a.trigger_label || "",
       mode: a.runtime_mode || "review_only",
       kind: a.agent_kind === "design" ? "design" : "code",
@@ -685,7 +686,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TRIGGERS.map((t) => (
+                {TRIGGERS.filter((t) => form.kind !== "design" || t.value !== "manual").map((t) => (
                   <SelectItem key={t.value} value={t.value}>
                     {t.label}
                   </SelectItem>
@@ -718,6 +719,10 @@ export function AgentsPage({ active }: { active: boolean }) {
               captures Light/Dark screenshots and embeds them in the comment. Pair it with your normal code-review agent
               on the same repositories.
             </div>
+
+            <Field label="Enable design reviews" htmlFor="design-enabled" hint="Paused agents do not review pull requests.">
+              <Switch id="design-enabled" checked={form.design.enabled} onCheckedChange={(enabled) => patchDesign({ enabled })} />
+            </Field>
 
             <FieldGrid>
               <Field
@@ -928,15 +933,15 @@ export function AgentsPage({ active }: { active: boolean }) {
             <Field
               label="UI file globs (optional)"
               htmlFor="design-globs"
-              hint="Comma separated. Common UI suffixes (.tsx, .css, .vue, …) are always included."
+              hint="One glob per line. Common UI suffixes (.tsx, .css, .vue, …) are always included."
             >
-              <Input
+              <Textarea
                 id="design-globs"
-                value={form.design.ui_globs.join(",")}
-                placeholder="src/components/**, src/styles/**"
+                value={form.design.ui_globs.join("\n")}
+                placeholder={"src/components/**\nsrc/styles/**"}
                 className="font-mono text-xs"
                 onChange={(e) =>
-                  patchDesign({ ui_globs: e.target.value.split(",") })
+                  patchDesign({ ui_globs: e.target.value.split(/\r?\n/) })
                 }
                 autoComplete="off"
               />

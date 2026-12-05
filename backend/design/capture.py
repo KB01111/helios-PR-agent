@@ -116,10 +116,10 @@ _STAGE_FAILURES = {
 }
 
 
-async def _read_results(read_file, views: list[dict]) -> tuple[list[dict], list[dict]]:
+async def _read_results(read_file, views: list[dict], *, read_errors=()) -> tuple[list[dict], list[dict]]:
     try:
         raw = json.loads(await read_file("results.json", 16_384))
-    except (ValueError, OSError):
+    except (ValueError, OSError, *read_errors):
         raw = []
     results = {item.get("name"): item for item in raw if isinstance(item, dict)
                and isinstance(item.get("name"), str)} if isinstance(raw, list) else {}
@@ -146,7 +146,7 @@ async def _read_results(read_file, views: list[dict]) -> tuple[list[dict], list[
 
 
 async def run_capture(provider: str, settings: DesignSettings, views: list[dict],
-                      archive: bytes, logs: list[str]) -> tuple[list[dict], list[dict]]:
+                      archive: bytes, logs: list[str]) -> tuple[list[dict], list[dict], str]:
     payload = {
         "source.tar.gz": archive,
         "plan.json": json.dumps({"origin": preview_origin(settings.preview_url),
@@ -186,18 +186,19 @@ async def _exec_vercel(settings, views, payload):
                 "bash", ["-c", build_capture_script(settings, ".", vercel=True)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            if command.returncode:
+            if command.returncode not in (0, 25):
                 raise CaptureUnavailable(_STAGE_FAILURES.get(command.returncode, "Sandbox command failed."))
 
             async def read_file(name, limit):
                 async with box.fs.open(name, "rb") as file:
                     return await file.read(limit)
 
-            return await _read_results(read_file, views)
+            shots, failures = await _read_results(read_file, views, read_errors=(sandbox.SandboxPathNotFoundError,))
+            return shots, failures, _STAGE_FAILURES.get(command.returncode, "")
 
 
 async def _exec_box(settings, views, payload, logs):
-    from upstash_box import AsyncEphemeralBox
+    from upstash_box import AsyncEphemeralBox, BoxError
 
     key = os.environ.get("UPSTASH_BOX_API_KEY")
     if not key:
@@ -216,7 +217,7 @@ async def _exec_box(settings, views, payload, logs):
             script = build_capture_script(settings, directory)
             result = await box.exec.command("bash -c " + shell_quote(script) + '; printf "%s" "$?"')
             code = str(result.result or "").strip()
-            if result.status != "completed" or code != "0":
+            if result.status != "completed" or code not in {"0", "25"}:
                 raise CaptureUnavailable(_STAGE_FAILURES.get(int(code) if code.isdecimal() and len(code) < 4 else 0,
                                                             "Sandbox command failed."))
 
@@ -224,7 +225,8 @@ async def _exec_box(settings, views, payload, logs):
                 data = await box.files.read(f"{directory}/{name}", encoding="base64", length=limit)
                 return base64.b64decode(data, validate=True)
 
-            return await _read_results(read_file, views)
+            shots, failures = await _read_results(read_file, views, read_errors=(BoxError,))
+            return shots, failures, _STAGE_FAILURES.get(int(code), "")
         finally:
             try:
                 async with asyncio.timeout(10):

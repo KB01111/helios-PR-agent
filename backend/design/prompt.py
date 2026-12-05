@@ -1,6 +1,7 @@
 """Design-review prompt, JSON normalisation and PR comment rendering."""
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from typing import Any
@@ -83,7 +84,13 @@ Rules:
 
 
 def design_marker(agent_key: object) -> str:
-    return f"{DESIGN_MARKER_PREFIX}{safe_label(agent_key, 'pr-agent')} -->"
+    key = str(agent_key or "")
+    label = safe_label(key, "pr-agent")
+    # A legacy label is reversible only if it could not be sanitized or truncated.
+    if label == key and len(label) < 64 and "_" not in label and label != "pr-agent":
+        return f"{DESIGN_MARKER_PREFIX}{label} -->"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"{DESIGN_MARKER_PREFIX}v2:{digest} -->"
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -97,8 +104,8 @@ def build_design_prompt(
     settings: DesignSettings,
     *,
     screenshots: list[dict[str, Any]] | None = None,
-) -> str:
-    """User message: PR metadata, the UI diff, and capture settings."""
+) -> tuple[str, dict[str, str]]:
+    """Return the user message and the exact file evidence it contains."""
     lines: list[str] = [
         f"Repository: {pr_context.get('repo', '')}",
         f"PR: #{pr_context.get('pr_number', '')} — {_clip(pr_context.get('title', ''), 300)}",
@@ -124,14 +131,16 @@ def build_design_prompt(
         lines += ["", "PR description:", body]
 
     lines += ["", f"Changed UI files ({len(ui_files)}):"]
+    patches: dict[str, str] = {}
     budget = 22000
     for item in ui_files[:20]:
-        filename = str(item.get("filename") or "")
+        filename = str(item.get("filename") or item.get("path") or "")
         status = str(item.get("status") or "modified")
         additions = item.get("additions", 0)
         deletions = item.get("deletions", 0)
         lines.append(f"\n### {filename} ({status}, +{additions}/-{deletions})")
         patch = str(item.get("patch") or "")
+        chunk = ""
         if patch:
             share = min(budget, max(500, 22000 // min(20, len(ui_files))))
             chunk = patch[:share]
@@ -139,15 +148,17 @@ def build_design_prompt(
             lines.append("```diff\n" + chunk + "\n```")
         else:
             lines.append("(No textual patch available.)")
+        patches[filename] = chunk
         if budget <= 0:
-            lines.append("\n(Further UI patches omitted for budget.)")
             break
+    if omitted := len(ui_files) - len(patches):
+        lines.append(f"\n({omitted} changed UI file(s) omitted from this prompt.)")
 
     lines += [
         "",
         "Review only the visual/design impact of these changes. Return the JSON object from the system prompt.",
     ]
-    return "\n".join(lines)
+    return "\n".join(lines), patches
 
 
 def build_review_messages(system: str, prompt: str, screenshots: list[dict]) -> list[dict]:
@@ -229,16 +240,15 @@ def _is_added_line(patch: str, target: int) -> bool:
     return False
 
 
-def parse_review(text: str, *, ui_files: list[dict] | None = None,
+def parse_review(text: str, *, patches: dict[str, str] | None = None,
                  screenshots: list[dict] | None = None) -> dict[str, Any] | None:
     data = extract_json(text)
     if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
             or not data["summary"].strip() or str(data.get("verdict")).lower() not in _VERDICT_ALIASES):
         return None
     review = normalize_review(data)
-    if ui_files is None:
+    if patches is None:
         return review
-    patches = {item["filename"]: str(item.get("patch") or "") for item in ui_files if item.get("filename")}
     shot_ids = {shot["name"] for shot in screenshots or []}
     grounded = []
     seen = set()
@@ -348,6 +358,8 @@ def render_design_comment(
             out.append(f"- The screenshot limit excluded {configured - planned} configured views.")
         if coverage.get("files_truncated"):
             out.append("- GitHub file pagination limited the diff coverage.")
+        if omitted := coverage.get("prompt_files_omitted"):
+            out.append(f"- The review prompt omitted {omitted} retrieved UI file(s).")
         for key in ("reason", "analysis_reason", "upload_reason"):
             if coverage.get(key):
                 out.append(f"- {coverage[key]}")

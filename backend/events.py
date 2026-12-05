@@ -305,11 +305,13 @@ def sync_installed_repos_to_agents(
                     "chat_enabled": True,
                     "autofix": "suggest",
                 }
-                store.rset_json("agent:default-reviewer", default_agent)
-                agents.append(default_agent)
-                reviewers.append(default_agent)
-                agent_created = True
-                newly_enabled = list(default_agent["target_repos"])
+                if store.rset_json("agent:default-reviewer", default_agent, nx=True):
+                    agents.append(default_agent)
+                    reviewers.append(default_agent)
+                    agent_created = True
+                    newly_enabled = list(default_agent["target_repos"])
+                else:
+                    log.warning("Default code reviewer creation skipped: agent:default-reviewer already exists.")
             else:
                 target = reviewers[0]
                 old_targets = [str(r) for r in (target.get("target_repos") or []) if isinstance(r, str)]

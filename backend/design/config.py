@@ -93,7 +93,8 @@ def changed_ui_files(files: Iterable[dict[str, Any]], globs: Iterable[str] | Non
         if not isinstance(item, dict):
             continue
         filename = str(item.get("filename") or item.get("path") or "").strip()
-        if filename and is_ui_file(filename, globs):
+        previous_filename = str(item.get("previous_filename") or "").strip()
+        if is_ui_file(filename, globs) or is_ui_file(previous_filename, globs):
             out.append(item)
     return out
 

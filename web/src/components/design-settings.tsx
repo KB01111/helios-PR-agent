@@ -25,6 +25,12 @@ const VIEWPORTS = [
   { value: "tablet", label: "Tablet", size: "834 × 1112" },
 ] as const;
 
+export function normalizeMaxScreenshots(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(1, Math.min(12, Math.round(value)))
+    : DEFAULT_DESIGN_SETTINGS.max_screenshots;
+}
+
 export function DesignSettingsFields({
   value,
   onChange,
@@ -42,7 +48,7 @@ export function DesignSettingsFields({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id="visual-settings" className="text-sm font-semibold">Visual review</h3>
         <Badge tone={capture ? "accent" : "neutral"}>
-          {capture ? `${Math.min(viewCount, value.max_screenshots)} of ${viewCount} views planned` : "Diff only"}
+          {capture ? `${Math.min(viewCount, normalizeMaxScreenshots(value.max_screenshots))} of ${viewCount} views planned` : "Diff only"}
         </Badge>
       </div>
       <div className="flex items-center justify-between gap-2">
@@ -87,7 +93,7 @@ export function DesignSettingsFields({
               </Select>
             </Field>
             <Field label="Screenshot limit">
-              <Input type="number" min={1} max={12} value={value.max_screenshots} onChange={(e) => set("max_screenshots", Number(e.target.value))} />
+              <Input type="number" min={1} max={12} value={Number.isFinite(value.max_screenshots) ? value.max_screenshots : ""} onChange={(e) => set("max_screenshots", e.target.valueAsNumber)} />
             </Field>
           </div>
           <fieldset className="flex flex-wrap gap-2 sm:col-span-2">

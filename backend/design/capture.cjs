@@ -41,8 +41,20 @@ async function main() {
         }
         reason = "preview never became ready";
         await page.locator(readySelector || "body").first().waitFor({ state: "visible", timeout: 5_000 });
+        if (page.url() !== target.href) {
+          results.push({ name, reason: "preview redirected" });
+          continue;
+        }
+        let redirected = false;
+        page.on("framenavigated", (frame) => {
+          if (frame === page.mainFrame() && frame.url() !== target.href) redirected = true;
+        });
         reason = "screenshot failed";
         const png = await page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000 });
+        if (redirected || page.url() !== target.href) {
+          results.push({ name, reason: "preview redirected" });
+          continue;
+        }
         if (png.length > 1_000_000) {
           results.push({ name, reason: "screenshot exceeded size limit" });
           continue;
@@ -52,8 +64,12 @@ async function main() {
       } catch {
         results.push({ name, reason });
       } finally {
-        await context.close();
-        await fs.writeFile("results.json", JSON.stringify(results));
+        try {
+          await fs.writeFile("results.tmp", JSON.stringify(results));
+          await fs.rename("results.tmp", "results.json");
+        } finally {
+          await context.close();
+        }
       }
     }
   } finally {

@@ -11,8 +11,8 @@ import github_app
 import events
 import main
 import store
-from design.config import is_ui_file
-from design.provider import run_design_review
+from design.config import changed_ui_files, is_ui_file
+from design.provider import _upsert_comment, run_design_review
 from design.prompt import (
     build_design_prompt,
     design_marker,
@@ -181,7 +181,7 @@ def test_normalize_and_render_design_comment():
 
 def test_design_prompt_stays_in_design_scope():
     settings = DesignSettings()
-    prompt = build_design_prompt(
+    prompt, patches = build_design_prompt(
         {"repo": "o/r", "pr_number": 1, "title": "T", "action": "opened"},
         [{"filename": "src/App.tsx", "status": "modified", "additions": 3, "deletions": 1,
           "patch": "+<div className='p-2' />"}],
@@ -190,6 +190,7 @@ def test_design_prompt_stays_in_design_scope():
     assert "Changed UI files" in prompt  # nosec B101
     assert "src/App.tsx" in prompt  # nosec B101
     assert "+<div className='p-2' />" in prompt  # nosec B101
+    assert patches == {"src/App.tsx": "+<div className='p-2' />"}
 
 
 def test_design_agents_are_not_chat_participants():
@@ -373,7 +374,7 @@ def test_design_reviews_capture_then_publish_with_truthful_coverage(monkeypatch,
     async def capture(provider, settings, views, source, logs):
         assert source == b"fixture"
         assert provider == "vercel_sandbox"
-        return [{**views[0], "data": "aW1hZ2U="}], [{**views[1], "reason": "HTTP 404"}]
+        return [{**views[0], "data": "aW1hZ2U="}], [{**views[1], "reason": "HTTP 404"}], "Chromium could not finish the capture."
 
     async def upload(client, **kwargs):
         assert kwargs["head_sha"] == HEAD
@@ -418,6 +419,7 @@ def test_design_reviews_capture_then_publish_with_truthful_coverage(monkeypatch,
     assert all(o["line"] is None for o in result["design_review"]["observations"])
     comment, check = [body for _, body in github.posted]
     assert "HTTP 404" in comment["body"]
+    assert "Chromium could not finish the capture." in comment["body"]
     assert "Open screenshot" in comment["body"]
     assert "Unverified." not in comment["body"]
     assert "aW1hZ2U=" not in str(result) + str(comment)
@@ -479,3 +481,237 @@ def test_private_screenshot_upload_uses_repository_links_and_reuses_blob():
     assert not shots[0]["image_url"]
     assert "data" not in shots[0]
     assert len(files) == 1
+
+
+def test_renaming_out_of_ui_preserves_the_original_record():
+    renamed = {"filename": "docs/button.txt", "previous_filename": "src/Button.tsx", "status": "renamed"}
+    assert changed_ui_files([renamed])[0] is renamed
+
+
+def test_default_reviewer_creation_preserves_conflicting_design_agent():
+    agent = {"id": "default-reviewer", "name": "Visual QA", "agent_kind": "design"}
+    store.rset_json("agent:default-reviewer", agent)
+    result = events.sync_installed_repos_to_agents(["o/r"])
+    assert result["agent_created"] is False
+    assert result["newly_enabled"] == []
+    assert store.rget_json("agent:default-reviewer") == agent
+
+
+def test_marker_keeps_unambiguous_legacy_identity_and_distinguishes_collisions():
+    assert design_marker("visual-qa") == "<!-- pr-agent-control:design:visual-qa -->"
+    ids = ["a" * 64, "a" * 65, "test one", "test_one", "pr-agent", ""]
+    assert len({design_marker(agent_id) for agent_id in ids}) == len(ids)
+
+
+def test_prompt_evidence_excludes_omitted_paths_and_lines():
+    files = [{"filename": f"{n}.tsx", "patch": "@@ -0,0 +1,2 @@\n+" + "x" * 2200 + "\n+hidden"}
+             for n in range(21)]
+    prompt, patches = build_design_prompt({}, files, DesignSettings())
+    assert "omitted from this prompt" in prompt
+    assert "20.tsx" not in patches
+    review = parse_review(json.dumps({
+        "verdict": "fail", "summary": "There may be a regression.",
+        "observations": [
+            {"severity": "high", "file": "20.tsx", "message": "Omitted file."},
+            {"severity": "low", "file": "0.tsx", "line": 2, "message": "Omitted line."},
+        ],
+    }), patches=patches)
+    assert review["verdict"] == "warn"
+    assert [(item["file"], item["line"]) for item in review["observations"]] == [("0.tsx", None)]
+
+
+def test_sticky_publication_serializes_github_writes(monkeypatch):
+    monkeypatch.setattr(github_app, "app_id", lambda: "1")
+    marker = design_marker("visual-qa")
+
+    async def run():
+        entered_patch, release_patch, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        current = BASE
+        writes = []
+        lookups = []
+
+        class GitHub:
+            async def get(self, url, **kwargs):
+                if url.endswith("/comments"):
+                    lookups.append(current)
+                    return _Resp(200, [{"id": 1, "body": marker + "\n", "performed_via_github_app": {"id": 1}}])
+                return _Resp(200, {"head": {"sha": current}})
+
+            async def patch(self, url, *, json, **kwargs):
+                if json["body"] == "older":
+                    entered_patch.set()
+                    await release_patch.wait()
+                writes.append(json["body"])
+                return _Resp(200, {})
+
+        github = GitHub()
+        old = asyncio.create_task(_upsert_comment(github, "O/R", 7, {}, marker, "older", [], sha=BASE, auth_kind="app"))
+        await entered_patch.wait()
+        current = HEAD
+
+        async def publish_new():
+            second_started.set()
+            await _upsert_comment(github, "o/r", 7, {}, marker, "newer", [], sha=HEAD, auth_kind="app")
+
+        newer = asyncio.create_task(publish_new())
+        await second_started.wait()
+        try:
+            # A yielded lock acquisition is allowed; comment lookup must wait.
+            await asyncio.wait_for(asyncio.shield(newer), timeout=0.05)
+        except TimeoutError:
+            pass
+        assert lookups == [BASE]
+        release_patch.set()
+        await asyncio.gather(old, newer)
+        assert writes == ["older", "newer"]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+def test_upload_transport_error_keeps_prior_links_and_conflict_retry():
+    attempts = 0
+
+    def handle(request):
+        nonlocal attempts
+        if "/git/ref/heads/" in request.url.path:
+            return httpx.Response(200)
+        if "view-2-" in request.url.path:
+            raise httpx.ReadTimeout("lookup timed out")
+        if request.method == "PUT":
+            attempts += 1
+            return httpx.Response(409 if attempts == 1 else 201)
+        return httpx.Response(404)
+
+    async def run():
+        logs = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            shots = await upload_screenshots(
+                client, repo="o/r", base_sha=BASE, head_sha=HEAD, pr_number=7, agent_key="design",
+                private=False, shots=[{"name": f"view-{i}.png", "data": "aW1hZ2U="} for i in (1, 2)],
+                headers={}, logs=logs,
+            )
+        assert [shot["name"] for shot in shots] == ["view-1.png"]
+        assert attempts == 2
+        assert any("transport error" in line for line in logs)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_failed_model_requires_an_attached_screenshot(monkeypatch, attached):
+    async def token(repo):
+        return "ghp_test", "app"
+
+    async def archive(*args):
+        return b"archive"
+
+    async def capture(provider, settings, views, source, logs):
+        return [{**views[0], "data": "aW1hZ2U="}], [], ""
+
+    async def model(messages, json_mode):
+        raise LLMCallError("unavailable")
+
+    async def upload(client, **kwargs):
+        return [{**kwargs["shots"][0], "url": "https://github.com/o/r/blob/branch/view.png"}] if attached else []
+
+    monkeypatch.setattr(github_app, "token_for_repo", token)
+    monkeypatch.setattr("design.provider.fetch_archive", archive)
+    monkeypatch.setattr("design.provider.run_capture", capture)
+    monkeypatch.setattr("design.provider.upload_screenshots", upload)
+    github = _FakeGitHub()
+    result = asyncio.run(run_design_review(
+        {"id": "ui"}, {"repo": "o/r", "pr_number": 7, "sha": HEAD},
+        capture_provider="vercel_sandbox", github_client=github, llm_call=model,
+    ))
+    assert result["design_coverage"]["attached"] == int(attached)
+    assert result["status"] == ("completed" if attached else "failed")
+    if attached:
+        [(url, payload)] = github.posted
+        assert "/comments" in url
+        assert "review model was unavailable" in payload["body"]
+    else:
+        assert github.posted == []
+
+
+@pytest.mark.parametrize("executor", ["vercel", "box"])
+@pytest.mark.parametrize("stage,manifest_exists", [(25, True), (25, False), (24, True)])
+def test_capture_executors_recover_only_after_capture_starts(monkeypatch, executor, stage, manifest_exists):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import upstash_box
+    from vercel import api, sandbox
+
+    from design.capture import _exec_box, _exec_vercel
+
+    settings = DesignSettings()
+    views = capture_plan(settings)
+    files = {
+        "results.json": json.dumps([{"name": views[0]["name"]}]).encode(),
+        views[0]["name"]: b"\x89PNG\r\n\x1a\n" + b"x" * 25,
+    }
+    if not manifest_exists:
+        del files["results.json"]
+    reads = []
+    active = False
+
+    @asynccontextmanager
+    async def vercel_read(name, mode):
+        assert active
+        reads.append(name)
+        if name not in files:
+            raise sandbox.SandboxPathNotFoundError(name, operation="read", cwd=None, cause=None)
+        yield SimpleNamespace(read=AsyncMock(return_value=files[name]))
+
+    async def box_read(path, **kwargs):
+        assert active
+        name = path.rsplit("/", 1)[-1]
+        reads.append(name)
+        if name not in files:
+            raise upstash_box.BoxError("missing", 404)
+        return base64.b64encode(files[name])
+
+    class Box:
+        cwd = "/work"
+        fs = SimpleNamespace(open=vercel_read, write_bytes=AsyncMock())
+        files = SimpleNamespace(read=AsyncMock(side_effect=box_read), upload=AsyncMock())
+        exec = SimpleNamespace(command=AsyncMock(return_value=SimpleNamespace(status="completed", result=str(stage))))
+        run_command = AsyncMock(return_value=SimpleNamespace(returncode=stage))
+        delete = AsyncMock()
+
+        async def __aenter__(self):
+            nonlocal active
+            active = True
+            return self
+
+        async def __aexit__(self, *exc):
+            nonlocal active
+            active = False
+
+    @asynccontextmanager
+    async def session(**kwargs):
+        yield
+
+    if executor == "vercel":
+        monkeypatch.delenv("VERCEL_TOKEN", raising=False)
+        monkeypatch.delenv("VERCEL_API_TOKEN", raising=False)
+        monkeypatch.setenv("VERCEL_OIDC_TOKEN", "fixture")
+        monkeypatch.setattr(api, "session", session)
+        monkeypatch.setattr(sandbox, "create_sandbox", lambda **kwargs: Box())
+        run = _exec_vercel(settings, views, {})
+    else:
+        monkeypatch.setenv("UPSTASH_BOX_API_KEY", "fixture")
+        monkeypatch.setattr(upstash_box.AsyncEphemeralBox, "create", AsyncMock(return_value=Box()))
+        run = _exec_box(settings, views, {}, [])
+
+    if stage != 25:
+        with pytest.raises(CaptureUnavailable, match="preview did not start"):
+            asyncio.run(run)
+        assert reads == []
+    else:
+        shots, failures, error = asyncio.run(run)
+        assert "Chromium could not finish" in error
+        assert [shot["name"] for shot in shots] == ([views[0]["name"]] if manifest_exists else [])
+        assert [failure["reason"] for failure in failures] == ["capture incomplete"] * (len(views) - len(shots))
+        assert not active

@@ -186,6 +186,7 @@ export interface Run {
     reason: string;
     analysis_reason?: string;
     upload_reason?: string;
+    failures?: { name: string; route: string; viewport: string; theme: string; reason: string }[];
   };
   design_comment_url?: string;
   screenshots?: { name: string; route: string; viewport: string; theme: string; url: string }[];

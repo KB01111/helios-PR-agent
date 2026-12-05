@@ -1,6 +1,7 @@
 """Orchestrates one design review: files -> optional screenshots -> LLM -> comment."""
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Any
@@ -9,10 +10,12 @@ import httpx
 
 try:  # cwd=backend
     import github_app
+    import store
     from review.pipeline import LLMCallError, call_llm
     from sandboxes.providers_review import _find_previous_review_comment
     from sandboxes.safety import safe_repo, UnsafeSandboxInput
 except ImportError:  # pragma: no cover - repo-root layout
+    from backend import store
     from backend import github_app  # type: ignore[no-redef]
     from backend.review.pipeline import LLMCallError, call_llm  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import _find_previous_review_comment  # type: ignore[no-redef]
@@ -136,6 +139,21 @@ async def _head_is_current(client: httpx.AsyncClient, repo: str, pr_number: int,
 async def _upsert_comment(client: httpx.AsyncClient, repo: str, pr_number: int,
                           headers: dict[str, str], marker: str, body: str,
                           logs: list[str], *, sha: str, auth_kind: str) -> str:
+    key = f"design-publish:{repo.lower()}:{pr_number}:{marker}"
+    try:
+        async with store.akey_lock(key, lease_s=300, wait_s=15):
+            # Bound GitHub calls to less than the shared lease.
+            async with asyncio.timeout(240):
+                return await _publish_comment(client, repo, pr_number, headers, marker, body, logs,
+                                              sha=sha, auth_kind=auth_kind)
+    except Exception as exc:
+        logs.append(f"design: sticky comment publication failed ({type(exc).__name__}).")
+        return ""
+
+
+async def _publish_comment(client: httpx.AsyncClient, repo: str, pr_number: int,
+                           headers: dict[str, str], marker: str, body: str,
+                           logs: list[str], *, sha: str, auth_kind: str) -> str:
     comments_url = f"{GITHUB_API}/repos/{repo}/issues/{pr_number}/comments"
     try:
         app_id = str(github_app.app_id() or "") if auth_kind == "app" else ""
@@ -311,7 +329,9 @@ async def run_design_review(
                 started = time.monotonic()
                 attempted = True
                 try:
-                    raw_shots, coverage["failures"] = await run_capture(provider, settings, views, archive, logs)
+                    raw_shots, coverage["failures"], coverage["reason"] = await run_capture(
+                        provider, settings, views, archive, logs,
+                    )
                 finally:
                     cpu_seconds = round(time.monotonic() - started, 2)
             except CaptureUnavailable as exc:
@@ -331,7 +351,8 @@ async def run_design_review(
         if custom:
             system += "\n\nRepository-specific design guidance (follow it when it does not conflict with the rules above):\n" + custom[:2000]
         async def analyze(shots: list[dict], *, retry: bool = False):
-            prompt = build_design_prompt(pr_ctx, ui_files, settings, screenshots=shots)
+            prompt, patches = build_design_prompt(pr_ctx, ui_files, settings, screenshots=shots)
+            coverage["prompt_files_omitted"] = len(ui_files) - len(patches)
             if retry:
                 prompt += "\nYour previous answer could not be parsed. Return the required JSON object only."
             messages = build_review_messages(system, prompt, shots)
@@ -344,7 +365,7 @@ async def run_design_review(
                 llm_call=llm_call,
                 logs=logs,
             )
-            return parse_review(text, ui_files=ui_files, screenshots=shots)
+            return parse_review(text, patches=patches, screenshots=shots)
 
         review = None
         model_shots = raw_shots[:4] if settings.analyze_images else []
@@ -394,6 +415,10 @@ async def run_design_review(
             coverage["attached"] = len(screenshots)
             if len(screenshots) < len(raw_shots):
                 coverage["upload_reason"] = "Some captures could not be attached. Check repository contents permissions and branch rules."
+            if model_failed and not screenshots:
+                logs.append("design: no usable model review or attached screenshots.")
+                return {**_result(status="failed", logs=logs, cpu_seconds=cpu_seconds),
+                        "design_coverage": coverage, "capture_attempted": attempted}
             if await _head_is_current(client, repo, pr_number, sha, headers) is not True:
                 logs.append("design: PR head changed or could not be verified after screenshot upload.")
                 return {**_result(status="completed_stale", logs=logs, review=review, cpu_seconds=cpu_seconds),

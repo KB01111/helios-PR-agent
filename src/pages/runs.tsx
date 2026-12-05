@@ -102,6 +102,13 @@ export function RunsPage({ active }: { active: boolean }) {
                     {r.design_coverage.reason ? <p>{r.design_coverage.reason}</p> : null}
                     {r.design_coverage.analysis_reason ? <p>{r.design_coverage.analysis_reason}</p> : null}
                     {r.design_coverage.upload_reason ? <p>{r.design_coverage.upload_reason}</p> : null}
+                    {!!r.design_coverage.failures?.length && (
+                      <ul className="list-disc pl-4">
+                        {r.design_coverage.failures.map((view) => (
+                          <li key={view.name}><code>{view.route}</code> · {view.viewport} · {view.theme}: {view.reason}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 ) : null}
                 {logs ? <Console>{logs}</Console> : null}
