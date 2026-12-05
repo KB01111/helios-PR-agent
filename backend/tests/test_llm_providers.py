@@ -240,6 +240,35 @@ def test_exhausted_opencode_free_quota_uses_configured_free_fallback(monkeypatch
     )
 
 
+def test_openrouter_free_retries_timed_out_model_call_once(monkeypatch):
+    from review.pipeline import LLMCallError, call_llm
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "openrouter/free")
+
+    class Client:
+        def __init__(self, recover):
+            self.recover = recover
+            self.models = []
+
+        async def post(self, url, *, headers, json):
+            self.models.append(json["model"])
+            if self.recover and len(self.models) == 2:
+                return _Resp(data={"choices": [{"message": {"content": "reviewed"}}]})
+            raise TimeoutError
+
+    recovered = Client(recover=True)
+    logs = []
+    assert asyncio.run(call_llm([], repo="owner/repo", pr_number=1, client=recovered, logs=logs)) == "reviewed"
+    assert recovered.models == ["openrouter/free", "openrouter/free"]
+    assert any("outcome=timeout attempt=1" in line for line in logs)
+
+    stalled = Client(recover=False)
+    with pytest.raises(LLMCallError, match="exceeded the request deadline"):
+        asyncio.run(call_llm([], repo="owner/repo", pr_number=1, client=stalled))
+    assert stalled.models == ["openrouter/free", "openrouter/free"]
+
+
 def test_review_opencode_go_sends_stable_session_header(monkeypatch):
     calls = []
     _install_fake_httpx(monkeypatch, calls)

@@ -334,12 +334,22 @@ async def call_llm(
             payload["reasoning"] = {"effort": "low"}
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
-        started = time.monotonic()
-        try:
-            async with asyncio.timeout(90):
-                response = await http_client.post(llm_url, headers=req_headers, json=payload)
-        except TimeoutError as exc:
-            raise LLMCallError(f"review model {target_model} exceeded the request deadline") from exc
+        is_free_router = llm_provider == "openrouter" and target_model == OPENROUTER_FALLBACK_MODEL
+        deadlines = (45, 90) if is_free_router else (90,)
+        for attempt, deadline in enumerate(deadlines, start=1):
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(deadline):
+                    response = await http_client.post(llm_url, headers=req_headers, json=payload)
+                break
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                if logs is not None:
+                    logs.append(
+                        f"review_metrics: provider={llm_provider} model={target_model} "
+                        f"outcome=timeout attempt={attempt} latency_ms={int(1000 * (time.monotonic() - started))}"
+                    )
+                if attempt == len(deadlines):
+                    raise LLMCallError(f"review model {target_model} exceeded the request deadline") from exc
         if logs is not None:
             usage = {}
             if response.status_code == 200:

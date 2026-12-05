@@ -961,12 +961,16 @@ async def publish_review(
                         )
                         if recovered or len(reviews) < 100:
                             break
+                journaled_findings = journal["findings"]
+                journaled_fingerprints = {item.get("fingerprint") for item in journaled_findings}
+                additional_findings = [
+                    item for item in findings_list if item.get("fingerprint") not in journaled_fingerprints
+                ]
+                findings_list = [*journaled_findings, *additional_findings]
                 if recovered:
                     resp = httpx.Response(200, json=recovered)
-                    inline_findings = journal["findings"]
-                    inline_fingerprints = {item.get("fingerprint") for item in inline_findings}
-                    fallback_findings = [item for item in findings_list if item.get("fingerprint") not in inline_fingerprints]
-                    findings_list = [*inline_findings, *fallback_findings]
+                    inline_findings = journaled_findings
+                    fallback_findings = additional_findings
                 else:
                     # Preserve the claim and publish in the sticky summary. A
                     # missing receipt cannot establish that the POST failed.
@@ -1599,7 +1603,8 @@ async def run_structured_review(
             for finding in existing_findings:
                 # LEFT lines are tied to the old PR base. RIGHT lines remain
                 # tied to the head and can still use a verified head-to-head delta.
-                file = parsed_diff.get_file(str(finding.get("file") or ""), exact=True)
+                path = str(finding.get("file") or "")
+                file = parsed_diff.get_file(path, exact=True) or parsed_diff.get_file_by_old_path(path)
                 lost_right_anchor = file is None or any(
                     line not in file.right_lines
                     for line in (finding.get("start_line"), finding.get("end_line"))
@@ -1610,6 +1615,25 @@ async def run_structured_review(
                     finding["state"] = "outdated"
                     if finding.get("fingerprint"):
                         staged_outdated_fps.append(finding["fingerprint"])
+                elif (
+                    file is not None
+                    and file.path != path
+                    and str(finding.get("side") or "RIGHT").upper() == "RIGHT"
+                ):
+                    # The base advance renamed the file. Keep the surviving RIGHT
+                    # finding attached to the current path instead of the removed one.
+                    finding["file"] = file.path
+                    fingerprint = str(finding.get("fingerprint") or "").strip()
+                    if fingerprint:
+                        staged_remaps[fingerprint] = {
+                            "file": file.path,
+                            "start_line": int(finding.get("start_line") or 1),
+                            "end_line": int(finding.get("end_line") or 1),
+                            "expected_file": path,
+                            "expected_start_line": int(finding.get("start_line") or 1),
+                            "expected_end_line": int(finding.get("end_line") or 1),
+                            "expected_head_sha": str(finding.get("head_sha") or ""),
+                        }
             for fingerprint in staged_outdated_fps:
                 staged_remaps.pop(fingerprint, None)
         if staged_outdated_fps:

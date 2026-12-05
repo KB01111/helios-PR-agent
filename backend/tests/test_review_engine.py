@@ -1461,7 +1461,8 @@ def test_large_review_reuses_completed_batch_after_provider_failure(monkeypatch)
     assert any("reused=1" in line for line in completed["logs"])
 
 
-def test_base_sha_change_retires_left_anchors_at_same_head():
+@pytest.mark.parametrize("renamed", [False, True])
+def test_base_sha_change_retires_left_anchors_at_same_head(renamed):
     repo, pr, head = "o/r", 49, "abc123"
     set_last_reviewed_sha(repo, pr, head, base_ref="main", base_sha="oldbase")
     findings = [
@@ -1476,7 +1477,10 @@ def test_base_sha_change_retires_left_anchors_at_same_head():
         if "/contents/" in url:
             return _FakeResp(404)
         if url.endswith("/pulls/49"):
-            return _FakeResp(200, text=_file_diff("src/app.py", 4))
+            diff = _file_diff("src/app.py", 4)
+            if renamed:
+                diff = diff.replace("b/src/app.py", "b/src/renamed.py")
+            return _FakeResp(200, text=diff)
         return _FakeResp(200, []) if method == "GET" else _FakeResp(201, {"id": 49})
 
     async def llm(*_):
@@ -1491,9 +1495,13 @@ def test_base_sha_change_retires_left_anchors_at_same_head():
     assert result["status"] == "completed"
     assert [finding["side"] for finding in result["findings"]] == ["RIGHT"]
     assert [finding["side"] for finding in list_pr_findings(repo, pr, state="outdated")] == ["LEFT"]
+    expected_path = "src/renamed.py" if renamed else "src/app.py"
+    assert result["findings"][0]["file"] == expected_path
+    assert [finding["file"] for finding in list_pr_findings(repo, pr, state="open")] == [expected_path]
 
 
-def test_inline_publish_recovers_review_after_lost_post_response():
+@pytest.mark.parametrize("accepted", [True, False])
+def test_inline_publish_retains_findings_after_lost_post_response(accepted):
     import httpx
 
     published = []
@@ -1506,7 +1514,7 @@ def test_inline_publish_recovers_review_after_lost_post_response():
             if method == "POST":
                 published.append({"id": 1, "commit_id": body["commit_id"], "body": body["body"]})
                 raise httpx.ReadTimeout("Lost response")
-            return _FakeResp(200, published)
+            return _FakeResp(200, published if accepted else [])
         if method == "GET":
             return _FakeResp(200, [])
         return _FakeResp(201, {"id": 2})
@@ -1520,10 +1528,10 @@ def test_inline_publish_recovers_review_after_lost_post_response():
 
     with pytest.raises(httpx.ReadTimeout):
         asyncio.run(send([finding]))
-    result = asyncio.run(send([finding, new_finding]))
+    result = asyncio.run(send([new_finding]))
     assert len(published) == 1
-    assert result["review_id"] == 1 and result["pr_comment_posted"]
-    assert result["fallback_count"] == 1
+    assert result["review_id"] == (1 if accepted else None) and result["pr_comment_posted"]
+    assert result["fallback_count"] == (1 if accepted else 2)
     assert {item["fingerprint"] for item in result["findings"]} == {"finding-one", "finding-two"}
 
 
