@@ -1495,6 +1495,9 @@ def test_base_sha_change_retires_left_anchors_at_same_head(renamed):
     assert result["status"] == "completed"
     assert [finding["side"] for finding in result["findings"]] == ["RIGHT"]
     assert [finding["side"] for finding in list_pr_findings(repo, pr, state="outdated")] == ["LEFT"]
+    expected_path = "src/renamed.py" if renamed else "src/app.py"
+    assert result["findings"][0]["file"] == expected_path
+    assert [finding["file"] for finding in list_pr_findings(repo, pr, state="open")] == [expected_path]
 
 
 @pytest.mark.parametrize("accepted", [True, False])

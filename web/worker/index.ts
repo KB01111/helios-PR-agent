@@ -110,7 +110,7 @@ async function proxy(request: Request, env: Env, path: string, userId: string): 
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
-async function handleApi(request: Request, env: Env): Promise<Response> {
+export async function handleApi(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.slice("/api".length) || "/";
 
@@ -119,15 +119,21 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (!backend?.url) return json({ detail: "review backend is unavailable" }, 503);
     const signature = request.headers.get("X-Hub-Signature-256") ?? "";
     if (!/^sha256=[a-f0-9]{64}$/i.test(signature)) return json({ detail: "invalid GitHub signature" }, 401);
-    if (Number(request.headers.get("Content-Length")) > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
+    const declared = request.headers.get("Content-Length");
+    if (declared && Number(declared) > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
+    // Content-Length can be absent or inaccurate; enforce the limit on the bytes
+    // actually received and forward those exact bytes for HMAC verification.
+    const body = await request.arrayBuffer();
+    if (body.byteLength > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
     const headers = new Headers(accessHeaders(backend));
-    for (const name of ["Content-Type", "Content-Length", "X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"]) {
+    for (const name of ["Content-Type", "X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"]) {
       const value = request.headers.get(name);
       if (value) headers.set(name, value);
     }
+    headers.set("Content-Length", String(body.byteLength));
     // The Dokploy backend verifies the HMAC over the original request body.
     return fetch(`${backend.url}/webhooks/github`, {
-      method: "POST", headers, body: request.body, redirect: "manual", signal: AbortSignal.timeout(15000),
+      method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(15000),
     });
   }
 

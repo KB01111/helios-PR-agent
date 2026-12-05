@@ -1615,6 +1615,25 @@ async def run_structured_review(
                     finding["state"] = "outdated"
                     if finding.get("fingerprint"):
                         staged_outdated_fps.append(finding["fingerprint"])
+                elif (
+                    file is not None
+                    and file.path != path
+                    and str(finding.get("side") or "RIGHT").upper() == "RIGHT"
+                ):
+                    # The base advance renamed the file. Keep the surviving RIGHT
+                    # finding attached to the current path instead of the removed one.
+                    finding["file"] = file.path
+                    fingerprint = str(finding.get("fingerprint") or "").strip()
+                    if fingerprint:
+                        staged_remaps[fingerprint] = {
+                            "file": file.path,
+                            "start_line": int(finding.get("start_line") or 1),
+                            "end_line": int(finding.get("end_line") or 1),
+                            "expected_file": path,
+                            "expected_start_line": int(finding.get("start_line") or 1),
+                            "expected_end_line": int(finding.get("end_line") or 1),
+                            "expected_head_sha": str(finding.get("head_sha") or ""),
+                        }
             for fingerprint in staged_outdated_fps:
                 staged_remaps.pop(fingerprint, None)
         if staged_outdated_fps:

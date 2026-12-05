@@ -353,7 +353,7 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
             size="sm"
             variant="outline"
             busy={busy === "review"}
-            onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review finished")) && onChanged()}
+            onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review queued")) && onChanged()}
           >
             <Sparkle /> Review
           </Button>
@@ -450,7 +450,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
             variant="outline"
             busy={busy === "full"}
             onClick={async () => {
-              const ok = await run("full", () => api.review(pr.repo, pr.pr_number, true), "Full re-review completed");
+              const ok = await run("full", () => api.review(pr.repo, pr.pr_number, true), "Full re-review queued");
               if (ok) {
                 await q.reload();
                 onChanged();
