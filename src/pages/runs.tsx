@@ -86,10 +86,24 @@ export function RunsPage({ active }: { active: boolean }) {
                     {repo} #{pr}
                   </strong>
                   <Badge variant={statusTone(status)}>{status}</Badge>
+                  {r.design_review || r.design_coverage ? <Badge variant="outline">Design review</Badge> : null}
                   <span className="text-muted-foreground ml-auto text-xs">
                     {provider} · {cpu} cpu
                   </span>
                 </div>
+                {r.design_review?.summary ? <p className="text-sm">{r.design_review.summary}</p> : null}
+                {r.design_coverage ? (
+                  <div className="text-muted-foreground grid gap-1 text-xs">
+                    <p>
+                      {r.design_coverage.planned
+                        ? `${r.design_coverage.captured}/${r.design_coverage.planned} views captured · ${r.design_coverage.attached} attached · ${r.design_coverage.model_images} sent to the model`
+                        : "Diff-only review"}
+                    </p>
+                    {r.design_coverage.reason ? <p>{r.design_coverage.reason}</p> : null}
+                    {r.design_coverage.analysis_reason ? <p>{r.design_coverage.analysis_reason}</p> : null}
+                    {r.design_coverage.upload_reason ? <p>{r.design_coverage.upload_reason}</p> : null}
+                  </div>
+                ) : null}
                 {logs ? <Console>{logs}</Console> : null}
                 {diff ? (
                   <details>
@@ -101,8 +115,13 @@ export function RunsPage({ active }: { active: boolean }) {
                     </Console>
                   </details>
                 ) : null}
-                {canOpenPr || diff || (status === "queued" && id) ? (
+                {canOpenPr || diff || r.design_comment_url || (status === "queued" && id) ? (
                   <ButtonRow>
+                    {r.design_comment_url?.startsWith("https://github.com/") ? (
+                      <Button type="button" variant="outline" size="sm" onClick={() => openUrl(r.design_comment_url!)}>
+                        <ExternalLink /> Open design review
+                      </Button>
+                    ) : null}
                     {canOpenPr ? (
                       <Button
                         type="button"

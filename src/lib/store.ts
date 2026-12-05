@@ -115,6 +115,28 @@ export interface PathInstruction {
 export type ReviewProfile = "chill" | "assertive";
 export type MergeGateMode = "off" | "advisory" | "required";
 export type AutofixMode = "off" | "suggest" | "stacked" | "push";
+export type AgentKind = "code" | "design";
+export type DesignSandbox = "auto" | "vercel" | "box" | "none";
+export type DesignTheme = "light" | "dark" | "both";
+export type DesignViewport = "desktop" | "mobile" | "tablet";
+
+export interface DesignSettings {
+  enabled: boolean;
+  ui_globs: string[];
+  screenshots: boolean;
+  sandbox: DesignSandbox;
+  preview_url: string;
+  routes: string[];
+  themes: DesignTheme;
+  viewports: DesignViewport[];
+  install_command: string;
+  dev_command: string;
+  max_screenshots: number;
+  project_dir: string;
+  ready_selector: string;
+  analyze_images: boolean;
+  focus: string;
+}
 
 export interface Agent {
   id: string;
@@ -133,6 +155,8 @@ export interface Agent {
   tools?: string[];
   chat_enabled?: boolean;
   autofix?: AutofixMode;
+  agent_kind?: AgentKind;
+  design?: DesignSettings;
   [k: string]: unknown;
 }
 
@@ -153,6 +177,18 @@ export interface Run {
   log?: string;
   summary?: string;
   diff?: string;
+  design_review?: { summary: string; verdict: string };
+  design_coverage?: {
+    planned: number;
+    captured: number;
+    attached: number;
+    model_images: number;
+    reason: string;
+    analysis_reason?: string;
+    upload_reason?: string;
+  };
+  design_comment_url?: string;
+  screenshots?: { name: string; route: string; viewport: string; theme: string; url: string }[];
   [k: string]: unknown;
 }
 

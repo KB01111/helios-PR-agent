@@ -327,6 +327,26 @@ export interface Quota {
 
 export type Trigger = "on_commit" | "on_label" | "manual";
 
+export type DesignViewport = "desktop" | "mobile" | "tablet";
+
+export interface DesignSettings {
+  enabled: boolean;
+  screenshots: boolean;
+  sandbox: "auto" | "vercel" | "box" | "none";
+  preview_url: string;
+  routes: string[];
+  themes: "light" | "dark" | "both";
+  viewports: DesignViewport[];
+  max_screenshots: number;
+  project_dir: string;
+  ready_selector: string;
+  install_command: string;
+  dev_command: string;
+  ui_globs: string[];
+  focus: string;
+  analyze_images: boolean;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -343,6 +363,8 @@ export interface Agent {
   tools: string[];
   chat_enabled: boolean;
   autofix: "off" | "suggest" | "stacked" | "push";
+  agent_kind?: "code" | "design";
+  design?: DesignSettings;
 }
 
 export interface Run {
@@ -356,6 +378,21 @@ export interface Run {
   created_at: string;
   approved_by?: string;
   logs?: string[];
+  agent_kind?: "code" | "design";
+  design_review?: { summary: string; verdict: string; observations?: { message: string }[] };
+  design_coverage?: {
+    planned: number;
+    configured: number;
+    captured: number;
+    attached: number;
+    model_images: number;
+    reason: string;
+    analysis_reason?: string;
+    upload_reason?: string;
+    failures: { name: string; route: string; viewport: string; theme: string; reason: string }[];
+  };
+  design_comment_url?: string;
+  screenshots?: { name: string; route: string; viewport: string; theme: string; url: string; image_url?: string }[];
   [k: string]: unknown;
 }
 

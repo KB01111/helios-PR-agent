@@ -41,7 +41,12 @@ import {
 } from "@/lib/cloud-agent";
 import {
   useApp,
+  type AgentKind,
   type AutofixMode,
+  type DesignSandbox,
+  type DesignSettings,
+  type DesignTheme,
+  type DesignViewport,
   type MergeGateMode,
   type PathInstruction,
   type ReviewProfile,
@@ -76,6 +81,84 @@ const AUTOFIX_MODES: { value: AutofixMode; label: string }[] = [
   { value: "stacked", label: "stacked — fix PR (sandbox)" },
   { value: "push", label: "push — push fix commit (same-repo PRs)" },
 ];
+const AGENT_KINDS: { value: AgentKind; label: string; hint: string }[] = [
+  {
+    value: "code",
+    label: "Code reviewer — review engine, findings & merge readiness",
+    hint: "The normal PR agent: structured findings, inline comments, merge readiness and optional autofix.",
+  },
+  {
+    value: "design",
+    label: "Design add-on — UI, theme & visual QA",
+    hint: "Posts its own sticky design review and non-blocking check. Never inline code comments and never affects merge readiness.",
+  },
+];
+const DESIGN_SANDBOXES: { value: DesignSandbox; label: string }[] = [
+  { value: "auto", label: "auto — follow execution mode" },
+  { value: "vercel", label: "vercel — Vercel Sandbox (ephemeral)" },
+  { value: "box", label: "Upstash Box (ephemeral)" },
+  { value: "none", label: "none — text-only (no screenshots)" },
+];
+const DESIGN_THEMES: { value: DesignTheme; label: string }[] = [
+  { value: "both", label: "both — light + dark" },
+  { value: "light", label: "light only" },
+  { value: "dark", label: "dark only" },
+];
+const DESIGN_VIEWPORTS: { value: DesignViewport; label: string }[] = [
+  { value: "desktop", label: "Desktop (1440×900)" },
+  { value: "mobile", label: "Mobile (390×844)" },
+  { value: "tablet", label: "Tablet (834×1112)" },
+];
+const DEFAULT_DESIGN: DesignSettings = {
+  enabled: true,
+  ui_globs: [],
+  screenshots: true,
+  sandbox: "auto",
+  preview_url: "http://localhost:5173",
+  routes: ["/"],
+  themes: "both",
+  viewports: ["desktop"],
+  install_command: "",
+  dev_command: "",
+  max_screenshots: 4,
+  project_dir: "",
+  ready_selector: "",
+  analyze_images: false,
+  focus: "",
+};
+
+function readDesign(raw: any): DesignSettings {
+  const d = raw && typeof raw === "object" ? raw : {};
+  const sandbox: DesignSandbox =
+    d.sandbox === "vercel" || d.sandbox === "box" || d.sandbox === "none" ? d.sandbox : "auto";
+  const themes: DesignTheme = d.themes === "light" || d.themes === "dark" ? d.themes : "both";
+  const viewports: DesignViewport[] = Array.isArray(d.viewports)
+    ? (d.viewports.filter((v: any) => v === "desktop" || v === "mobile" || v === "tablet") as DesignViewport[])
+    : [];
+  return {
+    enabled: d.enabled !== false,
+    ui_globs: Array.isArray(d.ui_globs) ? d.ui_globs.map((g: any) => String(g)).filter(Boolean) : [],
+    screenshots: d.screenshots !== false,
+    sandbox,
+    preview_url: typeof d.preview_url === "string" && d.preview_url ? d.preview_url : DEFAULT_DESIGN.preview_url,
+    routes:
+      Array.isArray(d.routes) && d.routes.length
+        ? d.routes.map((r: any) => String(r)).filter(Boolean)
+        : ["/"],
+    themes,
+    viewports: viewports.length ? viewports : ["desktop"],
+    install_command: typeof d.install_command === "string" ? d.install_command : "",
+    dev_command: typeof d.dev_command === "string" ? d.dev_command : "",
+    max_screenshots:
+      typeof d.max_screenshots === "number" && Number.isFinite(d.max_screenshots)
+        ? Math.max(1, Math.min(12, Math.round(d.max_screenshots)))
+        : DEFAULT_DESIGN.max_screenshots,
+    focus: typeof d.focus === "string" ? d.focus : "",
+    project_dir: typeof d.project_dir === "string" ? d.project_dir : "",
+    ready_selector: typeof d.ready_selector === "string" ? d.ready_selector : "",
+    analyze_images: d.analyze_images === true,
+  };
+}
 
 interface Form {
   name: string;
@@ -83,6 +166,7 @@ interface Form {
   trigger: string;
   label: string;
   mode: string;
+  kind: AgentKind;
   profile: ReviewProfile;
   memoryEnabled: boolean;
   mergeGate: MergeGateMode;
@@ -90,6 +174,7 @@ interface Form {
   chatEnabled: boolean;
   autofix: AutofixMode;
   pathInstructions: PathInstruction[];
+  design: DesignSettings;
 }
 
 const EMPTY: Form = {
@@ -98,6 +183,7 @@ const EMPTY: Form = {
   trigger: "on_commit",
   label: "",
   mode: "review_only",
+  kind: "code",
   profile: "chill",
   memoryEnabled: true,
   mergeGate: "advisory",
@@ -105,6 +191,7 @@ const EMPTY: Form = {
   chatEnabled: true,
   autofix: "suggest",
   pathInstructions: [],
+  design: DEFAULT_DESIGN,
 };
 
 export function AgentsPage({ active }: { active: boolean }) {
@@ -133,6 +220,20 @@ export function AgentsPage({ active }: { active: boolean }) {
   // Selecting/saving/deleting is serialized: the selected id only changes together with its form.
   const [busy, setBusy] = React.useState(false);
   const patch = (p: Partial<Form>) => setForm((f) => ({ ...f, ...p }));
+  const patchDesign = (p: Partial<DesignSettings>) =>
+    setForm((f) => ({ ...f, design: { ...f.design, ...p } }));
+  const setAgentKind = (kind: AgentKind) => {
+    if (kind === "design") {
+      // Design agents need a sandbox to screenshot; default to an ephemeral one.
+      patch({
+        kind,
+        mode: form.mode === "review_only" ? "ephemeral" : form.mode,
+        design: { ...form.design, enabled: true, screenshots: true },
+      });
+    } else {
+      patch({ kind });
+    }
+  };
 
   const allRepos = React.useMemo(() => Array.from(new Set([...picked, ...remote])).sort(), [picked, remote]);
 
@@ -148,6 +249,7 @@ export function AgentsPage({ active }: { active: boolean }) {
       trigger: a.trigger || "on_commit",
       label: a.trigger_label || "",
       mode: a.runtime_mode || "review_only",
+      kind: a.agent_kind === "design" ? "design" : "code",
       profile: a.profile === "assertive" ? "assertive" : "chill",
       memoryEnabled: typeof a.memory_enabled === "boolean" ? a.memory_enabled : true,
       mergeGate: a.merge_gate === "off" || a.merge_gate === "required" ? a.merge_gate : "advisory",
@@ -159,6 +261,7 @@ export function AgentsPage({ active }: { active: boolean }) {
       autofix:
         a.autofix === "off" || a.autofix === "stacked" || a.autofix === "push" ? a.autofix : "suggest",
       pathInstructions: rawInstructions,
+      design: readDesign(a.design),
     });
     const targets: string[] = Array.isArray(a.target_repos) ? a.target_repos : [];
     loadedRepos.current = targets;
@@ -228,6 +331,17 @@ export function AgentsPage({ active }: { active: boolean }) {
     const cleanedRules = form.pathInstructions
       .map((r) => ({ path: r.path.trim(), instructions: r.instructions.trim() }))
       .filter((r) => r.path && r.instructions);
+    const design: DesignSettings = {
+      ...form.design,
+      ui_globs: form.design.ui_globs.map((g) => g.trim()).filter(Boolean),
+      routes: form.design.routes.map((r) => r.trim()).filter(Boolean),
+      preview_url: form.design.preview_url.trim() || DEFAULT_DESIGN.preview_url,
+      install_command: form.design.install_command.trim(),
+      dev_command: form.design.dev_command.trim(),
+      project_dir: form.design.project_dir.trim(),
+      ready_selector: form.design.ready_selector.trim(),
+      focus: form.design.focus.trim(),
+    };
     const body = {
       name: form.name.trim(),
       system_prompt: form.prompt.trim(),
@@ -235,6 +349,8 @@ export function AgentsPage({ active }: { active: boolean }) {
       trigger: form.trigger,
       trigger_label: form.trigger === "on_label" ? form.label.trim() || null : null,
       runtime_mode: form.mode,
+      agent_kind: form.kind,
+      design,
       schema_version: 2,
       profile: form.profile,
       memory_enabled: form.memoryEnabled,
@@ -489,7 +605,7 @@ export function AgentsPage({ active }: { active: boolean }) {
     <Page active={active}>
       <Section
         title="Agent configuration"
-        description="Agents live in the backend. Configure review profile, merge gate, repo memory, path-scoped instructions, and target repositories."
+        description="Create a code reviewer (review profile, merge gate, repo memory, path rules) or a design add-on that reviews frontend UI, theme and screenshots."
         action={<Badge variant="outline">{agents.length} agent(s)</Badge>}
         footer={
           <ButtonRow className="w-full">
@@ -524,7 +640,9 @@ export function AgentsPage({ active }: { active: boolean }) {
                 <SelectItem value={NEW}>— new agent —</SelectItem>
                 {agents.map((a) => (
                   <SelectItem key={a.id} value={a.id}>
-                    {(a.name || a.id) + (a.id ? ` (${a.id.slice(0, 8)})` : "")}
+                    {(a.name || a.id) +
+                      (a.id ? ` (${a.id.slice(0, 8)})` : "") +
+                      (a.agent_kind === "design" ? " · 🎨 design" : "")}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -540,6 +658,25 @@ export function AgentsPage({ active }: { active: boolean }) {
             />
           </Field>
         </FieldGrid>
+
+        <Field
+          label="Agent type"
+          htmlFor="agent-kind"
+          hint={AGENT_KINDS.find((k) => k.value === form.kind)?.hint}
+        >
+          <Select value={form.kind} onValueChange={(v) => setAgentKind(v as AgentKind)}>
+            <SelectTrigger id="agent-kind" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {AGENT_KINDS.map((k) => (
+                <SelectItem key={k.value} value={k.value}>
+                  {k.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
 
         <FieldGrid>
           <Field label="Trigger mode" htmlFor="agent-trigger">
@@ -572,6 +709,241 @@ export function AgentsPage({ active }: { active: boolean }) {
           </Field>
         </FieldGrid>
 
+        {form.kind === "design" ? (
+          <div className="grid gap-4">
+            <div className="border-primary/25 bg-primary/5 rounded-lg border p-3.5 text-xs">
+              <div className="mb-1 font-semibold">🎨 Design add-on to the code reviewer</div>
+              This agent reviews only frontend UI, theme and design. It posts its own sticky PR comment and a non-blocking
+              Check Run, never inline code comments, and does not change merge readiness. When a sandbox is available it
+              captures Light/Dark screenshots and embeds them in the comment. Pair it with your normal code-review agent
+              on the same repositories.
+            </div>
+
+            <FieldGrid>
+              <Field
+                label="Screenshot capture"
+                hint="Needs a sandbox. Without one the design review still posts, as text only."
+              >
+                <div className="bg-muted/25 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5">
+                  <div className="grid gap-0.5">
+                    <Label htmlFor="design-screenshots" className="cursor-pointer text-xs font-medium">
+                      Capture UI screenshots
+                    </Label>
+                    <span className="text-muted-foreground text-[11px]">
+                      Run the PR commit in a fresh sandbox and attach the captured views.
+                    </span>
+                  </div>
+                  <Switch
+                    id="design-screenshots"
+                    checked={form.design.screenshots}
+                    onCheckedChange={(v) => patchDesign({ screenshots: v })}
+                  />
+                </div>
+              </Field>
+              <Field label="Screenshot sandbox" htmlFor="design-sandbox">
+                <Select
+                  value={form.design.sandbox}
+                  onValueChange={(v) => patchDesign({ sandbox: v as DesignSandbox })}
+                >
+                  <SelectTrigger id="design-sandbox" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {DESIGN_SANDBOXES.map((s) => (
+                      <SelectItem key={s.value} value={s.value}>
+                        {s.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGrid>
+
+            {form.design.screenshots && form.mode === "review_only" && form.design.sandbox === "auto" ? (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                Execution mode is <b>review_only</b> and sandbox is <b>auto</b>, so screenshots will be skipped. Pick an
+                ephemeral/interactive mode or set the screenshot sandbox explicitly.
+              </div>
+            ) : null}
+
+            <FieldGrid>
+              <Field label="Preview base URL" htmlFor="design-preview-url" hint="Loopback URL inside the sandbox. Configure the path below.">
+                <Input
+                  id="design-preview-url"
+                  value={form.design.preview_url}
+                  placeholder="http://localhost:5173"
+                  className="font-mono text-xs"
+                  onChange={(e) => patchDesign({ preview_url: e.target.value })}
+                  autoComplete="off"
+                />
+              </Field>
+              <Field
+                label="Preview routes"
+                htmlFor="design-routes"
+                hint="Comma separated, e.g. /, /settings, /pricing. Each route is screenshotted."
+              >
+                <Input
+                  id="design-routes"
+                  value={form.design.routes.join(",")}
+                  placeholder="/, /settings"
+                  className="font-mono text-xs"
+                  onChange={(e) =>
+                    patchDesign({ routes: e.target.value.split(",") })
+                  }
+                  autoComplete="off"
+                />
+              </Field>
+            </FieldGrid>
+
+            <FieldGrid>
+              <Field label="Theme coverage" htmlFor="design-themes">
+                <Select value={form.design.themes} onValueChange={(v) => patchDesign({ themes: v as DesignTheme })}>
+                  <SelectTrigger id="design-themes" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {DESIGN_THEMES.map((t) => (
+                      <SelectItem key={t.value} value={t.value}>
+                        {t.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field
+                label={
+                  <span className="flex items-center justify-between">
+                    <span>Max screenshots</span>
+                    <Badge variant="outline" className="font-mono tabular-nums">
+                      {form.design.max_screenshots}
+                    </Badge>
+                  </span>
+                }
+                hint="Capture priority follows the route order. The first route gets its selected viewports and themes first."
+              >
+                <div className="pt-2">
+                  <Slider
+                    min={1}
+                    max={12}
+                    step={1}
+                    value={[form.design.max_screenshots]}
+                    onValueChange={([v]) => patchDesign({ max_screenshots: v })}
+                  />
+                </div>
+              </Field>
+            </FieldGrid>
+
+            <Field label="Viewports" hint="Capture each selected viewport at its standard size.">
+              <div className="flex flex-wrap gap-x-6 gap-y-2">
+                {DESIGN_VIEWPORTS.map((v) => (
+                  <Label key={v.value} className="flex cursor-pointer items-center gap-2 text-xs font-normal">
+                    <Checkbox
+                      checked={form.design.viewports.includes(v.value)}
+                      disabled={form.design.viewports.length === 1 && form.design.viewports.includes(v.value)}
+                      onCheckedChange={(on) =>
+                        patchDesign({
+                          viewports: on
+                            ? Array.from(new Set([...form.design.viewports, v.value]))
+                            : form.design.viewports.filter((x) => x !== v.value),
+                        })
+                      }
+                    />
+                    {v.label}
+                  </Label>
+                ))}
+              </div>
+            </Field>
+
+            <FieldGrid>
+              <Field label="Project directory" htmlFor="design-project-dir" hint="Leave blank to run from the repository root.">
+                <Input
+                  id="design-project-dir"
+                  value={form.design.project_dir}
+                  placeholder="apps/web"
+                  onChange={(e) => patchDesign({ project_dir: e.target.value })}
+                />
+              </Field>
+              <Field label="Ready selector" htmlFor="design-ready-selector" hint="Wait for this element on each route before capturing.">
+                <Input
+                  id="design-ready-selector"
+                  value={form.design.ready_selector}
+                  placeholder='[data-preview-ready]'
+                  onChange={(e) => patchDesign({ ready_selector: e.target.value })}
+                />
+              </Field>
+            </FieldGrid>
+
+            <FieldGrid>
+              <Field label="Install command (optional)" htmlFor="design-install">
+                <Input
+                  id="design-install"
+                  value={form.design.install_command}
+                  placeholder="pnpm install --frozen-lockfile"
+                  className="font-mono text-xs"
+                  onChange={(e) => patchDesign({ install_command: e.target.value })}
+                  autoComplete="off"
+                />
+              </Field>
+              <Field label="Dev / preview command (optional)" htmlFor="design-dev">
+                <Input
+                  id="design-dev"
+                  value={form.design.dev_command}
+                  placeholder="npm run dev -- --host localhost"
+                  className="font-mono text-xs"
+                  onChange={(e) => patchDesign({ dev_command: e.target.value })}
+                  autoComplete="off"
+                />
+              </Field>
+            </FieldGrid>
+
+            <div className="flex items-start justify-between gap-4 rounded-md border p-3">
+              <div className="grid gap-1">
+                <Label htmlFor="design-analyze-images">Analyze screenshots with the review model</Label>
+                <p className="text-muted-foreground text-xs">
+                  Send up to four captured images to your model provider. A model with image input is required.
+                </p>
+              </div>
+              <Switch
+                id="design-analyze-images"
+                checked={form.design.analyze_images}
+                disabled={!form.design.screenshots || form.design.sandbox === "none"}
+                onCheckedChange={(value) => patchDesign({ analyze_images: value })}
+              />
+            </div>
+
+            <Field
+              label="Design focus (optional)"
+              htmlFor="design-focus"
+              hint="Repo-specific visual guidance injected into every design review."
+            >
+              <Textarea
+                id="design-focus"
+                rows={3}
+                value={form.design.focus}
+                placeholder="e.g. Keep new surfaces on the 8px spacing scale; verify dark-mode contrast; prefer existing shadcn tokens."
+                onChange={(e) => patchDesign({ focus: e.target.value })}
+              />
+            </Field>
+
+            <Field
+              label="UI file globs (optional)"
+              htmlFor="design-globs"
+              hint="Comma separated. Common UI suffixes (.tsx, .css, .vue, …) are always included."
+            >
+              <Input
+                id="design-globs"
+                value={form.design.ui_globs.join(",")}
+                placeholder="src/components/**, src/styles/**"
+                className="font-mono text-xs"
+                onChange={(e) =>
+                  patchDesign({ ui_globs: e.target.value.split(",") })
+                }
+                autoComplete="off"
+              />
+            </Field>
+          </div>
+        ) : null}
+
         {form.trigger === "on_label" ? (
           <Field label="Trigger label (for on_label)" htmlFor="agent-label">
             <Input
@@ -586,7 +958,8 @@ export function AgentsPage({ active }: { active: boolean }) {
 
         <Separator />
 
-        {/* Agent v2 controls */}
+        {/* Agent v2 controls (code reviewer only) */}
+        {form.kind === "code" ? (
         <div className="grid gap-4">
           <div className="flex items-center justify-between">
             <div>
@@ -754,6 +1127,7 @@ export function AgentsPage({ active }: { active: boolean }) {
             )}
           </Field>
         </div>
+        ) : null}
 
         <Separator />
 

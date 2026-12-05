@@ -74,8 +74,69 @@ class SandboxRouter:
         except Exception as exc:
             log.warning("quota redis incr failed: %s", exc)
 
+    # -- design add-on -------------------------------------------------
+    async def _run_design(self, agent_config: dict, pr_context: dict) -> dict:
+        """Design agents use their own orchestrator and never fall back to code review."""
+        try:
+            from design.config import settings_from
+            from design.provider import DesignReviewProvider
+        except ImportError:  # pragma: no cover - repo-root layout
+            from backend.design.config import settings_from  # type: ignore[no-redef]
+            from backend.design.provider import DesignReviewProvider  # type: ignore[no-redef]
+
+        logs: list[str] = []
+        settings = settings_from(agent_config)
+        mode = str(agent_config.get("runtime_mode") or "review_only").lower()
+        choice = str(getattr(settings, "sandbox", "auto") or "auto").lower()
+        if choice == "none":
+            desired = "review_only"
+        elif choice == "vercel":
+            desired = "vercel_sandbox"
+        elif choice == "box":
+            desired = "upstash_box"
+        else:
+            desired = MODE_TO_PROVIDER.get(mode, "review_only")
+        provider = desired if settings.screenshots else "review_only"
+        if provider != "review_only" and self._get_usage(provider) >= self.failover_cutoff:
+            logs.append(f"router: {provider} reached the quota threshold. Design review uses the diff.")
+            provider = "review_only"
+        logs.append(f"router: design agent -> capture={provider} (mode={mode}, sandbox={choice}).")
+
+        try:
+            result = await DesignReviewProvider().run(
+                agent_config, pr_context, capture_provider=provider)
+        except Exception as exc:
+            return {
+                "provider": "review_only",
+                "sandbox_provider": None,
+                "status": "failed",
+                "logs": logs + [f"router: design provider raised {type(exc).__name__}"],
+                "diff": "",
+                "cpu_seconds": 0.0,
+                "pr_comment_posted": False,
+                "screenshots": [],
+            }
+
+        cpu = float(result.get("cpu_seconds") or 0.0)
+        used_sandbox = provider != "review_only" and cpu > 0 and result.get("capture_attempted")
+        if used_sandbox:
+            self._add_usage(provider, cpu)
+        result["logs"] = logs + result.get("logs", [])
+        result["sandbox_provider"] = provider if used_sandbox else None
+        result["provider"] = provider if used_sandbox else "review_only"
+        result.setdefault("status", "completed")
+        result.setdefault("diff", "")
+        result.setdefault("cpu_seconds", 0.0)
+        result.setdefault("pr_comment_posted", False)
+        result.setdefault("design_review", None)
+        result.setdefault("screenshots", [])
+        return result
+
     # -- main entry ----------------------------------------------------
     async def run_pr_agent(self, agent_config: dict, pr_context: dict) -> dict:
+        if str(agent_config.get("agent_kind") or "code").lower() == "design":
+            return await self._run_design(agent_config, pr_context)
+
         from .providers_box import UpstashBoxProvider
         from .providers_review import ReviewOnlyProvider
         from .providers_vercel import VercelSandboxProvider

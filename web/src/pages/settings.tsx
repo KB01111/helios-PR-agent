@@ -93,6 +93,8 @@ export default function SettingsPage() {
   const [model, setModel] = useState("");
   const [appId, setAppId] = useState("");
   const [appSlug, setAppSlug] = useState("");
+  const [vercelTeam, setVercelTeam] = useState("");
+  const [vercelProject, setVercelProject] = useState("");
   const [secret, setSecret] = useState({ key: "OPENROUTER_API_KEY", value: "" });
   const [hookBase, setHookBase] = useState("");
   const [tests, setTests] = useState<Record<string, { ok?: boolean; detail?: string }>>({});
@@ -105,6 +107,8 @@ export default function SettingsPage() {
     setModel(v.LLM_MODEL || "");
     setAppId(v.GITHUB_APP_ID || "");
     setAppSlug(v.GITHUB_APP_SLUG || "");
+    setVercelTeam(v.VERCEL_TEAM_ID || "");
+    setVercelProject(v.VERCEL_PROJECT_ID || "");
   }, [q.data]);
 
   const backendUrl = activeBackendUrl(me.data);
@@ -284,7 +288,32 @@ export default function SettingsPage() {
           </form>
         </SectionCard>
 
-        {/* 2. Encrypted Secrets Vault */}
+        <SectionCard
+          icon={<HardDrives />}
+          title="Vercel Sandbox"
+          description="Use a Vercel team and project with the access token saved in Encrypted secrets."
+        >
+          <form className="grid gap-3 p-5" onSubmit={(e) => {
+            e.preventDefault();
+            void save({
+              VERCEL_TEAM_ID: vercelTeam.trim() || null,
+              VERCEL_PROJECT_ID: vercelProject.trim() || null,
+            }, "Vercel sandbox settings saved");
+          }}>
+            <Field label="Team ID">
+              <Input value={vercelTeam} onChange={(e) => setVercelTeam(e.target.value)} placeholder="team_…" />
+            </Field>
+            <Field label="Project ID">
+              <Input value={vercelProject} onChange={(e) => setVercelProject(e.target.value)} placeholder="prj_…" />
+            </Field>
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" busy={busy === "save"}>Save sandbox settings</Button>
+              <Button type="button" variant="outline" onClick={() => focusSecret("VERCEL_TOKEN")}>Edit access token</Button>
+            </div>
+          </form>
+        </SectionCard>
+
+        {/* Encrypted Secrets Vault */}
         <SectionCard
           icon={<Key />}
           title="Encrypted secrets"

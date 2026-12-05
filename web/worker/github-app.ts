@@ -90,7 +90,9 @@ async function ensureDefaultAgent(
     });
     if (listResp.ok) {
       const parsed = (await listResp.json()) as unknown;
-      if (Array.isArray(parsed)) agents = parsed as BackendAgent[];
+      if (Array.isArray(parsed)) {
+        agents = (parsed as BackendAgent[]).filter((agent) => agent.agent_kind !== "design");
+      }
     }
   } catch {
     return { agent: null, created: false, agents: [] };
