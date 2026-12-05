@@ -55,7 +55,7 @@ pub fn prepare_config(path: &Path) -> Result<(), String> {
 
 fn migrate_token_limit(raw: &str) -> Result<Option<String>, String> {
     let mut doc = raw
-        .parse::<toml_edit::Document>()
+        .parse::<toml_edit::DocumentMut>()
         .map_err(|e| e.to_string())?;
     if doc
         .get("config")
@@ -102,7 +102,7 @@ mod tests {
     fn migration_preserves_settings_and_existing_limit() {
         let legacy = "# keep\n[config]\ncustom_model_max_tokens = 12345 # budget\nmodel = 'custom'\n[other]\nmax_model_tokens = 9\n";
         let updated = migrate_token_limit(legacy).unwrap().unwrap();
-        let parsed = updated.parse::<toml_edit::Document>().unwrap();
+        let parsed = updated.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(
             parsed["config"]["max_model_tokens"].as_integer(),
             Some(12345)
@@ -124,7 +124,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            updated.parse::<toml_edit::Document>().unwrap()["config"]["max_model_tokens"]
+            updated.parse::<toml_edit::DocumentMut>().unwrap()["config"]["max_model_tokens"]
                 .as_integer(),
             Some(200000)
         );
@@ -175,7 +175,7 @@ mod tests {
         prepare_config(&path).unwrap();
         let migrated = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
-            migrated.parse::<toml_edit::Document>().unwrap()["config"]["max_model_tokens"]
+            migrated.parse::<toml_edit::DocumentMut>().unwrap()["config"]["max_model_tokens"]
                 .as_integer(),
             Some(8192)
         );

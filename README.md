@@ -536,7 +536,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
 On FastAPI Cloud, add the Redis Cloud integration in the app's Integrations tab; the
-platform injects `REDIS_URL` automatically and redeploys the backend. `redis>=5` is
+platform injects `REDIS_URL` automatically and redeploys the backend. `redis>=8.2` is
 declared in `pyproject.toml` and `backend/requirements.txt`.
 
 Health: `GET /health` · status: `GET /config/status` (auth when a token is set) · docs: `/docs`.

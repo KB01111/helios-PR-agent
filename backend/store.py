@@ -110,7 +110,7 @@ if _REDIS_URL:
     except ImportError:  # pragma: no cover - dependency is declared
         raise RuntimeError(
             "store: REDIS_URL is set but the 'redis' package is not installed; "
-            "install redis>=5.0 (refusing to fall back to process memory)"
+            "install redis>=8.2 (refusing to fall back to process memory)"
         ) from None
     try:
         # One module-level client/pool per process, shared by all requests.

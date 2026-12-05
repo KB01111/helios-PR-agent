@@ -242,7 +242,7 @@ fn unknown_llm_provider(provider: &str) -> String {
 
 /// Value of `api_base` inside the `[openai]` section only.
 fn openai_api_base(src: &str) -> Option<String> {
-    let doc = src.parse::<toml_edit::Document>().ok()?;
+    let doc = src.parse::<toml_edit::DocumentMut>().ok()?;
     doc.get("openai")?.get("api_base")?.as_str().map(str::to_owned)
 }
 
@@ -265,7 +265,7 @@ fn default_llm_model(provider: &str) -> &'static str {
 
 fn validate_run_provider(raw: &str, provider: &str) -> Result<(), String> {
     let saved_provider = detect_llm_provider(raw);
-    let doc = raw.parse::<toml_edit::Document>().map_err(|e| e.to_string())?;
+    let doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
     let model = doc
         .get("config")
         .and_then(|c| c.get("model"))
@@ -3707,7 +3707,7 @@ mod llm_provider_tests {
     fn provider_defaults_and_local_run_consistency() {
         for provider in ["openrouter", "commandcode", "opencode_go"] {
             let raw = render_config_toml(&serde_json::json!({"llm_provider": provider})).unwrap();
-            let doc = raw.parse::<toml_edit::Document>().unwrap();
+            let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
             assert_eq!(doc["config"]["model"].as_str(), Some(default_llm_model(provider)));
             assert!(validate_run_provider(&raw, provider).is_ok());
             for other in ["openrouter", "commandcode", "opencode_go"] {
