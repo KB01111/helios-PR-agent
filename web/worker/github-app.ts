@@ -10,7 +10,7 @@
 //    Verifies the App's health, auto-fixes missing/placeholder/mismatched webhook URLs,
 //    discovers all installed non-archived repositories, ensures a default agent exists,
 //    and attaches every newly installed repository automatically.
-import type { Backend } from "./backends";
+import { accessHeaders, type Backend } from "./backends";
 
 const CODE_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -79,6 +79,7 @@ async function ensureDefaultAgent(
     Accept: "application/json",
     "Content-Type": "application/json",
     Authorization: `Bearer ${backend.token}`,
+    ...accessHeaders(backend),
   };
   let agents: BackendAgent[] = [];
   try {
@@ -151,7 +152,7 @@ export async function completeManifest(
 
   const save = await fetchFn(`${backend.url}/config/settings`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${backend.token}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${backend.token}`, ...accessHeaders(backend) },
     body: JSON.stringify({
       values: {
         GITHUB_APP_ID: String(app.id),
@@ -193,7 +194,7 @@ function isPlaceholderHook(url: string | undefined | null): boolean {
  */
 export async function autoConfigureGitHubApp(
   backend: Backend,
-  opts: { forceWebhook?: boolean; enableRepos?: boolean } = {},
+  opts: { forceWebhook?: boolean; enableRepos?: boolean; webhookBase?: string } = {},
   fetchFn: typeof fetch = fetch,
 ): Promise<AutoSetupResult> {
   if (!backend.url || !backend.token) {
@@ -203,6 +204,7 @@ export async function autoConfigureGitHubApp(
     Accept: "application/json",
     "Content-Type": "application/json",
     Authorization: `Bearer ${backend.token}`,
+    ...accessHeaders(backend),
   };
 
   // 1. Check current App health
@@ -246,14 +248,15 @@ export async function autoConfigureGitHubApp(
   let webhookUrl = health.webhook_url ?? null;
 
   // 2. Auto-fix webhook URL if missing/placeholder, or if explicitly forced to this backend's URL
-  const expectedHook = `${backend.url}/webhooks/github`;
+  const webhookBase = opts.webhookBase ?? backend.url;
+  const expectedHook = `${webhookBase}/webhooks/github`;
   const canPointToBackend = backend.url.startsWith("https://");
   if (canPointToBackend && (isPlaceholderHook(webhookUrl) || (opts.forceWebhook && webhookUrl !== expectedHook))) {
     try {
       const fixResp = await fetchFn(`${backend.url}/github-app/webhook`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ base_url: backend.url }),
+        body: JSON.stringify({ base_url: webhookBase }),
         signal: AbortSignal.timeout(25_000),
       });
       if (fixResp.ok) {

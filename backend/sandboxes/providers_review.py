@@ -260,10 +260,13 @@ def llm_chat_request(provider: str, model: str, repo: str, pr_number: int) -> tu
     base = LLM_PROVIDERS[provider]["api_base"]
     if provider == "openrouter":
         return f"{base}/chat/completions", {}, normalize_openrouter_model(model)
+    send_model = model[len("openai/"):] if model.startswith("openai/") else model
     headers: dict[str, str] = {}
     if provider == "opencode_go":
         headers[OPENCODE_SESSION_HEADER] = opencode_session_id(repo, pr_number)
-    send_model = model[len("openai/"):] if model.startswith("openai/") else model
+        if send_model == "deepseek-v4.1-flash-free":
+            # The explicitly free Console SKU is served outside the Go catalog.
+            base = "https://opencode.ai/inference/openai/v1"
     return f"{base}/chat/completions", headers, send_model
 
 
@@ -600,23 +603,33 @@ class ReviewOnlyProvider:
 
 
 async def _find_previous_review(client: Any, comments_url: str, headers: dict, marker: str) -> int | None:
-    """Id of the newest comment carrying this agent's marker, or None (best effort)."""
-    found: int | None = None
+    previous = await _find_previous_review_comment(client, comments_url, headers, marker)
+    return previous[0] if previous else None
+
+
+async def _find_previous_review_comment(
+    client: Any, comments_url: str, headers: dict, marker: str, *, strict: bool = False
+) -> tuple[int, str] | None:
+    """Newest comment carrying this agent's marker, or None (best effort)."""
+    found = None
     try:
         # Comments come oldest first; walk every page (bounded) so a busy PR
         # whose previous review is past the first 100 comments is still found.
         for page in range(1, _MAX_COMMENT_PAGES + 1):
             resp = await client.get(comments_url, headers=headers, params={"per_page": 100, "page": page})
             if resp.status_code != 200:
+                if strict:
+                    resp.raise_for_status()
                 break
             batch = resp.json() or []
             for comment in batch:
                 if isinstance(comment, dict) and marker in str(comment.get("body", "")):
-                    found = int(comment["id"])
+                    found = (int(comment["id"]), str(comment["body"]))
             if len(batch) < 100:
                 break
     except Exception:
-        pass
+        if strict:
+            raise
     return found
 
 

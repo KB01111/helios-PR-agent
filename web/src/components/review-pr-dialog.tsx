@@ -85,7 +85,7 @@ export function ReviewPrDialog({
     const out = await run(
       "review-pr",
       () => api.review(effectiveRepo, num, forceFull),
-      `Review completed for ${effectiveRepo}#${num}`,
+      `Review queued for ${effectiveRepo}#${num}`,
     );
     if (out) {
       onDone?.(effectiveRepo, num);

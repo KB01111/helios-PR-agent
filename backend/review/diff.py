@@ -319,6 +319,7 @@ class FetchedDiff:
     diff: str
     is_incremental: bool = False
     incremental_from: str | None = None
+    diverged: bool = False
     notes: list[str] = field(default_factory=list)
 
 
@@ -558,6 +559,7 @@ async def fetch_incremental_diff(
     """Fetch incremental diff (`compare/{last}...{head}`) when possible,
     falling back cleanly to the full PR diff (with HTTP 406 PR-files fallback)."""
     notes: list[str] = []
+    diverged = False
     diff_headers = {
         "Accept": "application/vnd.github.diff",
         "Authorization": f"Bearer {github_token}",
@@ -581,8 +583,19 @@ async def fetch_incremental_diff(
                 notes.append(f"head {safe_head[:7]} matches last_reviewed_sha; no new commits")
                 return FetchedDiff(diff="", is_incremental=True, incremental_from=safe_last, notes=notes)
             try:
+                url = f"{GITHUB_API}/repos/{repo}/compare/{safe_last}...{safe_head}"
+                comparison = await client.get(
+                    url,
+                    headers={**diff_headers, "Accept": "application/vnd.github+json"},
+                    params={"per_page": 1},
+                )
+                metadata = comparison.json() if comparison.status_code == 200 else {}
+                diverged = comparison.status_code == 404 or metadata.get("status") in {"diverged", "behind"}
+                merge_base = metadata.get("merge_base_commit") or {}
+                if metadata.get("status") != "ahead" or str(merge_base.get("sha", "")).lower() != safe_last.lower():
+                    raise DiffFetchError("previous review head is not a verified ancestor")
                 resp = await client.get(
-                    f"{GITHUB_API}/repos/{repo}/compare/{safe_last}...{safe_head}",
+                    url,
                     headers=diff_headers,
                 )
                 if resp.status_code == 200:
@@ -603,6 +616,8 @@ async def fetch_incremental_diff(
                     notes.append(
                         f"incremental compare {safe_last[:7]}..{safe_head[:7]} returned HTTP {resp.status_code}; falling back to full PR diff"
                     )
+            except DiffFetchError as exc:
+                notes.append(f"{exc}; falling back to full PR diff")
             except Exception as exc:
                 notes.append(
                     f"incremental compare failed ({type(exc).__name__}); falling back to full PR diff"
@@ -620,7 +635,7 @@ async def fetch_incremental_diff(
             raise DiffFetchError("PR files fallback failed after HTTP 406")
         fb_diff, fb_notes = fallback
         notes.extend(fb_notes)
-        return FetchedDiff(diff=fb_diff, is_incremental=False, incremental_from=None, notes=notes)
+        return FetchedDiff(diff=fb_diff, diverged=diverged, notes=notes)
 
     if resp.status_code != 200:
         raise DiffFetchError(f"diff fetch failed HTTP {resp.status_code}")
@@ -629,6 +644,7 @@ async def fetch_incremental_diff(
         diff=resp.text or "",
         is_incremental=False,
         incremental_from=None,
+        diverged=diverged,
         notes=notes,
     )
 

@@ -122,7 +122,7 @@ export default function OverviewPage() {
   if (q.error) return <ErrorBox error={`Backend: ${q.error}`} onRetry={q.reload} />;
 
   const { health, status, app, agents, inbox, runs, analytics, quota, me } = q.data!;
-  const webhookBase = activeBackendUrl(me);
+  const webhookBase = me?.webhookBase ?? activeBackendUrl(me);
 
   const repos = Array.from(new Set((agents ?? []).flatMap((a) => a.target_repos))).sort();
   const blockedPrs = (inbox?.items ?? []).filter((p) => p.band === "blocked");

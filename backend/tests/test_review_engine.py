@@ -124,7 +124,12 @@ class _MockGitHubClient:
     async def get(self, url: str, headers: dict | None = None, params: dict | None = None):
         req = {"method": "GET", "url": url, "headers": dict(headers or {}), "params": dict(params or {})}
         self.requests.append(req)
-        return self._handler("GET", url, headers or {}, params or {}, None)
+        response = self._handler("GET", url, headers or {}, params or {}, None)
+        if ("/compare/" in url and (headers or {}).get("Accept") == "application/vnd.github+json"
+                and response.status_code == 200 and response.text.startswith("diff --git")):
+            baseline = url.rsplit("/", 1)[-1].split("...")[0]
+            return _FakeResp(200, {"status": "ahead", "merge_base_commit": {"sha": baseline}})
+        return response
 
     async def post(self, url: str, headers: dict | None = None, json: Any = None):
         req = {"method": "POST", "url": url, "headers": dict(headers or {}), "json": json}
@@ -236,6 +241,8 @@ def test_fetch_incremental_diff_compare_and_fallbacks():
     # 1. Incremental happy path
     def ok_compare(method, url, headers, params, body):
         assert "/compare/aaa1111...bbb2222" in url
+        if headers["Accept"] == "application/vnd.github+json":
+            return _FakeResp(200, {"status": "ahead", "merge_base_commit": {"sha": "aaa1111"}})
         assert headers["Accept"] == "application/vnd.github.diff"
         return _FakeResp(200, text=inc_diff)
 
@@ -260,9 +267,21 @@ def test_fetch_incremental_diff_compare_and_fallbacks():
     client2 = _MockGitHubClient(compare_404)
     res2 = asyncio.run(fetch_incremental_diff(client2, "o/r", 7, "base000", "bbb2222", "deadbeef", "tok"))
     assert res2.is_incremental is False
+    assert res2.diverged
     assert res2.incremental_from is None
     assert res2.diff == full_diff
     assert any("falling back to full PR diff" in n for n in res2.notes)
+
+    def diverged(method, url, headers, params, body):
+        if "/compare/" in url:
+            assert headers["Accept"] == "application/vnd.github+json"
+            return _FakeResp(200, {"status": "diverged", "merge_base_commit": {"sha": "base000"}})
+        return _FakeResp(200, text=full_diff)
+
+    rebased = asyncio.run(fetch_incremental_diff(
+        _MockGitHubClient(diverged), "o/r", 7, "base000", "bbb2222", "aaa1111", "tok"
+    ))
+    assert rebased.diverged and not rebased.is_incremental and rebased.diff == full_diff
 
     # 4. Full PR diff returns 406 -> falls back to PR files patches
     def pr_406(method, url, headers, params, body):
@@ -1344,7 +1363,176 @@ new file mode 100644
     ]
     # Sticky summary comment was PATCHed in place (still 1 sticky comment!) with exact incremental range
     assert len(issue_comments) == 1
-    assert "`aaa1111..bbb2222`" in issue_comments[0]["body"]
+    summary = issue_comments[0]["body"]
+    assert "`aaa1111..bbb2222`" in summary
+    assert "| Full review completed | `aaa1111`" in summary
+    assert "| Incremental review completed | `bbb2222`" in summary
+    assert summary.index("| Incremental review completed") < summary.index("| Full review completed")
+
+
+def test_partial_review_uses_full_pr_on_next_push(monkeypatch):
+    from review import publisher
+
+    calls = []
+    comments = []
+    diff = _file_diff("src/app.py", 4, prefix="x" * 250)
+
+    def gh_handler(method, url, headers, params, body):
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith("/pulls/46") or "/compare/" in url:
+            calls.append(url)
+            return _FakeResp(200, text=diff)
+        if method == "GET" and url.endswith("/issues/46/comments"):
+            return _FakeResp(200, comments)
+        if method in ("POST", "PATCH") and "/issues/" in url:
+            comments[:] = [{"id": 1, "body": body["body"]}]
+            return _FakeResp(201 if method == "POST" else 200, comments[0])
+        raise AssertionError((method, url))
+
+    gh = _MockGitHubClient(gh_handler)
+
+    def review(head, budget, *, force_full=False):
+        monkeypatch.setattr(publisher, "diff_budget", lambda: budget)
+        async def llm(messages, json_mode):
+            return json.dumps({"summary": "Change reviewed.", "effort": 1, "findings": []})
+
+        return asyncio.run(run_structured_review(
+            {"id": "reviewer"},
+            {"repo": "o/r", "pr_number": 46, "sha": head, "base_ref": "main", "github_token": "tok"},
+            force_full=force_full,
+            github_client=gh,
+            llm_call=llm,
+        ))
+
+    assert review("aaa1111", 200)["status"] == "completed"
+    assert "| Full review partial | `aaa1111`" in comments[0]["body"]
+    assert review("bbb2222", 100000)["status"] == "completed"
+    assert calls[-1].endswith("/pulls/46")
+    assert "| Full review completed | `bbb2222`" in comments[0]["body"]
+    assert review("ccc3333", 100000)["status"] == "completed"
+    assert calls[-1].endswith("/compare/bbb2222...ccc3333")
+    assert "| Incremental review completed | `ccc3333`" in comments[0]["body"]
+
+    # A full re-review of the same head replaces its history row.
+    assert review("ccc3333", 100000, force_full=True)["status"] == "completed"
+    assert comments[0]["body"].count("<!-- head:ccc3333 -->") == 1
+    assert "| Full review completed | `ccc3333`" in comments[0]["body"]
+
+
+def test_large_review_reuses_completed_batch_after_provider_failure(monkeypatch):
+    from review import publisher
+
+    monkeypatch.setattr(publisher, "diff_budget", lambda: 250)
+    diff = _file_diff("src/app.py", 35)
+    prompts = []
+    fail = True
+
+    def github(method, url, headers, params, body):
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith("/pulls/47"):
+            return _FakeResp(200, text=diff)
+        return _FakeResp(200, []) if method == "GET" else _FakeResp(201, {"id": 47})
+
+    async def llm(messages, _):
+        prompt = messages[-1]["content"]
+        if "Line-numbered diff:" in prompt:
+            prompts.append(prompt)
+            if fail and len(prompts) == 2:
+                raise RuntimeError("provider unavailable")
+        return json.dumps({"summary": "Reviewed", "findings": []})
+
+    async def run():
+        return await run_structured_review(
+            {"id": "reviewer"},
+            {"repo": "o/r", "pr_number": 47, "sha": "abc123", "base_ref": "main", "github_token": "tok"},
+            github_client=_MockGitHubClient(github), llm_call=llm,
+        )
+
+    assert asyncio.run(run())["status"] == "failed"
+    first_batch, failed_batch = prompts
+    fail = False
+    completed = asyncio.run(run())
+    assert completed["status"] == "completed"
+    assert prompts.count(first_batch) == 1
+    assert prompts.count(failed_batch) == 2
+    assert "[R35]" in prompts[-1]
+    assert any("reused=1" in line for line in completed["logs"])
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_base_sha_change_retires_left_anchors_at_same_head(renamed):
+    repo, pr, head = "o/r", 49, "abc123"
+    set_last_reviewed_sha(repo, pr, head, base_ref="main", base_sha="oldbase")
+    findings = [
+        {"fingerprint": dm.finding_fingerprint("src/app.py", side, "bug", side),
+         "file": "src/app.py", "start_line": 1, "end_line": 1, "side": side, "title": side}
+        for side in ("LEFT", "RIGHT")
+    ]
+    save_pr_findings(repo, pr, findings, head_sha=head)
+
+    def github(method, url, headers, params, body):
+        assert "/compare/" not in url
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith("/pulls/49"):
+            diff = _file_diff("src/app.py", 4)
+            if renamed:
+                diff = diff.replace("b/src/app.py", "b/src/renamed.py")
+            return _FakeResp(200, text=diff)
+        return _FakeResp(200, []) if method == "GET" else _FakeResp(201, {"id": 49})
+
+    async def llm(*_):
+        return json.dumps({"summary": "Reviewed after base advance.", "findings": []})
+
+    result = asyncio.run(run_structured_review(
+        {"id": "reviewer"},
+        {"repo": repo, "pr_number": pr, "sha": head, "base_ref": "main",
+         "base_sha": "newbase", "github_token": "tok"},
+        github_client=_MockGitHubClient(github), llm_call=llm,
+    ))
+    assert result["status"] == "completed"
+    assert [finding["side"] for finding in result["findings"]] == ["RIGHT"]
+    assert [finding["side"] for finding in list_pr_findings(repo, pr, state="outdated")] == ["LEFT"]
+    expected_path = "src/renamed.py" if renamed else "src/app.py"
+    assert result["findings"][0]["file"] == expected_path
+    assert [finding["file"] for finding in list_pr_findings(repo, pr, state="open")] == [expected_path]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_inline_publish_retains_findings_after_lost_post_response(accepted):
+    import httpx
+
+    published = []
+    finding = {"file": "src/app.py", "start_line": 1, "end_line": 1, "title": "Handle empty input",
+               "fingerprint": "finding-one"}
+    new_finding = {**finding, "title": "Handle null input", "fingerprint": "finding-two"}
+
+    def github(method, url, headers, params, body):
+        if url.endswith("/pulls/48/reviews"):
+            if method == "POST":
+                published.append({"id": 1, "commit_id": body["commit_id"], "body": body["body"]})
+                raise httpx.ReadTimeout("Lost response")
+            return _FakeResp(200, published if accepted else [])
+        if method == "GET":
+            return _FakeResp(200, [])
+        return _FakeResp(201, {"id": 2})
+
+    async def send(findings):
+        return await publish_review(
+            "o/r", 48, "abc123", {"summary": "Reviewed"}, findings,
+            agent_key="reviewer", agent_name="Reviewer", github_token="tok",
+            delivery_key="test-review-48", client=_MockGitHubClient(github),
+        )
+
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(send([finding]))
+    result = asyncio.run(send([new_finding]))
+    assert len(published) == 1
+    assert result["review_id"] == (1 if accepted else None) and result["pr_comment_posted"]
+    assert result["fallback_count"] == (1 if accepted else 2)
+    assert {item["fingerprint"] for item in result["findings"]} == {"finding-one", "finding-two"}
 
 
 def test_publish_review_multiline_422_succeeds_on_single_line_retry():
@@ -1847,7 +2035,7 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
         if "/contents/" in url:
             return _FakeResp(404)
         if "/compare/" in url:
-            return _FakeResp(404, {"message": "Not Found"})
+            return _FakeResp(503, {"message": "Unavailable"})
         if method == "GET" and url.endswith("/pulls/21"):
             return _FakeResp(200, text=_file_diff("app.py", 2))
         if method == "GET" and url.endswith("/issues/21/comments"):

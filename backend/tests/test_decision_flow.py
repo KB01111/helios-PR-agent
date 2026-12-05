@@ -361,6 +361,8 @@ def test_marker_cleanup_never_races_a_registration_in_flight(env):
 
 
 def test_recent_list_reads_only_the_newest_records(env, monkeypatch):
+    timestamps = iter(f"2026-01-01T00:00:{second:02d}+00:00" for second in range(1, 31))
+    monkeypatch.setattr(store, "_now_iso", lambda: next(timestamps))
     for n in range(1, 31):
         store.eval_register("o/r", n, SHA, {"state": "dispatched"})
     loaded = []

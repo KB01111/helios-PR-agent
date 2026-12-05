@@ -13,6 +13,8 @@
     // Public https:// base URL of the FastAPI backend (no trailing slash).
     "BACKEND_URL": "https://helios-pr-agent.fastapicloud.dev",
     "BACKUP_BACKEND_URL": "https://pr-agent-backup.kbhelios.dpdns.org",
+    "OPERATIONS_BACKEND": "backup",
+    "REVIEW_OPERATOR_REPO": "KB01111/helios-PR-agent",
     // Clerk publishable key (public). The Worker derives the JWKS URL from it.
     "CLERK_PUBLISHABLE_KEY": "pk_test_ZXBpYy1ibG93ZmlzaC0yMDk3LmNsZXJrLmFjY291bnRzLmRldiQ",
     // Who may use the dashboard: Clerk user ids (user_...) and/or org ids (org_...), comma-separated.

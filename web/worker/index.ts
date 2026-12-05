@@ -10,15 +10,18 @@
 // * Only allowlisted Clerk users / orgs get through, and only to an explicit
 //   list of backend routes (worker/routes.ts).
 import { AuthError, verifySession, type AuthEnv } from "./auth";
-import { BACKEND_HEADER, listBackends, pickBackend, type BackendEnv } from "./backends";
+import { BACKEND_HEADER, accessHeaders, listBackends, pickOperationsBackend, type BackendEnv } from "./backends";
 import { autoConfigureGitHubApp, completeManifest, ManifestError } from "./github-app";
 import { isAllowedRoute, timeoutFor } from "./routes";
 
 export interface Env extends AuthEnv, BackendEnv {
   ASSETS: Fetcher;
+  REVIEW_OPERATOR_REPO?: string;
+  REVIEW_OPERATOR_TOKEN?: string;
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_WEBHOOK_BYTES = 5 * MAX_BODY_BYTES;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Cache-Control": "no-store",
@@ -33,13 +36,43 @@ function json(body: unknown, status = 200, extra: Record<string, string> = {}): 
   });
 }
 
+async function operatorRequest(request: Request, env: Env, path: string): Promise<Response | null> {
+  const repo = env.REVIEW_OPERATOR_REPO?.toLowerCase();
+  const token = env.REVIEW_OPERATOR_TOKEN;
+  if (!repo || !token || !env.OPERATIONS_BACKEND) return null;
+  const match = /^\/repos\/([^/]+\/[^/]+)\/pulls\/[1-9]\d*\/review$/.exec(path);
+  const trigger = request.method === "POST" && match?.[1].toLowerCase() === repo;
+  const receipt = request.method === "GET" && /^\/runs\/rev-[a-f0-9]+$/.test(path);
+  if (!trigger && !receipt) return null;
+  const encode = new TextEncoder();
+  const supplied = encode.encode(request.headers.get("Authorization") ?? "");
+  const expected = encode.encode(`Bearer ${token}`);
+  if (supplied.byteLength !== expected.byteLength || !crypto.subtle.timingSafeEqual(supplied, expected)) return null;
+  if (trigger) {
+    const body = await request.json<{ force_full?: boolean }>().catch(() => ({} as { force_full?: boolean }));
+    const queued = new Request(request.url, {
+      method: "POST",
+      body: JSON.stringify({ force_full: body.force_full === true, queued: true }),
+    });
+    return proxy(queued, env, path, "review-operator");
+  }
+  const upstream = await proxy(request, env, path, "review-operator");
+  if (!upstream.ok) return upstream;
+  const run = await upstream.clone().json<{ repo?: string; action?: string }>().catch(() => null);
+  return run?.repo?.toLowerCase() === repo && run.action === "manual"
+    ? upstream
+    : json({ detail: "run not found" }, 404);
+}
+
 async function proxy(request: Request, env: Env, path: string, userId: string): Promise<Response> {
-  const backend = pickBackend(env, request.headers.get(BACKEND_HEADER));
+  const backend = path === "/health" && env.OPERATIONS_BACKEND
+    ? listBackends(env).find((entry) => entry.id === "primary")
+    : pickOperationsBackend(env, request.headers.get(BACKEND_HEADER));
   if (!backend?.url) return json({ detail: "no backend is configured on the dashboard Worker (BACKEND_URL)" }, 503);
   const secretName = backend.id === "primary" ? "BACKEND_API_TOKEN" : "BACKUP_BACKEND_API_TOKEN";
 
   const url = new URL(request.url);
-  const headers = new Headers({ Accept: "application/json", "X-PR-Agent-Dashboard-User": userId });
+  const headers = new Headers({ Accept: "application/json", "X-PR-Agent-Dashboard-User": userId, ...accessHeaders(backend) });
   if (backend.token) headers.set("Authorization", `Bearer ${backend.token}`);
 
   let body: ArrayBuffer | undefined;
@@ -77,14 +110,40 @@ async function proxy(request: Request, env: Env, path: string, userId: string): 
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
-async function handleApi(request: Request, env: Env): Promise<Response> {
+export async function handleApi(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.slice("/api".length) || "/";
+
+  if (path === "/webhooks/github" && request.method === "POST" && env.OPERATIONS_BACKEND) {
+    const backend = pickOperationsBackend(env);
+    if (!backend?.url) return json({ detail: "review backend is unavailable" }, 503);
+    const signature = request.headers.get("X-Hub-Signature-256") ?? "";
+    if (!/^sha256=[a-f0-9]{64}$/i.test(signature)) return json({ detail: "invalid GitHub signature" }, 401);
+    const declared = request.headers.get("Content-Length");
+    if (declared && Number(declared) > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
+    // Content-Length can be absent or inaccurate; enforce the limit on the bytes
+    // actually received and forward those exact bytes for HMAC verification.
+    const body = await request.arrayBuffer();
+    if (body.byteLength > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
+    const headers = new Headers(accessHeaders(backend));
+    for (const name of ["Content-Type", "X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"]) {
+      const value = request.headers.get(name);
+      if (value) headers.set(name, value);
+    }
+    headers.set("Content-Length", String(body.byteLength));
+    // The Dokploy backend verifies the HMAC over the original request body.
+    return fetch(`${backend.url}/webhooks/github`, {
+      method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(15000),
+    });
+  }
 
   // Public: lets the SPA boot without the key baked into the build.
   if (path === "/public-config" && request.method === "GET") {
     return json({ clerkPublishableKey: env.CLERK_PUBLISHABLE_KEY ?? "" }, 200, { "Cache-Control": "public, max-age=300" });
   }
+
+  const operator = await operatorRequest(request, env, path);
+  if (operator) return operator;
 
   let session;
   try {
@@ -95,20 +154,23 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   if (path === "/me" && request.method === "GET") {
-    const backends = session.authorized ? listBackends(env).map(({ id, label, ready, url }) => ({ id, label, ready, url })) : [];
+    const backends = session.authorized ? listBackends(env)
+      .filter((entry) => !env.OPERATIONS_BACKEND || entry.id === env.OPERATIONS_BACKEND)
+      .map(({ id, label, ready, url }) => ({ id, label, ready, url })) : [];
     return json({
       userId: session.userId,
       orgId: session.orgId,
       authorized: session.authorized,
       backends,
-      defaultBackend: session.authorized ? (pickBackend(env)?.id ?? null) : null,
+      defaultBackend: session.authorized ? (pickOperationsBackend(env)?.id ?? null) : null,
+      webhookBase: session.authorized && env.OPERATIONS_BACKEND ? `${url.origin}/api` : null,
     });
   }
   if (!session.authorized) {
     return json({ detail: `user ${session.userId} is not on the dashboard allowlist` }, 403);
   }
   if (path === "/github-app/manifest/complete" && request.method === "POST") {
-    const backend = pickBackend(env, request.headers.get(BACKEND_HEADER));
+    const backend = pickOperationsBackend(env, request.headers.get(BACKEND_HEADER));
     if (!backend) return json({ detail: "no backend is configured on the dashboard Worker" }, 503);
     try {
       const body = (await request.json().catch(() => ({}))) as { code?: unknown };
@@ -119,7 +181,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     }
   }
   if (path === "/github-app/auto-setup" && request.method === "POST") {
-    const backend = pickBackend(env, request.headers.get(BACKEND_HEADER));
+    const backend = pickOperationsBackend(env, request.headers.get(BACKEND_HEADER));
     if (!backend) return json({ detail: "no backend is configured on the dashboard Worker" }, 503);
     try {
       const body = (await request.json().catch(() => ({}))) as { force_webhook?: boolean; enable_repos?: boolean };
@@ -127,6 +189,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
         await autoConfigureGitHubApp(backend, {
           forceWebhook: Boolean(body.force_webhook),
           enableRepos: Boolean(body.enable_repos),
+          webhookBase: env.OPERATIONS_BACKEND ? `${url.origin}/api` : undefined,
         }),
       );
     } catch (err) {

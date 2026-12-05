@@ -143,6 +143,13 @@ def _constant_time_equal(left: str, right: str) -> bool:
         return False
 
 
+def _review_operator_ok(request: Request, repo: str) -> bool:
+    token = os.getenv("BACKEND_REVIEW_TOKEN", "").strip()
+    scope = os.getenv("BACKEND_REVIEW_REPO", "").strip().lower()
+    auth = (request.headers.get("Authorization") or "").strip()
+    return bool(token and scope == repo.lower() and _constant_time_equal(auth, f"Bearer {token}"))
+
+
 def _auth_ok(request: Request, *, allow_query_token: bool = False) -> bool:
     token = _get_api_token()
     if not token:
@@ -327,6 +334,9 @@ class ApproveBody(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
+    if _lightweight_only():
+        yield
+        return
     # Import the router once up front: concurrent first-time imports from
     # worker threads can hit Python's import-lock deadlock detection.
     try:
@@ -356,6 +366,17 @@ async def _lifespan(application: FastAPI):
 
 
 app = FastAPI(title="PR-Agent Cloud Backend", version="0.2.0", lifespan=_lifespan)
+
+
+def _lightweight_only() -> bool:
+    return os.getenv("PR_AGENT_LIGHTWEIGHT_ONLY", "").strip() == "1"
+
+
+@app.middleware("http")
+async def limit_lightweight_runtime(request: Request, call_next):
+    if _lightweight_only() and (request.method not in {"GET", "HEAD"} or request.url.path not in {"/", "/health"}):
+        return JSONResponse({"detail": "Review operations run on the Dokploy backend."}, status_code=503)
+    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,
@@ -918,6 +939,7 @@ async def _run_manual_review_for_pr(
     *,
     force_full: bool = False,
     agent_cfg: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the structured review engine + readiness recompute inline and persist a run record."""
     cfg = _agent_v2(agent_cfg) if isinstance(agent_cfg, dict) else (await _find_repo_agent(repo) or _agent_v2({
@@ -925,7 +947,7 @@ async def _run_manual_review_for_pr(
         "name": "PR Agent",
         "runtime_mode": "review_only",
     }))
-    run_id = _new_id("rev-")
+    run_id = run_id or _new_id("rev-")
     now = _now_iso()
     record: dict[str, Any] = {
         "run_id": run_id,
@@ -2703,6 +2725,7 @@ class FindingStateBody(BaseModel):
 
 class ManualReviewBody(BaseModel):
     force_full: bool = False
+    queued: bool = False
 
 
 @app.get("/repos/{owner}/{name}/memory")
@@ -3030,12 +3053,24 @@ async def trigger_manual_pr_review(
     name: str,
     pr_number: int,
     request: Request,
+    tasks: BackgroundTasks,
     body: ManualReviewBody = Body(default_factory=ManualReviewBody),
 ) -> dict[str, Any]:
-    _require_auth(request)
+    if not _review_operator_ok(request, f"{owner}/{name}"):
+        if os.getenv("BACKEND_REVIEW_TOKEN", "").strip() and not _get_api_token():
+            raise HTTPException(status_code=401, detail="invalid or missing API token")
+        _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
     await asyncio.to_thread(runtime_settings.refresh)
+    if body.queued:
+        run_id = _new_id("rev-")
+        await store.arset_json(f"run:{run_id}", {
+            "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
+            "status": "queued", "created_at": _now_iso(), "logs": [],
+        })
+        tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
+        return {"run_id": run_id, "status": "queued"}
     return await _run_manual_review_for_pr(repo, pr_num, force_full=body.force_full)
 
 

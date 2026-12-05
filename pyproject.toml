@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi[standard]>=0.165",
+  # FastAPI's telemetry adapter still passes legacy positional logger arguments.
+  "opentelemetry-api<1.46",
   "upstash-redis>=1.10",
   "redis>=8.2",
   "httpx>=0.29",

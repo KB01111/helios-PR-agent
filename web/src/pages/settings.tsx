@@ -108,6 +108,7 @@ export default function SettingsPage() {
   }, [q.data]);
 
   const backendUrl = activeBackendUrl(me.data);
+  const webhookBase = me.data?.webhookBase ?? backendUrl;
 
   const focusSecret = (key: string) => {
     setSecret({ key, value: "" });
@@ -379,7 +380,7 @@ export default function SettingsPage() {
         </SectionCard>
 
         {/* 3. Conditional 1-click GitHub App onboarding */}
-        {app.data && !app.data.configured && backendUrl && <CreateAppCard webhookBase={backendUrl} />}
+        {app.data && !app.data.configured && webhookBase && <CreateAppCard webhookBase={webhookBase} />}
 
         {/* 4. GitHub App & Webhook Diagnostics */}
         <SectionCard
@@ -486,8 +487,8 @@ export default function SettingsPage() {
                     type="url"
                     className="font-mono text-xs"
                   />
-                  {backendUrl && (
-                    <Button type="button" variant="outline" size="sm" onClick={() => setHookBase(backendUrl)} title="Use current backend URL">
+                  {webhookBase && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => setHookBase(webhookBase)} title="Use current webhook ingress">
                       <MagicWand /> Auto-fill
                     </Button>
                   )}

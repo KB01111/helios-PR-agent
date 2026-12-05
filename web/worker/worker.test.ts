@@ -1,7 +1,8 @@
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from "jose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { handleApi, type Env } from "./index";
 import { AuthError, frontendApiFromPublishableKey, isAllowed, verifySession, type AuthEnv } from "./auth";
-import { listBackends, pickBackend } from "./backends";
+import { accessHeaders, listBackends, pickBackend, pickOperationsBackend } from "./backends";
 import { autoConfigureGitHubApp, completeManifest } from "./github-app";
 import { isAllowedRoute } from "./routes";
 
@@ -122,6 +123,18 @@ describe("pickBackend", () => {
     expect(pickBackend(both)?.id).toBe("primary");
     expect(pickBackend(both, "backup")).toMatchObject({ id: "backup", url: "https://b.dev", token: "t2" });
   });
+  it("keeps operational state on Dokploy even when an old client selects primary", () => {
+    const isolated = {
+      ...both, OPERATIONS_BACKEND: "backup" as const,
+      DOKPLOY_ACCESS_CLIENT_ID: "service-id", DOKPLOY_ACCESS_CLIENT_SECRET: "service-secret",
+    };
+    const backend = pickOperationsBackend(isolated, "primary");
+    expect(backend?.id).toBe("backup");
+    expect(accessHeaders(backend!)).toEqual({
+      "CF-Access-Client-Id": "service-id", "CF-Access-Client-Secret": "service-secret",
+    });
+    expect(pickOperationsBackend({ ...isolated, BACKUP_BACKEND_URL: "" })).toBeNull();
+  });
   it("falls back to the first backend that has a token", () => {
     expect(pickBackend({ ...both, BACKEND_API_TOKEN: "" })?.id).toBe("backup");
   });
@@ -215,5 +228,64 @@ describe("autoConfigureGitHubApp", () => {
     expect(updatedRepos).toEqual([]);
     expect(res.total_enabled).toBe(0);
     expect(res.installed_count).toBe(3);
+  });
+});
+
+describe("webhook ingress", () => {
+  const webhookEnv = {
+    OPERATIONS_BACKEND: "backup",
+    BACKUP_BACKEND_URL: "https://b.dev",
+    BACKUP_BACKEND_API_TOKEN: "t2",
+  } as unknown as Env;
+
+  const requestWith = (body: ReadableStream<Uint8Array>) => {
+    const init = {
+      method: "POST",
+      headers: { "X-Hub-Signature-256": `sha256=${"a".repeat(64)}` },
+      body,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" };
+    return new Request("https://dash.example.dev/api/webhooks/github", init);
+  };
+
+  it("rejects an oversized body with no Content-Length before forwarding", async () => {
+    const forwarded = vi.fn();
+    vi.stubGlobal("fetch", forwarded);
+    try {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1));
+          controller.close();
+        },
+      });
+      const res = await handleApi(requestWith(stream), webhookEnv);
+      expect(res.status).toBe(413);
+      expect(forwarded).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("forwards the exact accepted bytes and derives Content-Length", async () => {
+    const bytes = new TextEncoder().encode('{"zen":"hello"}');
+    const forwarded = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", forwarded);
+    try {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      const res = await handleApi(requestWith(stream), webhookEnv);
+      expect(res.status).toBe(200);
+      expect(forwarded).toHaveBeenCalledTimes(1);
+      const [url, init] = forwarded.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe("https://b.dev/webhooks/github");
+      expect(new Uint8Array(init.body as ArrayBuffer)).toEqual(bytes);
+      expect(new Headers(init.headers).get("Content-Length")).toBe(String(bytes.byteLength));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

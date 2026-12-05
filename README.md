@@ -99,6 +99,33 @@ private repos, the GitHub token needs `repo` scope.
   suppression, and finding fingerprinting for incremental `compare` reviews without
   duplicate comments). Reads `.pragent.yaml`/`.pragent.yml` from the PR's **base branch
   only** (cached by blob SHA).
+  The sticky GitHub review comment shows the ten latest reviewed commits, with full
+  or incremental scope, coverage status, and completion time in UTC. The engine
+  verifies ancestry and falls back to a full review after a rebase or base change.
+  Large diffs use bounded batches with saved results so retrying the same review
+  resumes at unfinished work. Missing or oversized individual diff lines leave
+  coverage partial and cause the next review to use the full PR diff. Publication
+  is serialized per PR, with a delivery marker to recover accepted inline reviews
+  after a lost response. Run logs report batch coverage and provider timing and
+  report token counts when the provider supplies them.
+  Operators can configure `BACKEND_REVIEW_TOKEN` and `BACKEND_REVIEW_REPO` to
+  authorize manual reviews for one repository without sharing the dashboard's
+  administrative API token. A manual review uses the verified incremental scope
+  by default. Set `force_full` in the review request to rebuild the baseline.
+  The hosted dashboard routes review jobs and their state to Dokploy. FastAPI
+  Cloud serves the lightweight health endpoint. Dashboard reviews run as queued
+  jobs on Dokploy so they can finish after the browser request returns.
+  Set `PR_AGENT_LIGHTWEIGHT_ONLY=1` on the FastAPI Cloud deployment to disable
+  review jobs and webhook processing there. GitHub sends signed events to
+  `/api/webhooks/github` on the dashboard for the Dokploy backend.
+  The dashboard can accept a separate `REVIEW_OPERATOR_TOKEN` for the
+  `REVIEW_OPERATOR_REPO` repository. It can queue a review and read that
+  repository's manual run receipt. The dashboard's Dokploy and Cloudflare Access
+  credentials stay on the Worker.
+  The queue response includes a `run_id`. Read `/api/runs/{run_id}` on the
+  dashboard for status, coverage and publication results. On GitHub, later
+  pushes update the same review history comment with the new commit and scope.
+  An incremental request for an already-reviewed commit returns without adding a comment.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking

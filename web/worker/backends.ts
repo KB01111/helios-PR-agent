@@ -13,6 +13,9 @@ export interface BackendEnv {
   BACKEND_API_TOKEN?: string;
   BACKUP_BACKEND_URL?: string;
   BACKUP_BACKEND_API_TOKEN?: string;
+  OPERATIONS_BACKEND?: BackendId;
+  DOKPLOY_ACCESS_CLIENT_ID?: string;
+  DOKPLOY_ACCESS_CLIENT_SECRET?: string;
 }
 
 export interface Backend {
@@ -23,6 +26,7 @@ export interface Backend {
   token: string;
   /** URL and token both set */
   ready: boolean;
+  access?: { id: string; secret: string };
 }
 
 export const BACKEND_HEADER = "X-PR-Agent-Backend";
@@ -47,10 +51,12 @@ export function listBackends(env: BackendEnv): Backend[] {
     const tok = (token ?? "").trim();
     return { id, label, url: base, token: tok, ready: !!base && !!tok };
   };
-  return [
-    make("primary", "Primary", env.BACKEND_URL, env.BACKEND_API_TOKEN),
-    make("backup", "Backup", env.BACKUP_BACKEND_URL, env.BACKUP_BACKEND_API_TOKEN),
-  ].filter((b) => b.url !== null);
+  const primary = make("primary", env.OPERATIONS_BACKEND ? "FastAPI Cloud" : "Primary", env.BACKEND_URL, env.BACKEND_API_TOKEN);
+  const backup = make("backup", env.OPERATIONS_BACKEND ? "Dokploy" : "Backup", env.BACKUP_BACKEND_URL, env.BACKUP_BACKEND_API_TOKEN);
+  if (env.DOKPLOY_ACCESS_CLIENT_ID && env.DOKPLOY_ACCESS_CLIENT_SECRET) {
+    backup.access = { id: env.DOKPLOY_ACCESS_CLIENT_ID, secret: env.DOKPLOY_ACCESS_CLIENT_SECRET };
+  }
+  return [primary, backup].filter((b) => b.url !== null);
 }
 
 /** The requested backend if it is configured, else the default one. */
@@ -59,4 +65,16 @@ export function pickBackend(env: BackendEnv, requested?: string | null): Backend
   const wanted = all.find((b) => b.id === requested);
   if (wanted) return wanted;
   return all.find((b) => b.ready) ?? all[0] ?? null;
+}
+
+export function pickOperationsBackend(env: BackendEnv, requested?: string | null): Backend | null {
+  if (!env.OPERATIONS_BACKEND) return pickBackend(env, requested);
+  return listBackends(env).find((backend) => backend.id === env.OPERATIONS_BACKEND) ?? null;
+}
+
+export function accessHeaders(backend: Backend): Record<string, string> {
+  return backend.access ? {
+    "CF-Access-Client-Id": backend.access.id,
+    "CF-Access-Client-Secret": backend.access.secret,
+  } : {};
 }

@@ -11,8 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import re
+import sys
+import time
+import uuid
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
@@ -24,7 +29,7 @@ try:  # cwd=backend / PYTHONPATH=backend
     import store
     from sandboxes.providers_review import (
         GITHUB_API,
-        _find_previous_review,
+        _find_previous_review_comment,
         _head_moved,
         diff_budget,
         review_marker,
@@ -36,13 +41,14 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import store  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         GITHUB_API,
-        _find_previous_review,
+        _find_previous_review_comment,
         _head_moved,
         diff_budget,
         review_marker,
     )
     from backend.sandboxes.safety import UnsafeSandboxInput, safe_repo  # type: ignore[no-redef]
 
+from .batches import batch_cache_key, plan_batches
 from .config import (
     RepoConfig,
     load_repo_config,
@@ -112,14 +118,18 @@ def pr_last_reviewed_key(repo: str, pr_number: int) -> str:
     return f"prrev:{_norm_repo(repo)}:{int(pr_number)}"
 
 
-def get_last_reviewed_sha(repo: str, pr_number: int) -> str | None:
+def _review_checkpoint(repo: str, pr_number: int) -> tuple[str | None, bool, str, str]:
     if not dm.valid_repo(repo) or int(pr_number) <= 0:
-        return None
-    raw = store.rget(pr_last_reviewed_key(repo, pr_number))
-    if not raw:
-        return None
-    val = raw.strip()
-    return val or None
+        return None, False, "", ""
+    raw = (store.rget(pr_last_reviewed_key(repo, pr_number)) or "").strip()
+    if raw.startswith("{"):
+        checkpoint = json.loads(raw)
+        return checkpoint["head"], checkpoint["partial"], checkpoint["base_ref"], checkpoint["base_sha"]
+    return raw.removeprefix("partial:") or None, raw.startswith("partial:"), "", ""
+
+
+def get_last_reviewed_sha(repo: str, pr_number: int) -> str | None:
+    return _review_checkpoint(repo, pr_number)[0]
 
 
 _UNSET = object()
@@ -135,6 +145,9 @@ def set_last_reviewed_sha(
     head_sha: str,
     *,
     expected_sha: Any = _UNSET,
+    partial: bool = False,
+    base_ref: str = "",
+    base_sha: str = "",
 ) -> bool:
     sha = (head_sha or "").strip()
     if not sha or not dm.valid_repo(repo) or int(pr_number) <= 0:
@@ -144,8 +157,10 @@ def set_last_reviewed_sha(
             cur = get_last_reviewed_sha(repo, pr_number)
             if (cur or "").lower() != str(expected_sha or "").strip().lower():
                 return False
-        store.rset(pr_last_reviewed_key(repo, pr_number), sha, ex=dm.FINDING_TTL_S)
-        return True
+        value = f"partial:{sha}" if partial else sha
+        if base_ref or base_sha:
+            value = json.dumps({"head": sha, "partial": partial, "base_ref": base_ref, "base_sha": base_sha})
+        return store.rset(pr_last_reviewed_key(repo, pr_number), value, ex=dm.FINDING_TTL_S)
 
 
 def _read_index_fps(repo: str, pr_number: int) -> list[str]:
@@ -343,7 +358,10 @@ def set_finding_state(
             rec["state_reason"] = str(reason)[:500]
         if by is not None:
             rec["state_by"] = str(by)[:80]
-        store.rset_json(fkey, rec, ex=dm.FINDING_TTL_S)
+        saved = store.rset_json(fkey, rec, ex=dm.FINDING_TTL_S)
+        if saved and cur_state != norm_state and norm_state in {"resolved", "dismissed"}:
+            log.info("review_metrics: finding_outcome repo=%s pr=%s state=%s severity=%s",
+                     repo, pr_number, norm_state, rec.get("severity"))
         return rec
 
 
@@ -583,6 +601,39 @@ def _escape_md_cell(value: str) -> str:
     return " ".join(str(value or "").replace("|", "\\|").split())
 
 
+_HISTORY_HEADER = (
+    "### Review history\n\n"
+    "| Status | Commit | Finished (UTC) |\n"
+    "|---|---|---|"
+)
+_HISTORY_ROW = re.compile(
+    r"\| (?:Full|Incremental) review (?:completed|partial) \| "
+    r"`[a-zA-Z0-9_-]{1,7}` <!-- head:([a-zA-Z0-9_-]{1,64}) --> \| "
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} \|"
+)
+
+
+def _render_review_history(
+    previous_body: str, marker: str, head_sha: str, *, incremental: bool, partial: bool
+) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", head_sha):
+        return ""
+    prefix = f"{marker}\n\n{_HISTORY_HEADER}\n"
+    rows = []
+    if previous_body.startswith(prefix):
+        for line in previous_body[len(prefix):].splitlines()[:10]:
+            match = _HISTORY_ROW.fullmatch(line)
+            if not match:
+                break
+            if match[1].lower() != head_sha.lower():
+                rows.append(line)
+    scope = "Incremental" if incremental else "Full"
+    status = "partial" if partial else "completed"
+    finished = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    current = f"| {scope} review {status} | `{head_sha[:7]}` <!-- head:{head_sha} --> | {finished} |"
+    return "\n".join([_HISTORY_HEADER, current, *rows[:9]])
+
+
 def render_summary_comment(
     walkthrough: dict[str, Any],
     findings: Sequence[dict[str, Any]],
@@ -596,6 +647,7 @@ def render_summary_comment(
     cut_notes: Sequence[str] | None = None,
     pre_merge_checks: Sequence[dict[str, Any]] | None = None,
     linked_issues: Sequence[dict[str, Any]] | None = None,
+    review_history: str = "",
 ) -> str:
     """Render the sticky PR summary issue comment (with marker, walkthrough, file table,
     effort badge, Mermaid diagram, findings table, applied learnings, and 422 fallback block)."""
@@ -621,6 +673,7 @@ def render_summary_comment(
 
     sections: list[str] = [
         marker,
+        *([review_history] if review_history else []),
         f"## \U0001f916 {agent_name} — Code Review",
         " · ".join(meta_bits),
     ]
@@ -838,6 +891,8 @@ async def publish_review(
     allow_inline: bool = True,
     pre_merge_checks: Sequence[dict[str, Any]] | None = None,
     linked_issues: Sequence[dict[str, Any]] | None = None,
+    partial: bool = False,
+    delivery_key: str | None = None,
     client: Any = None,
 ) -> dict[str, Any]:
     """Publish ONE GitHub PR review with inline comments + ONE upserted sticky summary comment.
@@ -885,7 +940,49 @@ async def publish_review(
             if head_sha:
                 review_payload["commit_id"] = head_sha
 
-            resp = await http_client.post(reviews_url, headers=headers, json=review_payload)
+            journal_key = f"review-delivery:{delivery_key}" if delivery_key else None
+            journal = await store.arget_json(journal_key) if journal_key else None
+            inline_findings = findings_list
+            if isinstance(journal, dict):
+                delivery_marker = journal["marker"]
+                recovered = journal.get("review")
+                if not recovered:
+                    for page in range(1, 21):
+                        lookup = await http_client.get(
+                            reviews_url, headers=headers, params={"per_page": 100, "page": page}
+                        )
+                        if lookup.status_code != 200:
+                            raise RuntimeError(f"review delivery lookup failed HTTP {lookup.status_code}")
+                        reviews = lookup.json()
+                        recovered = next(
+                            (review for review in reviews if review.get("commit_id") == head_sha
+                             and str(review.get("body") or "").endswith(delivery_marker)),
+                            None,
+                        )
+                        if recovered or len(reviews) < 100:
+                            break
+                journaled_findings = journal["findings"]
+                journaled_fingerprints = {item.get("fingerprint") for item in journaled_findings}
+                additional_findings = [
+                    item for item in findings_list if item.get("fingerprint") not in journaled_fingerprints
+                ]
+                findings_list = [*journaled_findings, *additional_findings]
+                if recovered:
+                    resp = httpx.Response(200, json=recovered)
+                    inline_findings = journaled_findings
+                    fallback_findings = additional_findings
+                else:
+                    # Preserve the claim and publish in the sticky summary. A
+                    # missing receipt cannot establish that the POST failed.
+                    resp = httpx.Response(503)
+            else:
+                if journal_key:
+                    delivery_marker = f"<!-- pr-agent-delivery:{uuid.uuid4().hex} -->"
+                    review_payload["body"] += f"\n\n{delivery_marker}"
+                    journal = {"marker": delivery_marker, "findings": findings_list}
+                    if not await store.arset_json(journal_key, journal, ex=dm.FINDING_TTL_S, nx=True):
+                        raise RuntimeError("could not claim inline review delivery")
+                resp = await http_client.post(reviews_url, headers=headers, json=review_payload)
 
             # Retry once as single-line comments if multi-line triggered 422
             if resp.status_code == 422 and has_multiline:
@@ -898,9 +995,11 @@ async def publish_review(
 
             if resp.status_code in (200, 201):
                 review_posted = True
-                inline_count = len(findings_list)
+                inline_count = len(inline_findings)
                 data = resp.json() if hasattr(resp, "json") else {}
                 if isinstance(data, dict):
+                    if journal_key:
+                        await store.arset_json(journal_key, {**journal, "review": data}, ex=dm.FINDING_TTL_S)
                     if data.get("id") is not None:
                         review_id = int(data["id"])
                     # Capture inline comment IDs directly from response or review comments endpoint
@@ -920,9 +1019,13 @@ async def publish_review(
                             log.warning("review.publisher: failed fetching inline comment IDs (%s)", type(exc).__name__)
                     if posted_comments:
                         _match_posted_comments_to_findings(
-                            repo, pr_int, findings_list, posted_comments, persist=persist_comment_ids
+                            repo, pr_int, inline_findings, posted_comments, persist=persist_comment_ids
                         )
+            elif resp.status_code >= 500 or resp.status_code == 408:
+                fallback_findings = list(findings_list)
             elif resp.status_code == 422:
+                if journal_key:
+                    await asyncio.to_thread(store.rdelete, journal_key)
                 log.warning(
                     "review.publisher: GitHub rejected inline comments with HTTP 422 for %s#%s; moving %d finding(s) to sticky summary",
                     repo,
@@ -931,6 +1034,8 @@ async def publish_review(
                 )
                 fallback_findings = list(findings_list)
             else:
+                if journal_key:
+                    await asyncio.to_thread(store.rdelete, journal_key)
                 log.warning(
                     "review.publisher: PR review post returned HTTP %s for %s#%s; moving findings to sticky summary",
                     resp.status_code,
@@ -951,24 +1056,31 @@ async def publish_review(
                 for sf in summary_findings
             ]
 
-        summary_body = render_summary_comment(
-            walkthrough,
-            summary_findings,
-            agent_key=agent_key,
-            agent_name=agent_name,
-            head_sha=head_sha,
-            incremental_from=incremental_from,
-            applied_learnings=applied_learnings,
-            fallback_findings=fallback_findings,
-            cut_notes=cut_notes,
-            pre_merge_checks=pre_merge_checks,
-            linked_issues=linked_issues,
-        )
         marker = review_marker(agent_key)
         comments_url = f"{GITHUB_API}/repos/{repo}/issues/{pr_int}/comments"
         try:
-            existing_id = await _find_previous_review(http_client, comments_url, headers, marker)
-            if existing_id:
+            previous = await _find_previous_review_comment(
+                http_client, comments_url, headers, marker, strict=bool(delivery_key)
+            )
+            summary_body = render_summary_comment(
+                walkthrough,
+                summary_findings,
+                agent_key=agent_key,
+                agent_name=agent_name,
+                head_sha=head_sha,
+                incremental_from=incremental_from,
+                applied_learnings=applied_learnings,
+                fallback_findings=fallback_findings,
+                cut_notes=cut_notes,
+                pre_merge_checks=pre_merge_checks,
+                linked_issues=linked_issues,
+                review_history=_render_review_history(
+                    previous[1] if previous else "", marker, head_sha,
+                    incremental=bool(incremental_from), partial=partial,
+                ),
+            )
+            if previous:
+                existing_id = previous[0]
                 sresp = await http_client.patch(
                     f"{GITHUB_API}/repos/{repo}/issues/comments/{existing_id}",
                     headers=headers,
@@ -1009,7 +1121,7 @@ async def publish_review(
         "inline_count": inline_count,
         "fallback_count": len(fallback_findings),
         "inline_fallback": bool(fallback_findings),
-        "findings": findings_list,
+        "findings": findings_list if pr_comment_posted else inline_findings if review_posted else findings_list,
     }
     if summary_error is not None:
         result["summary_error"] = summary_error
@@ -1061,6 +1173,9 @@ async def _verify_pr_head(
     pr_number: int,
     expected_sha: str,
     github_token: str,
+    *,
+    base_ref: str = "",
+    base_sha: str = "",
 ) -> str:
     """Confirm the PR's current head SHA on GitHub before publishing.
 
@@ -1090,6 +1205,11 @@ async def _verify_pr_head(
         actual = str(head.get("sha") or "").strip().lower()
         if not actual:
             return "unknown"
+        base = data.get("base") or {}
+        if (base_ref and base.get("ref") != base_ref) or (base_sha and base.get("sha") != base_sha):
+            return "moved"
+        if data.get("state") == "closed":
+            return "moved"
         return "match" if actual == exp else "moved"
     except Exception:
         return "unknown"
@@ -1312,6 +1432,7 @@ async def run_structured_review(
 
     own_gh = github_client is None
     gh = github_client or httpx.AsyncClient(timeout=30.0)
+    publication = AsyncExitStack()
     try:
         # Best-effort metadata hydration if base_ref or head_sha missing
         if not base_ref or not head_sha:
@@ -1367,8 +1488,16 @@ async def run_structured_review(
                 )
 
         # 2. Fetch incremental or full diff
-        prior_reviewed_sha = get_last_reviewed_sha(repo, pr_number)
-        prev_sha = None if force_full else prior_reviewed_sha
+        prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha = _review_checkpoint(repo, pr_number)
+        base_changed = bool(
+            (prior_base_ref and prior_base_ref != base_ref)
+            or (prior_base_sha and prior_base_sha != base_sha)
+        )
+        if base_changed:
+            logs.append("review_only: PR base changed; reviewing the full PR diff.")
+        # Finding anchors still belong to the last published head. A partial
+        # review cannot seed the next incremental diff.
+        prev_sha = None if force_full or prior_partial or base_changed else prior_reviewed_sha
         try:
             fetched = await fetch_incremental_diff(
                 gh,
@@ -1407,12 +1536,14 @@ async def run_structured_review(
         invalidation_diff: ParsedDiff | None = None
         pr_diff_for_anchors: ParsedDiff | None = None if fetched.is_incremental else parsed_diff
         findings_reconciled = True
+        reset_anchors = fetched.diverged or (base_changed and prior_base_ref != base_ref)
 
         if fetched.is_incremental and parsed_diff.files:
             invalidation_diff = parsed_diff
         elif (
             has_open_existing
             and not fetched.is_incremental
+            and not reset_anchors
             and prior_reviewed_sha
             and head_sha
             and prior_reviewed_sha.lower() != head_sha.lower()
@@ -1430,6 +1561,8 @@ async def run_structured_review(
                 if delta_fetched.is_incremental:
                     if delta_fetched.diff.strip():
                         invalidation_diff = parse_unified_diff(delta_fetched.diff)
+                elif delta_fetched.diverged:
+                    reset_anchors = True
                 else:
                     invalidation_diff = None
                     findings_reconciled = False
@@ -1466,6 +1599,43 @@ async def run_structured_review(
             invalidation_diff,
             pr_diff=pr_diff_for_anchors if has_open_left else None,
         )
+        if reset_anchors or base_changed:
+            for finding in existing_findings:
+                # LEFT lines are tied to the old PR base. RIGHT lines remain
+                # tied to the head and can still use a verified head-to-head delta.
+                path = str(finding.get("file") or "")
+                file = parsed_diff.get_file(path, exact=True) or parsed_diff.get_file_by_old_path(path)
+                lost_right_anchor = file is None or any(
+                    line not in file.right_lines
+                    for line in (finding.get("start_line"), finding.get("end_line"))
+                )
+                if (finding.get("state", "open") == "open" and (
+                    reset_anchors or str(finding.get("side") or "").upper() == "LEFT" or lost_right_anchor
+                )):
+                    finding["state"] = "outdated"
+                    if finding.get("fingerprint"):
+                        staged_outdated_fps.append(finding["fingerprint"])
+                elif (
+                    file is not None
+                    and file.path != path
+                    and str(finding.get("side") or "RIGHT").upper() == "RIGHT"
+                ):
+                    # The base advance renamed the file. Keep the surviving RIGHT
+                    # finding attached to the current path instead of the removed one.
+                    finding["file"] = file.path
+                    fingerprint = str(finding.get("fingerprint") or "").strip()
+                    if fingerprint:
+                        staged_remaps[fingerprint] = {
+                            "file": file.path,
+                            "start_line": int(finding.get("start_line") or 1),
+                            "end_line": int(finding.get("end_line") or 1),
+                            "expected_file": path,
+                            "expected_start_line": int(finding.get("start_line") or 1),
+                            "expected_end_line": int(finding.get("end_line") or 1),
+                            "expected_head_sha": str(finding.get("head_sha") or ""),
+                        }
+            for fingerprint in staged_outdated_fps:
+                staged_remaps.pop(fingerprint, None)
         if staged_outdated_fps:
             logs.append(f"review_only: staged {len(staged_outdated_fps)} previous finding(s) as outdated.")
 
@@ -1475,19 +1645,52 @@ async def run_structured_review(
         budgeted_raw, budget_notes = budget_diff_by_risk(
             parsed_diff, budget, path_filters=path_filters, numbered=False
         )
-        numbered_selected, _ = select_budgeted_files(
+        numbered_selected, numbered_notes = select_budgeted_files(
             parsed_diff, budget, path_filters=path_filters, numbered=True
         )
         budgeted_numbered = "".join(chunk for _, chunk in numbered_selected)[:budget]
 
-        cut_notes = list(fetched.notes) + list(budget_notes)
+        cut_notes = list(dict.fromkeys([*fetched.notes, *budget_notes, *numbered_notes]))
+        sampled = any(
+            note.startswith(("truncated ", "omitted lower-priority file "))
+            or note.startswith("diff contains only generated/binary files; truncated ")
+            for note in numbered_notes
+        )
+        partial = any(
+            note.startswith("PR files fallback reached ")
+            for note in cut_notes
+        ) or any(line.startswith("Binary files or large patch omitted") for line in fetched.diff.splitlines())
+        batches = [budgeted_numbered]
+        if sampled:
+            full_numbered, _ = select_budgeted_files(
+                parsed_diff, max(200, sum(len(file.render_numbered()) + 1 for file in parsed_diff.files)),
+                path_filters=path_filters, numbered=True,
+            )
+            extra_batches, omitted = plan_batches(full_numbered, max(200, budget))
+            batches = extra_batches or batches
+            if omitted:
+                partial = True
+                cut_notes.append(f"{omitted} diff lines exceeded the per-batch budget.")
+        if partial:
+            logs.append("review_only: partial diff coverage; the next review will use the full PR diff.")
         for note in budget_notes[:10]:
             logs.append(f"review_only: {note}.")
 
         if not parsed_diff.files or not budgeted_raw.strip():
             logs.append("review_only: no reviewable diff lines after filtering.")
+            await publication.enter_async_context(
+                store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)
+            )
+            await publication.enter_async_context(asyncio.timeout(240))
+            if _review_checkpoint(repo, pr_number) != (
+                prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha
+            ):
+                logs.append("review_only: review checkpoint changed before the empty-diff update.")
+                return _review_result(status="failed", logs=logs, last_reviewed_sha=get_last_reviewed_sha(repo, pr_number))
             if github_client is None:
-                head_status = await _verify_pr_head(gh, repo, pr_number, head_sha, github_token)
+                head_status = await _verify_pr_head(
+                    gh, repo, pr_number, head_sha, github_token, base_ref=base_ref, base_sha=base_sha
+                )
                 if head_status == "moved":
                     logs.append("review_only: PR head moved on while reviewing; skipping bookmark update.")
                     return _review_result(
@@ -1526,7 +1729,10 @@ async def run_structured_review(
                     )
             final_no_diff_sha = prior_reviewed_sha
             if staged_committed and findings_reconciled and head_sha:
-                if set_last_reviewed_sha(repo, pr_number, head_sha, expected_sha=prior_reviewed_sha):
+                if set_last_reviewed_sha(
+                    repo, pr_number, head_sha, expected_sha=prior_reviewed_sha, partial=partial,
+                    base_ref=base_ref, base_sha=base_sha,
+                ):
                     final_no_diff_sha = head_sha
                 else:
                     final_no_diff_sha = get_last_reviewed_sha(repo, pr_number)
@@ -1595,16 +1801,32 @@ async def run_structured_review(
             )
             logs.append(f"review_only: Pass A walkthrough generated (effort={walkthrough.get('effort')}/5).")
 
-            raw_findings = await generate_findings(
-                parsed_diff,
-                pr_meta,
-                budgeted_diff=budgeted_numbered,
-                cut_notes=cut_notes,
-                config=merged_cfg,
-                memories=effective_memories,
-                client=llm_client,
-                llm_call=llm_call,
-                logs=logs,
+            raw_findings = []
+            reused_batches = 0
+            started = time.monotonic()
+            provider, model, _, _ = resolve_llm_runtime()
+            for batch in batches:
+                key = batch_cache_key(repo, pr_number, agent_key, head_sha, base_ref, base_sha,
+                                      provider, model, merged_cfg, effective_memories, batch)
+                saved = await store.arget_json(key) if sampled else None
+                if isinstance(saved, list):
+                    raw_findings.extend(dm.Finding.model_validate(item) for item in saved)
+                    reused_batches += 1
+                    continue
+                findings = await generate_findings(
+                    parsed_diff, pr_meta, budgeted_diff=batch,
+                    cut_notes=[] if sampled else cut_notes,
+                    config=merged_cfg, memories=effective_memories,
+                    client=llm_client, llm_call=llm_call, logs=logs,
+                )
+                if sampled:
+                    if not await store.arset_json(key, [item.model_dump(mode="json") for item in findings], ex=86400):
+                        raise LLMCallError("could not save review batch progress")
+                raw_findings.extend(findings)
+            logs.append(
+                f"review_metrics: scope={'incremental' if fetched.is_incremental else 'full'} "
+                f"files={len(parsed_diff.files)} batches={len(batches)} reused={reused_batches} "
+                f"partial={partial} analysis_ms={int(1000 * (time.monotonic() - started))}."
             )
             logs.append(f"review_only: Pass B emitted {len(raw_findings)} candidate finding(s).")
 
@@ -1701,11 +1923,22 @@ async def run_structured_review(
             f"nit_cap={verify_stats.get('dropped_nit_cap', 0)})."
         )
 
+        await publication.enter_async_context(
+            store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)
+        )
+        await publication.enter_async_context(asyncio.timeout(240))
+        if _review_checkpoint(repo, pr_number) != (
+            prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha
+        ):
+            logs.append("review_only: review checkpoint changed before publication; retry on the current head.")
+            return _review_result(status="failed", logs=logs, last_reviewed_sha=get_last_reviewed_sha(repo, pr_number))
         # 7. Head verification guard before committing invalidations or publishing.
         #    Treat lookup failure/empty SHA as unknown and refuse to publish stale or
         #    unverified reviews.
         if github_client is None:
-            head_status = await _verify_pr_head(gh, repo, pr_number, head_sha, github_token)
+            head_status = await _verify_pr_head(
+                gh, repo, pr_number, head_sha, github_token, base_ref=base_ref, base_sha=base_sha
+            )
             if head_status == "moved":
                 logs.append("review_only: PR head moved on while reviewing; skipping stale comment.")
                 return _review_result(
@@ -1750,12 +1983,14 @@ async def run_structured_review(
             github_token=github_token,
             incremental_from=fetched.incremental_from if fetched.is_incremental else None,
             applied_learnings=applied_learnings,
-            cut_notes=budget_notes,
+            cut_notes=cut_notes,
             all_open_findings=all_open_preview,
             persist_comment_ids=False,
             allow_inline=not anchor_diff_unavailable,
             pre_merge_checks=evaluated_pre_merge,
             linked_issues=evaluated_linked_issues,
+            partial=partial,
+            delivery_key=batch_cache_key(repo, pr_number, agent_key, head_sha, base_ref, base_sha),
             client=gh,
         )
         if pub["review_posted"]:
@@ -1803,8 +2038,11 @@ async def run_structured_review(
                 )
                 if applied_lbls:
                     logs.append(f"review_only: applied auto-labels {', '.join(applied_lbls)}.")
-            if head_sha and findings_reconciled:
-                if set_last_reviewed_sha(repo, pr_number, head_sha, expected_sha=prior_reviewed_sha):
+            if head_sha and findings_reconciled and (pub["pr_comment_posted"] or not pub["fallback_count"]):
+                if set_last_reviewed_sha(
+                    repo, pr_number, head_sha, expected_sha=prior_reviewed_sha, partial=partial,
+                    base_ref=base_ref, base_sha=base_sha,
+                ):
                     final_sha = head_sha
                 else:
                     final_sha = get_last_reviewed_sha(repo, pr_number)
@@ -1826,5 +2064,8 @@ async def run_structured_review(
             merged_config=merged_cfg,
         )
     finally:
-        if own_gh and hasattr(gh, "aclose"):
-            await gh.aclose()
+        try:
+            await publication.__aexit__(*sys.exc_info())
+        finally:
+            if own_gh and hasattr(gh, "aclose"):
+                await gh.aclose()

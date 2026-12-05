@@ -114,7 +114,7 @@ function makeApi(getToken: TokenGetter) {
     readiness: (repo: string, pr: number) => get<PullReadiness>(`${repoPath(repo)}/pulls/${pr}/readiness`),
     recompute: (repo: string, pr: number) => send<{ report: ReadinessReport }>("POST", `${repoPath(repo)}/pulls/${pr}/readiness/recompute`),
     review: (repo: string, pr: number, force_full = false) =>
-      send<ManualReview>("POST", `${repoPath(repo)}/pulls/${pr}/review`, { force_full }),
+      send<ManualReview>("POST", `${repoPath(repo)}/pulls/${pr}/review`, { force_full, queued: true }),
     setFinding: (repo: string, pr: number, fp: string, state: "dismissed" | "resolved" | "open", reason?: string) =>
       send<{ finding: Finding }>("POST", `${repoPath(repo)}/pulls/${pr}/findings/${fp}/state`, { state, reason }),
 
@@ -231,6 +231,7 @@ export interface Me {
   authorized: boolean;
   backends?: BackendInfo[];
   defaultBackend?: BackendId | null;
+  webhookBase?: string | null;
 }
 
 export interface Health {

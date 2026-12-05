@@ -5,11 +5,13 @@ Reuses the existing LLM routing, OpenRouter fallback, and glob helpers from
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import os
 import re
+import time
 from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
@@ -327,14 +329,60 @@ async def call_llm(
 
     async def _post(http_client: Any, target_model: str, use_json_mode: bool) -> Any:
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
+        if llm_provider == "openrouter" and (target_model == OPENROUTER_FALLBACK_MODEL or target_model.endswith(":free")):
+            payload["max_tokens"] = 3500
+            payload["reasoning"] = {"effort": "low"}
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
-        return await http_client.post(llm_url, headers=req_headers, json=payload)
+        is_free_router = llm_provider == "openrouter" and target_model == OPENROUTER_FALLBACK_MODEL
+        deadlines = (45, 90) if is_free_router else (90,)
+        for attempt, deadline in enumerate(deadlines, start=1):
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(deadline):
+                    response = await http_client.post(llm_url, headers=req_headers, json=payload)
+                break
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                if logs is not None:
+                    logs.append(
+                        f"review_metrics: provider={llm_provider} model={target_model} "
+                        f"outcome=timeout attempt={attempt} latency_ms={int(1000 * (time.monotonic() - started))}"
+                    )
+                if attempt == len(deadlines):
+                    raise LLMCallError(f"review model {target_model} exceeded the request deadline") from exc
+        if logs is not None:
+            usage = {}
+            if response.status_code == 200:
+                try:
+                    usage = response.json().get("usage") or {}
+                except (ValueError, AttributeError):
+                    pass
+            counts = " ".join(
+                f"{key}={usage[key]}" for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(usage, dict) and isinstance(usage.get(key), int)
+            )
+            logs.append(
+                f"review_metrics: provider={llm_provider} model={target_model} "
+                f"http={response.status_code} latency_ms={int(1000 * (time.monotonic() - started))}"
+                + (f" {counts}" if counts else "")
+            )
+        return response
 
     own = client is None
     http_client = client or httpx.AsyncClient(timeout=120.0)
     try:
         resp = await _post(http_client, send_model, json_mode)
+        if llm_provider == "opencode_go" and send_model == "deepseek-v4.1-flash-free" and resp.status_code == 429:
+            free_model = "google/gemma-4-26b-a4b-it:free"
+            free_provider, _, free_key, _ = resolve_llm_runtime(provider="openrouter", model=free_model)
+            if free_key:
+                llm_provider = free_provider
+                llm_key = free_key
+                llm_url, free_headers, send_model = llm_chat_request(free_provider, free_model, repo, pr_number)
+                req_headers = {"Authorization": f"Bearer {free_key}", "Content-Type": "application/json", **free_headers}
+                if logs is not None:
+                    logs.append("review: OpenCode free quota exhausted; using the configured OpenRouter free route.")
+                resp = await _post(http_client, send_model, json_mode)
         # Some free models/endpoints reject response_format; retry once without it.
         if json_mode and resp.status_code in (400, 422):
             if logs is not None:

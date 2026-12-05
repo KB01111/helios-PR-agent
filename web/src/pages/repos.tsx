@@ -217,7 +217,7 @@ export default function ReposPage() {
   if (q.loading && !q.data) return <PageSkeleton cards={3} />;
   if (q.error) return <ErrorBox error={q.error} onRetry={q.reload} />;
   const { app, agents, me } = q.data!;
-  const webhookBase = activeBackendUrl(me);
+  const webhookBase = me?.webhookBase ?? activeBackendUrl(me);
   const target = agentId || agents[0]?.id || NEW_AGENT;
   const enabledCount = rows.filter((r) => r.agents.length).length;
   const installedCount = rows.filter((r) => r.installed).length;
