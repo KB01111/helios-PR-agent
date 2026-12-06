@@ -21,10 +21,27 @@ Routes each PR agent run to the cheapest provider with quota headroom.
   in-memory counters when `store is None`).
 - Any provider exception → fallback to `ReviewOnlyProvider` (unless already
   `review_only`, which returns `failed`).
+- Design agents (`agent_kind: design`) use `backend/design/` for an independent
+  visual review and fall back to the UI diff when capture fails.
+
+## Design agents
+
+`runtime_mode` still selects the capture provider, but the design add-on does
+not run the code-review pipeline. It posts one sticky design comment plus a
+non-blocking Check Run, and optionally captures screenshots:
+
+- `design.sandbox`: `auto` (follow `runtime_mode`), `vercel`, `box`, or `none`.
+- Captures run in a fresh sandbox from an archive of the verified PR head.
+- The `pr-agent-design` branch hosts captured files. The comment embeds public
+  images and links to private images on GitHub.
+- Capture and model coverage are reported in the sticky comment and run record.
 
 ## Return shape
 
 `{provider, status, logs: list[str], diff: str, cpu_seconds: float, pr_comment_posted: bool}`
+
+Design runs additionally return `design_review`, `design_coverage`,
+`design_comment_url`, `screenshots`, and `sandbox_provider` when available.
 
 ## Env vars
 

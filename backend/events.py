@@ -269,21 +269,25 @@ def sync_installed_repos_to_agents(
                 if len(next_targets) != len(old_targets):
                     detached.extend(r for r in old_targets if r.lower() in clean_rm)
                     ag["target_repos"] = next_targets
+                    if not next_targets and ag.get("agent_kind") == "design":
+                        design = ag.get("design")
+                        ag["design"] = {**(design if isinstance(design, dict) else {}), "enabled": False}
                     aid = str(ag.get("id") or "").strip()
                     if aid:
                         store.rset_json(f"agent:{aid}", ag)
 
-        # Attach newly installed repos not yet covered by any agent
+        # New repositories get a code reviewer. Visual capture is configured per add-on.
+        reviewers = [ag for ag in agents if ag.get("agent_kind") != "design"]
         newly_enabled: list[str] = []
         covered = {
             str(r).lower()
-            for ag in agents
+            for ag in reviewers
             for r in (ag.get("target_repos") or [])
             if isinstance(r, str)
         }
         missing = [r for r in clean_add if r.lower() not in covered]
         if missing:
-            if not agents:
+            if not reviewers:
                 default_agent: dict[str, Any] = {
                     "id": "default-reviewer",
                     "name": "Default reviewer",
@@ -301,12 +305,15 @@ def sync_installed_repos_to_agents(
                     "chat_enabled": True,
                     "autofix": "suggest",
                 }
-                store.rset_json("agent:default-reviewer", default_agent)
-                agents.append(default_agent)
-                agent_created = True
-                newly_enabled = list(default_agent["target_repos"])
+                if store.rset_json("agent:default-reviewer", default_agent, nx=True):
+                    agents.append(default_agent)
+                    reviewers.append(default_agent)
+                    agent_created = True
+                    newly_enabled = list(default_agent["target_repos"])
+                else:
+                    log.warning("Default code reviewer creation skipped: agent:default-reviewer already exists.")
             else:
-                target = agents[0]
+                target = reviewers[0]
                 old_targets = [str(r) for r in (target.get("target_repos") or []) if isinstance(r, str)]
                 seen_low = {r.lower() for r in old_targets}
                 for repo_name in missing:
@@ -327,7 +334,7 @@ def sync_installed_repos_to_agents(
         }
         return {
             "agent_created": agent_created,
-            "agent_name": str(agents[0].get("name") or "Default reviewer") if agents else None,
+            "agent_name": str(reviewers[0].get("name") or "Default reviewer") if reviewers else None,
             "newly_enabled": newly_enabled,
             "removed": detached,
             "total_enabled": len(total_covered),

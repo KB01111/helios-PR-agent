@@ -143,10 +143,79 @@ private repos, the GitHub token needs `repo` scope.
   slug) in PR or inline review comments (`OWNER`/`MEMBER`/`COLLABORATOR` only; bot and
   self-reply loops guarded): `remember <rule>`, `dismiss <reason>`, `resolve`, `review`,
   `readiness`, `ask <question>`, and `help`.
+- **Design review add-on (`backend/design/`)** — a second agent kind focused only on
+  frontend UI, theme and design. It posts its own sticky comment and non-blocking Check
+  Run, optionally captures Light/Dark screenshots in a sandbox and embeds them in the PR,
+  and never creates inline code findings or changes merge readiness. See
+  [Design review add-on](#design-review-add-on-ui--theme--visual-qa).
 - **Windows DPAPI Local Secret Vault (`src-tauri/src/vault.rs`)** — opt-in *"Remember
   securely on this PC"* persists desktop session tokens (`backend_api_token`,
   `github_token`, LLM API keys) encrypted via Windows DPAPI (current-user scope +
   app-specific entropy) at `%APPDATA%\com.pragent.control\vault.bin`.
+
+## Design review add-on (UI / theme / visual QA)
+
+The design agent is an **add-on to the normal code reviewer**, not a replacement. Keep one
+`agent_kind: code` agent for findings, inline comments and merge readiness, and add a
+second agent with `agent_kind: design` on the same repositories.
+
+In the web dashboard, open **Agents** and create a **Design add-on**. It reviews
+UI surface (`*.tsx`, `*.jsx`, `*.vue`, `*.svelte`, `*.astro`, `*.css`, `*.scss`, `*.html`,
+tailwind/theme configs, optional custom globs) and returns a separate visual review:
+
+- verdict (`pass` / `warn` / `fail`), a 0–100 design score, and consistency /
+  accessibility / responsiveness sub-scores
+- up to 8 observations anchored to changed files or supplied screenshots (theme, layout, typography, color, spacing,
+  accessibility, responsiveness, component states, motion, consistency)
+- a sticky PR comment per add-on with the reviewed commit and capture coverage
+- an advisory Check Run (`PR Agent · Design review`) with a success or neutral conclusion
+
+The add-on runs on its configured commit or label trigger independently of code-review triage.
+
+If a PR changes no UI files, the design agent records a `skip` result and posts nothing.
+
+### Sandbox screenshots
+
+Design settings control the capture:
+
+| Setting | Meaning |
+| --- | --- |
+| `screenshots` | Capture preview images (needs a sandbox) |
+| `sandbox` | `auto` (follow `runtime_mode`), `vercel`, `box`, or `none` (text-only) |
+| `preview_url` | Dev-server loopback origin inside the sandbox (default `http://localhost:5173`) |
+| `routes` | Routes to capture, e.g. `/`, `/settings`, `/pricing` |
+| `themes` | `light`, `dark`, or `both` |
+| `viewports` | `desktop` (1440×900), `mobile` (390×844), `tablet` (834×1112) |
+| `max_screenshots` | Cap across themes × viewports × routes (1–12), in route order |
+| `project_dir` | Repository-relative directory for install and launch commands |
+| `ready_selector` | Optional CSS selector that must be visible on each route |
+| `install_command`, `dev_command` | Override the dependency install and preview launch |
+| `analyze_images` | Opt in to sending up to four PNGs to the configured vision-capable review model |
+| `ui_globs`, `focus` | Extra UI globs and repo-specific visual guidance |
+
+The backend fetches a GitHub source archive for the verified PR commit and stages it in a fresh
+sandbox. GitHub and model credentials stay on the backend. The preview browser requests assets
+from the configured loopback origin. Serve fonts and other screenshot dependencies locally.
+Light and dark use the browser's color-scheme preference.
+
+Images go to the **`pr-agent-design`** branch under `.pr-agent/design/pr-<n>/<sha>/`.
+Public repositories show a screenshot grid in the comment. Private repositories link to
+the image files through GitHub. Repeat captures reuse identical files at the same commit.
+The Runs page shows capture coverage and links to the posted review.
+
+Requirements and failure behavior:
+
+- Add the sandbox token in **Settings → Encrypted secrets**. For Vercel access tokens,
+  enter the team and project in **Settings → Vercel Sandbox**. Backends can also use
+  `VERCEL_OIDC_TOKEN`. Upstash uses `UPSTASH_BOX_API_KEY` and creates a short-lived Box per run.
+- When the selected provider reaches the quota threshold, the add-on reviews the diff.
+- The GitHub App needs `contents: write` for screenshots, PR comment write access, and
+  `checks: write` for the optional advisory check. A classic PAT with `repo` can publish
+  comments and images for repositories it can access.
+- The source archive limit is 24 MiB. Captures are limited to 1 MB per PNG. Missing
+  credentials, unreadable archives, or failed previews produce a diff-only review with
+  coverage details. A model that rejects image inputs falls back to the diff while preserving
+  the screenshots.
 
 ## Auto review: deploy PR Agent to your repos
 
@@ -219,7 +288,8 @@ The webhook/backend modes and the OpenRabbit reviewer remain under Integrations 
 5. **Review** — writes the model into `.pr_agent.toml` (env pins win in CI) and can run a
    manual review from your PC.
 6. **Agents & sync** — create/edit Agent v2 configs (`profile`, `memory_enabled`,
-   `merge_gate`, `score_threshold`, `chat_enabled`, `path_instructions`), preview/commit
+   `merge_gate`, `score_threshold`, `chat_enabled`, `path_instructions`) or a **design
+   add-on** (`agent_kind: design`) with sandbox screenshot settings, preview/commit
    `.pragent.yaml`, and sync repositories from GitHub.
 7. **Runs** — inspect background runs, view diffs, and approve pending runs.
 8. **Autonomy** — manage the local desktop decision daemon and escalations.
