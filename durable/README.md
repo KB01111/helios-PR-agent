@@ -23,6 +23,11 @@ run is finished.
   can neither renew over nor release its successor's lease. A crashed run is picked up again within
   that window. In the rare case of such a takeover the old execution is not stopped, only fenced
   out of the lease, so the safe assumption is at-least-once delivery with at most one live lease.
+- A replayed run does not repeat paid work. The backend checkpoints each review stage (walkthrough and
+  every findings batch) in the shared store under the run id for 24 h, so after a crash or lease takeover the
+  replay reuses finished LLM output and only redoes what was missing. A new run on the same head (for example
+  clicking *Review* again) has a new run id and is analysed afresh. Reviews started from the dashboard go
+  through the same worker as webhook reviews.
 - It is bounded, not infinite. The worker stops delivering a run after the deadline
   (`PI_DURABLE_MAX_AGE_S` on the backend, default 6 h) or after 12 consecutive failed attempts to
   reach the backend. In both cases it tells the backend to mark the run failed, and retries that

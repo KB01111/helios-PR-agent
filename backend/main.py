@@ -968,6 +968,7 @@ async def _run_manual_review_for_pr(
         "sha": "",
         "action": "manual",
         "force_full": bool(force_full),
+        "run_id": run_id,
     }
     try:
         result = await ReviewOnlyProvider().run(cfg, pr_ctx)
@@ -1332,6 +1333,8 @@ def durable_ensure(run_id: str) -> str:
 def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
     """Run the PR agent synchronously (called via BackgroundTasks)."""
     log.info("dispatch run=%s agent=%s repo=%s pr=%s", run_id, agent_cfg.get("id"), pr.get("repo"), pr.get("pr_number"))
+    # The review engine checkpoints paid LLM output per run, so a durable replay of this run resumes cheaply.
+    pr = {**pr, "run_id": run_id}
     runtime_settings.refresh()  # pick up provider/model/keys saved from the desktop app
     try:
         started = store.rget_json(f"run:{run_id}")
@@ -3065,10 +3068,21 @@ async def trigger_manual_pr_review(
     await asyncio.to_thread(runtime_settings.refresh)
     if body.queued:
         run_id = _new_id("rev-")
-        await store.arset_json(f"run:{run_id}", {
+        record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
             "status": "queued", "created_at": _now_iso(), "logs": [],
-        })
+        }
+        if durable.enabled():
+            # Same crash-safe delivery as webhook runs: a restart or deploy mid-review resumes instead of
+            # leaving the run queued until the reaper fails it.
+            cfg = dict(await _find_repo_agent(repo) or _agent_v2({"id": "manual", "name": "PR Agent"}))
+            cfg["runtime_mode"] = "review_only"  # a UI review is never routed to a billed sandbox
+            record["agent_id"] = cfg.get("id") or "manual"
+            await store.arset_json(f"run:{run_id}", record)
+            pr_job = {"repo": repo, "pr_number": pr_num, "sha": "", "action": "manual", "force_full": bool(body.force_full)}
+            await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+            return {"run_id": run_id, "status": "queued", "durable": True}
+        await store.arset_json(f"run:{run_id}", record)
         tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
         return {"run_id": run_id, "status": "queued"}
     return await _run_manual_review_for_pr(repo, pr_num, force_full=body.force_full)

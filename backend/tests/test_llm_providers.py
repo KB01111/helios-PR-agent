@@ -348,7 +348,12 @@ def test_review_normalizes_openrouter_model_uses_default_prompt_and_formats_head
     assert len(llm_posts) == 2  # Pass A walkthrough + Pass B findings  # nosec B101
     for post in llm_posts:
         assert post["json"]["model"] == "thinkingmachines/inkling-2-small:free"  # nosec B101
-    pass_b_sys = llm_posts[1]["json"]["messages"][0]["content"]
+    # Pass A and B run concurrently, so identify them by content rather than request order.
+    pass_b_sys = next(
+        post["json"]["messages"][0]["content"]
+        for post in llm_posts
+        if "PR walkthrough" not in post["json"]["messages"][0]["content"]
+    )
     assert pr.DEFAULT_SYSTEM_PROMPT in pass_b_sys  # nosec B101
     assert "assertive" in pass_b_sys  # nosec B101
     assert "Always validate inputs." in pass_b_sys  # nosec B101
@@ -484,3 +489,18 @@ def test_review_falls_back_to_pr_files_on_406_large_diff(monkeypatch):
     assert result["status"] == "completed"  # nosec B101
     assert "src/main.py" in result["diff"]  # nosec B101
     assert any("falling back to PR files patches" in line for line in result["logs"])  # nosec B101
+
+
+def test_omniroute_provider_builds_request_from_env(monkeypatch):
+    import sandboxes.providers_review as pr
+
+    monkeypatch.setenv("OMNIROUTE_API_BASE", "https://router.example/v1/")
+    monkeypatch.setenv("CF_ACCESS_CLIENT_ID", "id.access")
+    monkeypatch.setenv("CF_ACCESS_CLIENT_SECRET", "s3cret")
+    url, headers, model = pr.llm_chat_request("omniroute", "my-combo", "o/r", 1)
+    assert url == "https://router.example/v1/chat/completions" and model == "my-combo"
+    assert headers == {"CF-Access-Client-Id": "id.access", "CF-Access-Client-Secret": "s3cret"}
+    monkeypatch.delenv("CF_ACCESS_CLIENT_SECRET")
+    assert pr.llm_chat_request("omniroute", "m", "o/r", 1)[1] == {}
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "k" * 12)
+    assert pr.resolve_llm_provider("omniroute") == "omniroute" and pr.llm_key_for("omniroute")[0] == "k" * 12

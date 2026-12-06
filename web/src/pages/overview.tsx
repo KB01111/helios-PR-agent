@@ -751,10 +751,8 @@ export default function OverviewPage() {
         open={reviewOpen}
         onClose={() => setReviewOpen(false)}
         repos={repos}
-        onDone={(repo) => {
-          void q.reload();
-          navigate(`/inbox?repo=${encodeURIComponent(repo)}`);
-        }}
+        onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
+        onSettled={() => void q.reload()}
       />
     </div>
   );

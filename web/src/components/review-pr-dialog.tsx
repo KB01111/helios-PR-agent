@@ -1,7 +1,8 @@
 import { ArrowSquareOut, CircleNotch, GitBranch, GitPullRequest, Sparkle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, CodeChip, Dialog, Field, Input, Select, Switch, cn, relTime, useAction } from "@/components/ui";
+import { Badge, Button, CodeChip, Dialog, Field, Input, Select, Switch, cn, relTime, useAction, useToast } from "@/components/ui";
 import { isValidRepo, useApi, type RepoPull } from "@/lib/api";
+import { trackReviewRun } from "@/lib/review-tracker";
 
 export function ReviewPrDialog({
   open,
@@ -9,14 +10,18 @@ export function ReviewPrDialog({
   repos,
   defaultRepo,
   onDone,
+  onSettled,
 }: {
   open: boolean;
   onClose: () => void;
   repos: string[];
   defaultRepo?: string;
   onDone?: (repo: string, prNumber: number) => void;
+  /** Called once the queued review has finished (or failed), so the page can show its results. */
+  onSettled?: (repo: string, prNumber: number) => void;
 }) {
   const api = useApi();
+  const toast = useToast();
   const { busy, run } = useAction();
   const repoOptions = defaultRepo && !repos.includes(defaultRepo) ? [defaultRepo, ...repos] : repos;
   const [repo, setRepo] = useState(defaultRepo || repos[0] || "__custom__");
@@ -85,9 +90,13 @@ export function ReviewPrDialog({
     const out = await run(
       "review-pr",
       () => api.review(effectiveRepo, num, forceFull),
-      `Review queued for ${effectiveRepo}#${num}`,
+      `Review started for ${effectiveRepo}#${num}. You will be notified when it finishes.`,
     );
     if (out) {
+      if (out.run_id) {
+        const repoName = effectiveRepo;
+        trackReviewRun(api, out.run_id, `${repoName}#${num}`, toast, () => onSettled?.(repoName, num));
+      }
       onDone?.(effectiveRepo, num);
       onClose();
     }

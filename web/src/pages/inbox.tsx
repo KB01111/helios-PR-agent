@@ -289,10 +289,8 @@ export default function InboxPage() {
         onClose={() => setReviewOpen(false)}
         repos={knownRepos}
         defaultRepo={repo || undefined}
-        onDone={(r, n) => {
-          setOpen(`${r}#${n}`);
-          void q.reload();
-        }}
+        onDone={(r, n) => setOpen(`${r}#${n}`)}
+        onSettled={() => void q.reload()}
       />
     </div>
   );

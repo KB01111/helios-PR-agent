@@ -28,7 +28,23 @@ OPENROUTER_URL = f"{OPENROUTER_API_BASE}/chat/completions"
 DEFAULT_LLM_PROVIDER = "openrouter"
 DEFAULT_LLM_MODEL = "thinkingmachines/inkling-2-small:free"
 OPENROUTER_FALLBACK_MODEL = "openrouter/free"
-DEFAULT_SYSTEM_PROMPT = "You are a senior code reviewer. Give concrete, accurate feedback grounded in the diff."
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a senior code reviewer. Report only defects that would matter after merge; "
+    "silence is the right answer for a clean change.\n"
+    "What to look for, in priority order: (1) correctness bugs: wrong logic, off-by-one, null/undefined "
+    "access, unhandled errors, race conditions, broken invariants, changed behavior callers rely on; "
+    "(2) security: injection, authn/authz gaps, secrets, unsafe deserialization, path traversal, SSRF; "
+    "(3) data loss, resource leaks, and performance regressions on hot paths; "
+    "(4) missing or wrong tests for changed behavior.\n"
+    "How to report: ground every claim in lines visible in the diff and the PR intent; say what input or "
+    "state triggers the problem, what goes wrong, and the smallest fix. Never speculate about code you "
+    "cannot see, and do not claim something is missing when it may exist in an unchanged file. "
+    "Do not comment on formatting, naming, import order, or personal taste unless a repository rule says so. "
+    "Do not restate what the code does or praise it. Prefer one precise finding over several vague ones, "
+    "and do not report the same root cause twice. Comment on added or modified lines; flag a deleted line "
+    "only when removing it creates a defect. Use a high confidence only when you can name the failing "
+    "scenario; when you are unsure, lower the confidence instead of asserting."
+)
 OPENCODE_SESSION_HEADER = "x-opencode-session"
 _OPENROUTER_RETRY_STATUSES = frozenset({404, 429, 500, 502, 503, 504})
 _LARGE_DIFF_MAX_PAGES = 3
@@ -47,6 +63,14 @@ LLM_PROVIDERS: dict[str, dict[str, Any]] = {
         "key_envs": ("COMMANDCODE_API_KEY", "CMD_API_KEY"),
         "api_base": "https://api.commandcode.ai/provider/v1",
         "default_model": "openai/deepseek/deepseek-v4-flash",
+    },
+    # Self-hosted OmniRoute (OpenAI-compatible router). Base URL, model and optional Cloudflare Access service
+    # token come from the environment, so nothing about the deployment is hard-coded.
+    "omniroute": {
+        "label": "OmniRoute",
+        "key_envs": ("OMNIROUTE_API_KEY",),
+        "api_base": "",  # OMNIROUTE_API_BASE, read per request (see llm_chat_request)
+        "default_model": "auto",
     },
     "opencode_go": {
         "label": "OpenCode Go",
@@ -258,6 +282,15 @@ def _sanitize_error_snippet(resp: Any, secret: str = "", max_chars: int = 180) -
 def llm_chat_request(provider: str, model: str, repo: str, pr_number: int) -> tuple[str, dict[str, str], str]:
     """(chat completions URL, extra headers, model id to send) for one review call."""
     base = LLM_PROVIDERS[provider]["api_base"]
+    if provider == "omniroute":
+        base = os.environ.get("OMNIROUTE_API_BASE", "").strip().rstrip("/") or "https://omniroute.kbhelios.dpdns.org/v1"
+        headers = {}
+        client_id = os.environ.get("CF_ACCESS_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET", "").strip()
+        if client_id and client_secret:  # Cloudflare Access service token in front of the router
+            headers["CF-Access-Client-Id"] = client_id
+            headers["CF-Access-Client-Secret"] = client_secret
+        return f"{base}/chat/completions", headers, model
     if provider == "openrouter":
         return f"{base}/chat/completions", {}, normalize_openrouter_model(model)
     send_model = model[len("openai/"):] if model.startswith("openai/") else model
@@ -536,7 +569,7 @@ class ReviewOnlyProvider:
                 resp = await client.post(
                     llm_url,
                     headers=req_headers,
-                    json={"model": send_model, "messages": messages},
+                    json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
                 )
                 if resp.status_code == 200:
                     review = _extract_choice_content(resp.json())

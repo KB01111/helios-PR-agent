@@ -368,7 +368,11 @@ async def _synthesize_llm_overview(
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
     try:
         async with client_cm as http:
-            resp = await http.post(llm_url, headers=req_headers, json={"model": send_model, "messages": messages})
+            resp = await http.post(
+                llm_url,
+                headers=req_headers,
+                json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
+            )
             text = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
             if (
                 llm_provider == "openrouter"
@@ -762,7 +766,11 @@ async def ask_wiki(
         client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
         try:
             async with client_cm as http:
-                resp = await http.post(llm_url, headers=req_headers, json={"model": send_model, "messages": messages})
+                resp = await http.post(
+                    llm_url,
+                    headers=req_headers,
+                    json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
+                )
                 if resp.status_code == 200:
                     answer_text = _extract_choice_content(resp.json()).strip()
                     used_llm = bool(answer_text)

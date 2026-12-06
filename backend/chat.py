@@ -548,7 +548,7 @@ async def _answer_question(
             resp = await http.post(
                 llm_url,
                 headers=req_headers,
-                json={"model": send_model, "messages": messages},
+                json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
             )
             if resp.status_code == 200:
                 answer = _extract_choice_content(resp.json())
