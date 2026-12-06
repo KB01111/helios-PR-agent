@@ -23,6 +23,19 @@ run is finished.
   can neither renew over nor release its successor's lease. A crashed run is picked up again within
   that window. In the rare case of such a takeover the old execution is not stopped, only fenced
   out of the lease, so the safe assumption is at-least-once delivery with at most one live lease.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f81dc8ff6c1d55383e3ba8844f77b89bbd2b202b4ca058f91e313e182e8ac0a6 -->
+
+- A replay can reuse completed LLM work if its checkpoint write succeeded and the checkpoint is still
+  available (checkpoints expire after 24 h). Walkthroughs and findings batches for unsampled reviews
+  use run-scoped keys, so only the same run can reuse their checkpoints. Sampled findings batches use
+  a shared key that omits the run id, so a new run can reuse successfully checkpointed findings when
+  the batch inputs match. Missing checkpoints require the work to be repeated. Reviews started from the
+  dashboard go through the same worker as webhook reviews.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - It is bounded, not infinite. The worker stops delivering a run after the deadline
   (`PI_DURABLE_MAX_AGE_S` on the backend, default 6 h) or after 12 consecutive failed attempts to
   reach the backend. In both cases it tells the backend to mark the run failed, and retries that

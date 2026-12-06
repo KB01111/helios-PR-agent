@@ -345,6 +345,8 @@ async def _generate_llm_edits(
                 "messages": messages,
                 "response_format": {"type": "json_object"},
             }
+            if llm_provider == "omniroute":
+                payload["stream"] = False
             resp = await http.post(llm_url, headers=req_headers, json=payload)
             if resp.status_code in (400, 422):
                 payload.pop("response_format", None)

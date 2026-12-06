@@ -106,6 +106,7 @@ function makeApi(getToken: TokenGetter) {
     deleteAgent: (id: string) => del<{ deleted: string }>(`/agents/${encodeURIComponent(id)}`),
 
     runs: (limit = 100) => get<Run[]>(`/runs?limit=${limit}`),
+    run: (id: string) => get<Run>(`/runs/${encodeURIComponent(id)}`),
     approveRun: (id: string, approved_by: string) =>
       send<Run>("POST", `/runs/${encodeURIComponent(id)}/approve`, { approved_by }),
 
@@ -508,6 +509,8 @@ export interface Analytics {
 
 export interface ManualReview {
   status: string;
+  run_id?: string;
+  durable?: boolean;
   findings_count?: number;
   summary?: string;
   readiness?: ReadinessReport | null;

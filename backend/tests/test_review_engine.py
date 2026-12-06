@@ -786,7 +786,7 @@ def test_pass_c_verifier_hallucinations_fences_profiles_dismissals_and_fingerpri
             "end_line": 3,
             "side": "RIGHT",
             "severity": "nit",
-            "category": "style",
+            "category": "maintainability",
             "title": "Nit one",
             "body": "Small nit 1.",
             "confidence": 0.91,
@@ -797,7 +797,7 @@ def test_pass_c_verifier_hallucinations_fences_profiles_dismissals_and_fingerpri
             "end_line": 4,
             "side": "RIGHT",
             "severity": "nit",
-            "category": "style",
+            "category": "maintainability",
             "title": "Nit two",
             "body": "Small nit 2.",
             "confidence": 0.88,
@@ -808,7 +808,7 @@ def test_pass_c_verifier_hallucinations_fences_profiles_dismissals_and_fingerpri
             "end_line": 43,
             "side": "RIGHT",
             "severity": "nit",
-            "category": "style",
+            "category": "maintainability",
             "title": "Nit three unused y",
             "body": "Small nit 3.",
             "confidence": 0.72,
@@ -1451,14 +1451,16 @@ def test_large_review_reuses_completed_batch_after_provider_failure(monkeypatch)
         )
 
     assert asyncio.run(run())["status"] == "failed"
-    first_batch, failed_batch = prompts
+    # Batches run concurrently: the one that failed is retried, every other finished batch is reused.
+    first_run = list(prompts)
+    failed_batch = first_run[1]
+    assert len(first_run) >= 2
     fail = False
     completed = asyncio.run(run())
     assert completed["status"] == "completed"
-    assert prompts.count(first_batch) == 1
-    assert prompts.count(failed_batch) == 2
-    assert "[R35]" in prompts[-1]
-    assert any("reused=1" in line for line in completed["logs"])
+    assert prompts[len(first_run):] == [failed_batch]
+    assert "[R35]" in "".join(first_run)
+    assert any(f"reused={len(first_run) - 1} " in line for line in completed["logs"])
 
 
 @pytest.mark.parametrize("renamed", [False, True])
@@ -2299,3 +2301,136 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Concurrent passes, non-fatal walkthrough, replay-safe checkpoints
+# ---------------------------------------------------------------------------
+
+
+def _small_review_env(monkeypatch, pr: int, diff: str):
+    def github(method, url, headers, params, body):
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith(f"/pulls/{pr}"):
+            return _FakeResp(200, text=diff)
+        return _FakeResp(200, []) if method == "GET" else _FakeResp(201, {"id": pr})
+
+    return _MockGitHubClient(github)
+
+
+def _review(pr: int, gh, llm, **ctx):
+    return asyncio.run(run_structured_review(
+        {"id": "reviewer"},
+        {"repo": "o/r", "pr_number": pr, "sha": "abc123", "base_ref": "main", "github_token": "tok", **ctx},
+        github_client=gh, llm_call=llm,
+    ))
+
+
+def test_walkthrough_and_findings_run_concurrently(monkeypatch):
+    gh = _small_review_env(monkeypatch, 60, _file_diff("src/app.py", 3))
+    in_flight = 0
+    peak = 0
+
+    async def llm(messages, _):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.05)
+        in_flight -= 1
+        return json.dumps({"summary": "ok", "effort": 1, "findings": []})
+
+    assert _review(60, gh, llm)["status"] == "completed"
+    assert peak >= 2
+
+    monkeypatch.setenv("REVIEW_CONCURRENCY", "1")
+    peak = 0
+    assert _review(60, gh, llm, sha="def456")["status"] == "completed"
+    assert peak == 1
+
+
+def test_walkthrough_failure_does_not_block_findings(monkeypatch):
+    gh = _small_review_env(monkeypatch, 61, _file_diff("src/app.py", 3))
+
+    async def llm(messages, _):
+        if "PR walkthrough" in messages[0]["content"]:
+            raise RuntimeError("summary model down")
+        return json.dumps({"findings": []})
+
+    result = _review(61, gh, llm)
+    assert result["status"] == "completed"
+    assert "AI summary was unavailable" in result["walkthrough"]["summary"]
+    assert any("Pass A walkthrough unavailable" in line for line in result["logs"])
+
+
+def test_findings_failure_still_fails_the_review(monkeypatch):
+    gh = _small_review_env(monkeypatch, 62, _file_diff("src/app.py", 3))
+
+    async def llm(messages, _):
+        if "PR walkthrough" in messages[0]["content"]:
+            return json.dumps({"summary": "ok", "effort": 1})
+        raise RuntimeError("findings model down")
+
+    assert _review(62, gh, llm)["status"] == "failed"
+
+
+def test_replayed_run_reuses_checkpoints_but_a_new_run_reanalyses(monkeypatch):
+    diff = _file_diff("src/app.py", 3)
+    github_down = True
+
+    def github(method, url, headers, params, body):
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith("/pulls/63"):
+            return _FakeResp(200, text=diff)
+        if method == "GET":
+            return _FakeResp(200, [])
+        return _FakeResp(500, {"message": "down"}) if github_down else _FakeResp(201, {"id": 63})
+
+    gh = _MockGitHubClient(github)
+    calls: list[str] = []
+
+    async def llm(messages, _):
+        calls.append("A" if "PR walkthrough" in messages[0]["content"] else "B")
+        return json.dumps({"summary": "ok", "effort": 1, "findings": []})
+
+    # Analysis succeeds but delivery fails, like a crash right before publishing.
+    assert _review(63, gh, llm, run_id="run-1")["status"] == "completed_no_comment"
+    assert sorted(calls) == ["A", "B"]
+
+    # A durable replay of the same run must not pay for the LLM again.
+    calls.clear()
+    assert _review(63, gh, llm, run_id="run-1")["status"] == "completed_no_comment"
+    assert calls == []
+
+    # A different run (e.g. the user clicks Review again) analyses afresh.
+    assert _review(63, gh, llm, run_id="run-2")["status"] == "completed_no_comment"
+    assert sorted(calls) == ["A", "B"]
+
+    # Once GitHub is back the replay delivers from the checkpoint.
+    github_down = False
+    calls.clear()
+    assert _review(63, gh, llm, run_id="run-2")["status"] == "completed"
+    assert calls == []
+
+
+def test_walkthrough_gets_a_smaller_diff_than_findings(monkeypatch):
+    monkeypatch.setenv("REVIEW_WALKTHROUGH_MAX_CHARS", "2000")
+    monkeypatch.setattr(publisher_module(), "diff_budget", lambda: 60000)
+    gh = _small_review_env(monkeypatch, 64, _file_diff("src/big.py", 800))
+    sizes: dict[str, int] = {}
+
+    async def llm(messages, _):
+        kind = "A" if "PR walkthrough" in messages[0]["content"] else "B"
+        sizes[kind] = len(messages[-1]["content"])
+        return json.dumps({"summary": "ok", "effort": 1, "findings": []})
+
+    assert _review(64, gh, llm)["status"] == "completed"
+    assert sizes["A"] < sizes["B"]
+    assert sizes["A"] < 3500
+
+
+def publisher_module():
+    from review import publisher
+
+    return publisher

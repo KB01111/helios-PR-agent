@@ -1,4 +1,4 @@
 import { defineConfig } from "vitest/config";
 
 // Worker unit tests run in Node (WebCrypto + fetch Request are built in).
-export default defineConfig({ test: { include: ["worker/**/*.test.ts"], environment: "node" } });
+export default defineConfig({ test: { include: ["worker/**/*.test.ts", "src/**/*.test.ts"], environment: "node" } });

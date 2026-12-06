@@ -851,17 +851,18 @@ export function ConfirmDialog({
 
 /* ------------------------------------------------------------- toasts */
 
-type Toast = { id: number; text: string; tone: "success" | "error" };
-const ToastCtx = createContext<(text: string, tone?: Toast["tone"]) => void>(() => {});
+type ToastAction = { label: string; run: () => void };
+type Toast = { id: number; text: string; tone: "success" | "error"; action?: ToastAction };
+const ToastCtx = createContext<(text: string, tone?: Toast["tone"], action?: ToastAction) => void>(() => {});
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<Toast[]>([]);
   const dismiss = useCallback((id: number) => setItems((xs) => xs.filter((x) => x.id !== id)), []);
   const push = useCallback(
-    (text: string, tone: Toast["tone"] = "success") => {
+    (text: string, tone: Toast["tone"] = "success", action?: ToastAction) => {
       const id = Date.now() + Math.random();
-      setItems((xs) => [...xs.slice(-4), { id, text, tone }]);
-      setTimeout(() => dismiss(id), tone === "error" ? 7000 : 3500);
+      setItems((xs) => [...xs.slice(-4), { id, text, tone, action }]);
+      if (!action) setTimeout(() => dismiss(id), tone === "error" ? 7000 : 3500);
     },
     [dismiss],
   );
@@ -883,6 +884,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               <CheckCircle className="mt-0.5 size-4 shrink-0 text-success" />
             )}
             <span className="min-w-0 flex-1 break-words">{t.text}</span>
+            {t.action && (
+              <button
+                type="button"
+                className="shrink-0 cursor-pointer font-medium underline"
+                onClick={() => {
+                  dismiss(t.id);
+                  t.action?.run();
+                }}
+              >
+                {t.action.label}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => dismiss(t.id)}
