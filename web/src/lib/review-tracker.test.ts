@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api, Run } from "./api";
 import { describeRun, trackReviewRun } from "./review-tracker";
 
@@ -19,6 +19,51 @@ describe("describeRun", () => {
 });
 
 describe("trackReviewRun", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("stops at the deadline even if a request is pending and ignores its late result", async () => {
+    vi.useFakeTimers();
+    let resolveRun!: (value: Run) => void;
+    const pending = new Promise<Run>((resolve) => { resolveRun = resolve; });
+    const api = { run: vi.fn(() => pending) } as unknown as Api;
+    const toast = vi.fn();
+    const settled = vi.fn();
+
+    trackReviewRun(api, "rev-pending", "o/r#3", toast, settled);
+    await vi.advanceTimersByTimeAsync(20 * 60 * 1000 - 1);
+    expect(api.run).toHaveBeenCalledTimes(1);
+    expect(toast).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("Still waiting"), "error");
+    expect(settled).toHaveBeenCalledTimes(1);
+
+    resolveRun(run({ findings_count: 1 }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(api.run).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers to retry unpublished findings and tracks the new run", async () => {
+    vi.useFakeTimers();
+    const api = {
+      run: vi.fn(async (id: string) => id === "rev-unpublished"
+        ? run({ status: "completed_no_comment", findings_count: 2 })
+        : run({ status: "completed_no_comment", findings_count: 0 })),
+      review: vi.fn(async () => ({ run_id: "rev-retried" })),
+    } as unknown as Api;
+    const toast = vi.fn();
+    trackReviewRun(api, "rev-unpublished", "o/r#3", toast, undefined, true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("could not publish"), "error", expect.objectContaining({ label: "Retry review" }));
+
+    await toast.mock.calls[0][2].run();
+    expect(api.review).toHaveBeenCalledWith("o/r", 3, true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(api.run).toHaveBeenLastCalledWith("rev-retried");
+    expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("no new issues"), "success");
+  });
+
   it("keeps polling through fetch errors and announces the give-up", async () => {
     vi.useFakeTimers();
     const api = { run: vi.fn(async () => { throw new Error("down"); }) } as unknown as Api;
@@ -29,7 +74,6 @@ describe("trackReviewRun", () => {
     expect((api.run as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(8);
     expect(toast).toHaveBeenCalledTimes(1);
     expect(settled).toHaveBeenCalledTimes(1);
-    vi.useRealTimers();
   });
 
   it("polls until the run settles, then toasts once and refreshes", async () => {
@@ -44,6 +88,5 @@ describe("trackReviewRun", () => {
     expect(api.run).toHaveBeenCalledTimes(3);
     expect(toast).toHaveBeenCalledTimes(1);
     expect(settled).toHaveBeenCalledTimes(1);
-    vi.useRealTimers();
   });
 });

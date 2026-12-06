@@ -95,7 +95,7 @@ export function ReviewPrDialog({
     if (out) {
       if (out.run_id) {
         const repoName = effectiveRepo;
-        trackReviewRun(api, out.run_id, `${repoName}#${num}`, toast, () => onSettled?.(repoName, num));
+        trackReviewRun(api, out.run_id, `${repoName}#${num}`, toast, onSettled ? () => onSettled(repoName, num) : undefined, forceFull);
       }
       onDone?.(effectiveRepo, num);
       onClose();

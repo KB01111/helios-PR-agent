@@ -491,6 +491,23 @@ def test_review_falls_back_to_pr_files_on_406_large_diff(monkeypatch):
     assert any("falling back to PR files patches" in line for line in result["logs"])  # nosec B101
 
 
+@pytest.mark.parametrize("base", [None, "", "  "])
+def test_omniroute_requires_explicit_base(monkeypatch, base):
+    if base is None:
+        monkeypatch.delenv("OMNIROUTE_API_BASE", raising=False)
+    else:
+        monkeypatch.setenv("OMNIROUTE_API_BASE", base)
+    from review.pipeline import LLMCallError, call_llm
+
+    class NoRequests:
+        async def post(self, *args, **kwargs):
+            pytest.fail("OmniRoute must not send a request without a configured base")
+
+    monkeypatch.setenv("OMNIROUTE_API_KEY", FAKE_KEY)
+    with pytest.raises(LLMCallError, match="OMNIROUTE_API_BASE is required"):
+        asyncio.run(call_llm([], repo="o/r", pr_number=1, provider="omniroute", client=NoRequests()))
+
+
 def test_omniroute_provider_builds_request_from_env(monkeypatch):
     import sandboxes.providers_review as pr
 

@@ -234,7 +234,6 @@ def test_large_pr_token_cost_is_bounded_and_walkthrough_is_cheaper(capsys, monke
 @pytest.mark.skipif(not LIVE, reason="set REVIEW_EVAL_LIVE=1 with a provider key to score the real model")
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.name)
 def test_live_model_scores(case, capsys):
-    calls: list[dict] = []
     t0 = time.monotonic()
     result, _ = _run(case, None)
     hits, total, leaked = _score(case, result.get("new_findings") or [])
@@ -244,6 +243,8 @@ def test_live_model_scores(case, capsys):
     assert result["status"] == "completed"
     if total == 0:
         assert not [f for f in leaked if f["severity"] in ("critical", "major")], "false positive on a clean PR"
+    else:
+        assert hits / total >= 0.5, f"{case.name}: recall {hits}/{total} is below 50%"
 
 
 @pytest.mark.skipif(LIVE, reason="scripted-model checks")

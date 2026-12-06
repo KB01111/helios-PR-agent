@@ -283,7 +283,9 @@ def llm_chat_request(provider: str, model: str, repo: str, pr_number: int) -> tu
     """(chat completions URL, extra headers, model id to send) for one review call."""
     base = LLM_PROVIDERS[provider]["api_base"]
     if provider == "omniroute":
-        base = os.environ.get("OMNIROUTE_API_BASE", "").strip().rstrip("/") or "https://omniroute.kbhelios.dpdns.org/v1"
+        base = os.environ.get("OMNIROUTE_API_BASE", "").strip().rstrip("/")
+        if not base:
+            raise ValueError("OMNIROUTE_API_BASE is required when using OmniRoute")
         headers = {}
         client_id = os.environ.get("CF_ACCESS_CLIENT_ID", "").strip()
         client_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET", "").strip()

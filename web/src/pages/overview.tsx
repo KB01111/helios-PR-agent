@@ -40,6 +40,7 @@ import {
   useAction,
 } from "@/components/ui";
 import { activeBackendUrl, useApi, useQuery, type Band } from "@/lib/api";
+import { useReviewSettled } from "@/lib/review-tracker";
 import { navigate } from "@/lib/router";
 import { QuickConnectAppButton, startManifest } from "./github-app";
 
@@ -117,6 +118,8 @@ export default function OverviewPage() {
       me: v(me),
     };
   });
+
+  useReviewSettled(q.reload);
 
   if (q.loading && !q.data) return <PageSkeleton />;
   if (q.error) return <ErrorBox error={`Backend: ${q.error}`} onRetry={q.reload} />;
@@ -752,7 +755,6 @@ export default function OverviewPage() {
         onClose={() => setReviewOpen(false)}
         repos={repos}
         onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
-        onSettled={() => void q.reload()}
       />
     </div>
   );

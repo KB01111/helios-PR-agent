@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
 import {
@@ -43,7 +43,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
-import { REVIEW_SETTLED_EVENT } from "@/lib/review-tracker";
+import { useReviewSettled } from "@/lib/review-tracker";
 import { useSearchParam } from "@/lib/router";
 
 export const BAND: Record<Band, { label: string; tone: "success" | "info" | "warning" | "danger" }> = {
@@ -124,12 +124,7 @@ export default function InboxPage() {
   const agentsQ = useQuery(() => api.agents());
 
   // A review started elsewhere (e.g. Overview) settles after navigation; refetch so it shows up here.
-  const reloadInbox = q.reload;
-  useEffect(() => {
-    const onSettled = () => void reloadInbox();
-    window.addEventListener(REVIEW_SETTLED_EVENT, onSettled);
-    return () => window.removeEventListener(REVIEW_SETTLED_EVENT, onSettled);
-  }, [reloadInbox]);
+  useReviewSettled(q.reload);
 
   const knownRepos = useMemo(() => {
     const s = new Set<string>();
@@ -299,7 +294,6 @@ export default function InboxPage() {
         repos={knownRepos}
         defaultRepo={repo || undefined}
         onDone={(r, n) => setOpen(`${r}#${n}`)}
-        onSettled={() => void q.reload()}
       />
     </div>
   );
@@ -390,6 +384,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   const api = useApi();
   const { busy, run } = useAction();
   const q = useQuery(() => api.readiness(pr.repo, pr.pr_number), [pr.repo, pr.pr_number, pr.score]);
+  useReviewSettled(q.reload);
   const fixesQ = useQuery(() => api.pullFixes(pr.repo, pr.pr_number), [pr.repo, pr.pr_number]);
   const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
   const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);

@@ -321,7 +321,10 @@ async def call_llm(
     if not llm_key:
         raise LLMCallError(f"{llm_key_env} missing — cannot call LLM")
 
-    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    try:
+        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    except ValueError as exc:
+        raise LLMCallError(str(exc)) from exc
     req_headers = {
         "Authorization": f"Bearer {llm_key}",
         "Content-Type": "application/json",
