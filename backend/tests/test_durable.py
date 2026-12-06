@@ -77,14 +77,14 @@ def test_enqueue_dispatch_uses_the_worker_when_it_accepts(env, monkeypatch):
     calls = []
     monkeypatch.setattr(durable, "submit", lambda run_id: calls.append(run_id) or True)
     monkeypatch.setattr(main, "_enqueue_local", lambda *a, **k: pytest.fail("must not run in-process"))
-    main.enqueue_dispatch(AGENT, PR, RUN)
+    assert main.enqueue_dispatch(AGENT, PR, RUN) is True
     assert calls == [RUN]
     assert durable.load(RUN) == (AGENT, PR)
 
 
 def test_fallback_wins_the_lease_clears_the_job_and_runs_locally_once(env, monkeypatch):
     monkeypatch.setattr(durable, "submit", lambda run_id: False)
-    main.enqueue_dispatch(AGENT, PR, RUN)
+    assert main.enqueue_dispatch(AGENT, PR, RUN) is False  # in-process: not crash-safe
     assert env["started"] == [RUN]
     assert durable.load(RUN) is None  # a late ensure from the worker finds nothing to execute
     assert ensure(env) == "missing"

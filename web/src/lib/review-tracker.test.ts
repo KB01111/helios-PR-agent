@@ -19,6 +19,19 @@ describe("describeRun", () => {
 });
 
 describe("trackReviewRun", () => {
+  it("keeps polling through fetch errors and announces the give-up", async () => {
+    vi.useFakeTimers();
+    const api = { run: vi.fn(async () => { throw new Error("down"); }) } as unknown as Api;
+    const toast = vi.fn();
+    const settled = vi.fn();
+    trackReviewRun(api, "rev-err", "o/r#9", toast, settled);
+    await vi.advanceTimersByTimeAsync(21 * 60 * 1000);
+    expect((api.run as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(8);
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(settled).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
   it("polls until the run settles, then toasts once and refreshes", async () => {
     vi.useFakeTimers();
     const statuses = ["queued", "running", "completed"];

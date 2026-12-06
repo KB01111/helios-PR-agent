@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "@phosphor-icons/react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
 import {
@@ -43,6 +43,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
+import { REVIEW_SETTLED_EVENT } from "@/lib/review-tracker";
 import { useSearchParam } from "@/lib/router";
 
 export const BAND: Record<Band, { label: string; tone: "success" | "info" | "warning" | "danger" }> = {
@@ -121,6 +122,14 @@ export default function InboxPage() {
 
   const q = useQuery(() => api.inbox(repo || undefined, state), [repo, state]);
   const agentsQ = useQuery(() => api.agents());
+
+  // A review started elsewhere (e.g. Overview) settles after navigation; refetch so it shows up here.
+  const reloadInbox = q.reload;
+  useEffect(() => {
+    const onSettled = () => void reloadInbox();
+    window.addEventListener(REVIEW_SETTLED_EVENT, onSettled);
+    return () => window.removeEventListener(REVIEW_SETTLED_EVENT, onSettled);
+  }, [reloadInbox]);
 
   const knownRepos = useMemo(() => {
     const s = new Set<string>();

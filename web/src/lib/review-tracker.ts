@@ -7,6 +7,9 @@ const POLL_MS = [2000, 3000, 5000, 8000];
 const GIVE_UP_MS = 20 * 60 * 1000;
 const watching = new Set<string>();
 
+/** Fired when any tracked review settles, so pages that load their own data (e.g. the inbox) can refetch. */
+export const REVIEW_SETTLED_EVENT = "review:settled";
+
 /** One line the user can act on, from a finished run record. */
 export function describeRun(run: Run, label: string): { text: string; tone: "success" | "error" } {
   if (run.status === "failed") {
@@ -43,12 +46,15 @@ export function trackReviewRun(
       toast(out.text, out.tone);
     }
     onSettled?.();
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(REVIEW_SETTLED_EVENT, { detail: { runId } }));
   };
 
   const tick = async () => {
     if (Date.now() - startedAt > GIVE_UP_MS) {
       watching.delete(runId);
       toast(`Still waiting on the review of ${label}. Check the Runs page for its status.`, "error");
+      onSettled?.();
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(REVIEW_SETTLED_EVENT, { detail: { runId } }));
       return;
     }
     try {
@@ -56,11 +62,11 @@ export function trackReviewRun(
       misses = 0;
       if (!ACTIVE.has(run.status)) return finish(run);
     } catch {
-      // A blip (network, deploy) must not drop a durable run that is still being delivered.
-      if (++misses >= 8) {
-        watching.delete(runId);
-        return;
-      }
+      // A blip (network, deploy) must not drop a durable run that is still being delivered:
+      // keep polling with capped backoff until the give-up deadline, which tells the user.
+      misses++;
+      attempt++;
+      return void setTimeout(tick, Math.min(30_000, 5000 * misses));
     }
     setTimeout(tick, POLL_MS[Math.min(attempt++, POLL_MS.length - 1)]);
   };

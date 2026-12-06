@@ -1279,21 +1279,23 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         _fail_run(run_id, f"could not be queued: {exc}")
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool:
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
     worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
-    the fallback can never both execute it. Blocking (HTTP to the worker): never call this on the event loop.
+    the fallback can never both execute it. Returns True only when the durable worker accepted the run (crash-safe);
+    False means it runs in this process and a restart loses it. Blocking (HTTP to the worker): never call this on the event loop.
     """
     lease = None
     if durable.enabled():
         handoff = durable.dispatch(agent_cfg, pr, run_id)
         if handoff.accepted:
-            return
+            return True
         lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
     _enqueue_local(agent_cfg, pr, run_id, lease)
+    return False
 
 
 def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
@@ -3111,8 +3113,8 @@ async def trigger_manual_pr_review(
             record["agent_id"] = cfg.get("id") or "manual"
             await store.arset_json(f"run:{run_id}", record)
             pr_job = {"repo": repo, "pr_number": pr_num, "sha": "", "action": "manual", "force_full": bool(body.force_full)}
-            await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
-            return {"run_id": run_id, "status": "queued", "durable": True}
+            accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+            return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
         await store.arset_json(f"run:{run_id}", record)
         tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
         return {"run_id": run_id, "status": "queued"}
