@@ -531,7 +531,13 @@ async def _answer_question(
         prompt_parts.append(f"Question:\n{question.strip()}")
         user_prompt = "\n\n".join(prompt_parts)
 
-        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+        try:
+            llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+        except ValueError as exc:
+            return (
+                f"Sorry, I couldn't generate an answer right now ({exc}).",
+                {"ok": False, "provider": llm_provider, "model": configured_model, "error": "ValueError"},
+            )
         req_headers = {
             "Authorization": f"Bearer {llm_key}",
             "Content-Type": "application/json",

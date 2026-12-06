@@ -1852,7 +1852,7 @@ async def run_structured_review(
                     parsed_diff, wt_budget, path_filters=path_filters, numbered=False
                 )
             key = stage_cache_key("walkthrough", repo, pr_number, agent_key, head_sha, base_ref, base_sha,
-                                  provider, model, merged_cfg, run_id, wt_diff)
+                                  provider, model, merged_cfg, title, description, run_id, wt_diff)
             saved = await _checkpoint_get(key)
             if isinstance(saved, dict) and saved.get("summary"):
                 logs.append("review_only: Pass A walkthrough reused from this run's checkpoint.")
@@ -1881,10 +1881,10 @@ async def run_structured_review(
             if sampled:
                 # Partial coverage: batches are shared across runs so a retry resumes where the last one stopped.
                 key = batch_cache_key(repo, pr_number, agent_key, head_sha, base_ref, base_sha,
-                                      provider, model, merged_cfg, effective_memories, batch)
+                                      provider, model, merged_cfg, title, description, effective_memories, batch)
             else:
                 key = stage_cache_key("findings", repo, pr_number, agent_key, head_sha, base_ref, base_sha,
-                                      provider, model, merged_cfg, effective_memories, run_id, batch)
+                                      provider, model, merged_cfg, title, description, effective_memories, run_id, batch)
             saved = await _checkpoint_get(key)
             if isinstance(saved, list):
                 try:
