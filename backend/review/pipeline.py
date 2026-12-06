@@ -52,8 +52,9 @@ from .diff import DiffFile, ParsedDiff
 log = logging.getLogger("pr-agent.review.pipeline")
 
 PROFILE_THRESHOLDS: dict[str, dict[str, Any]] = {
-    "chill": {"min_confidence": 0.70, "max_nits": 2},
-    "assertive": {"min_confidence": 0.50, "max_nits": 6},
+    # chill never posts pure style nits (the prompt tells the model to skip them; this enforces it).
+    "chill": {"min_confidence": 0.70, "max_nits": 2, "drop_style_nits": True},
+    "assertive": {"min_confidence": 0.50, "max_nits": 6, "drop_style_nits": False},
 }
 
 _SEVERITY_ORDER: dict[str, int] = {
@@ -320,7 +321,10 @@ async def call_llm(
     if not llm_key:
         raise LLMCallError(f"{llm_key_env} missing — cannot call LLM")
 
-    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    try:
+        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    except ValueError as exc:
+        raise LLMCallError(str(exc)) from exc
     req_headers = {
         "Authorization": f"Bearer {llm_key}",
         "Content-Type": "application/json",
@@ -329,6 +333,8 @@ async def call_llm(
 
     async def _post(http_client: Any, target_model: str, use_json_mode: bool) -> Any:
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
+        if llm_provider == "omniroute":
+            payload["stream"] = False  # OmniRoute streams SSE by default; we parse one JSON body
         if llm_provider == "openrouter" and (target_model == OPENROUTER_FALLBACK_MODEL or target_model.endswith(":free")):
             payload["max_tokens"] = 3500
             payload["reasoning"] = {"effort": "low"}
@@ -474,6 +480,23 @@ def _normalize_walkthrough(data: dict[str, Any], parsed_diff: ParsedDiff) -> dic
         "effort": effort,
         "file_table": file_table,
         "sequence_diagram": diagram,
+    }
+
+
+def fallback_walkthrough(parsed_diff: ParsedDiff, reason: str = "") -> dict[str, Any]:
+    """Deterministic walkthrough used when Pass A cannot run, so a flaky summary never blocks findings."""
+    files = len(parsed_diff.files)
+    summary = (
+        f"Updated {files} file{'s' if files != 1 else ''} "
+        f"(+{parsed_diff.total_additions}/-{parsed_diff.total_deletions} lines)."
+    )
+    if reason:
+        summary += f" An AI summary was unavailable ({reason})."
+    return {
+        "summary": summary,
+        "effort": _heuristic_effort(parsed_diff),
+        "file_table": _default_file_table(parsed_diff),
+        "sequence_diagram": None,
     }
 
 
@@ -807,7 +830,11 @@ async def generate_findings(
             "(or `[L<line>]` for deleted lines with `side: \"LEFT\"`).\n"
             "2. Keep `start_line` and `end_line` inside the SAME hunk.\n"
             "3. When providing `suggestion_patch`, supply exact drop-in replacement lines for `start_line..end_line` with NO backticks.\n"
-            "4. If no real issues exist, return `{\"findings\": []}`."
+            "4. Report each root cause once, on the line where the fix belongs. Give `confidence` >= 0.8 only when you "
+            "can state the concrete input or state that triggers the bug; use 0.5-0.7 for plausible but unverified concerns.\n"
+            "5. Never invent code outside the diff. If correctness depends on code you cannot see, lower the confidence "
+            "and say what to verify instead of asserting a defect.\n"
+            "6. If no real issues exist, return `{\"findings\": []}`."
         ),
     ]
 
@@ -833,9 +860,16 @@ async def generate_findings(
         else ""
     )
 
+    description = str(pr_meta.get("body") or pr_meta.get("description") or "").strip()[:1500]
+    intent_block = (
+        f"\nPR description (the author's stated intent; flag code that contradicts it):\n{description}\n"
+        if description
+        else ""
+    )
     user_msg = (
         f"Review pull request '{title}' in {repo} #{pr_number}.\n"
         f"sha={pr_meta.get('sha', '')} action={pr_meta.get('action', '')}"
+        + intent_block
         + notes_block
         + f"\n\nLine-numbered diff:\n{diff_for_prompt}"
     )
@@ -1027,7 +1061,7 @@ def verify_and_filter_findings(
       offsets or dropping out-of-diff hallucinations so GitHub Review API won't HTTP 422).
     - Strips code fences from `suggestion_patch`.
     - Enforces profile thresholds (`chill`: confidence >= 0.70, max 2 nits;
-      `assertive`: confidence >= 0.50, max 6 nits).
+      `assertive`: confidence >= 0.50, max 6 nits; `chill` also drops pure style nits).
     - Suppresses findings matching `memories["dismissed"]` patterns.
     - Computes `datamodel.finding_fingerprint` and dedupes against previously stored
       open/dismissed findings for the PR (and within the batch).
@@ -1036,6 +1070,7 @@ def verify_and_filter_findings(
     limits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])
     min_conf: float = limits["min_confidence"]
     max_nits: int = limits["max_nits"]
+    drop_style_nits: bool = bool(limits.get("drop_style_nits"))
 
     counters = stats if stats is not None else {}
     for k in (
@@ -1046,6 +1081,7 @@ def verify_and_filter_findings(
         "dropped_dismissed",
         "dropped_duplicate",
         "dropped_nit_cap",
+        "dropped_style_nit",
         "kept",
     ):
         counters.setdefault(k, 0)
@@ -1140,6 +1176,9 @@ def verify_and_filter_findings(
 
         if coerced.confidence < min_conf:
             counters["dropped_low_confidence"] += 1
+            continue
+        if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
+            counters["dropped_style_nit"] += 1
             continue
 
         code_span = df.code_span(start_line, end_line, side)

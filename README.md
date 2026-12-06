@@ -651,6 +651,8 @@ defaults.
 | `ALLOWED_ORIGINS` | CORS allowlist, comma-separated. Desktop dev: `tauri://localhost,http://tauri.localhost,http://localhost:1420`. Browsers need their origin listed. Most app calls go through the Rust proxy, but the live SSE stream opens directly from the webview and needs its origin here | `[]` (no cross-origin; set `*` only for local dev) |
 | `DECIDER_ENABLED` / `DECIDER_DEFER_GRACE_S` | calibrated decision layer on/off; seconds to wait for the desktop daemon before the cloud decides | `1` / `120` |
 | `REVIEW_DIFF_MAX_CHARS` | diff budget for backend `review_only` reviews. Large files share it fairly; lockfiles/binaries are dropped; a new push updates the previous review comment instead of adding another | `60000` |
+| `REVIEW_CONCURRENCY` | max simultaneous LLM calls per review. The walkthrough, findings batches and pre-merge checks run in parallel up to this limit; set `1` for strictly sequential calls on a rate-limited free tier | `3` |
+| `REVIEW_WALKTHROUGH_MAX_CHARS` | diff budget for the walkthrough pass only (it needs the shape of the change, not every hunk); findings still use `REVIEW_DIFF_MAX_CHARS` | `24000` |
 | `QUOTA_LIMIT` | vCPU-seconds per provider per month | `18000` |
 | `PORT` / `LOG_LEVEL` | server | `8000` / `INFO` |
 

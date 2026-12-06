@@ -983,6 +983,7 @@ async def _run_manual_review_for_pr(
         "sha": "",
         "action": "manual",
         "force_full": bool(force_full),
+        "run_id": run_id,
     }
     try:
         result = await ReviewOnlyProvider().run(cfg, pr_ctx)
@@ -1278,21 +1279,23 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         _fail_run(run_id, f"could not be queued: {exc}")
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool:
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
     worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
-    the fallback can never both execute it. Blocking (HTTP to the worker): never call this on the event loop.
+    the fallback can never both execute it. Returns True only when the durable worker accepted the run (crash-safe);
+    False means it runs in this process and a restart loses it. Blocking (HTTP to the worker): never call this on the event loop.
     """
     lease = None
     if durable.enabled():
         handoff = durable.dispatch(agent_cfg, pr, run_id)
         if handoff.accepted:
-            return
+            return True
         lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
     _enqueue_local(agent_cfg, pr, run_id, lease)
+    return False
 
 
 def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
@@ -1347,6 +1350,8 @@ def durable_ensure(run_id: str) -> str:
 def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
     """Run the PR agent synchronously (called via BackgroundTasks)."""
     log.info("dispatch run=%s agent=%s repo=%s pr=%s", run_id, agent_cfg.get("id"), pr.get("repo"), pr.get("pr_number"))
+    # The review engine checkpoints paid LLM output per run, so a durable replay of this run resumes cheaply.
+    pr = {**pr, "run_id": run_id}
     runtime_settings.refresh()  # pick up provider/model/keys saved from the desktop app
     try:
         started = store.rget_json(f"run:{run_id}")
@@ -3096,10 +3101,21 @@ async def trigger_manual_pr_review(
     await asyncio.to_thread(runtime_settings.refresh)
     if body.queued:
         run_id = _new_id("rev-")
-        await store.arset_json(f"run:{run_id}", {
+        record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
             "status": "queued", "created_at": _now_iso(), "logs": [],
-        })
+        }
+        if durable.enabled():
+            # Same crash-safe delivery as webhook runs: a restart or deploy mid-review resumes instead of
+            # leaving the run queued until the reaper fails it.
+            cfg = dict(await _find_repo_agent(repo) or _agent_v2({"id": "manual", "name": "PR Agent"}))
+            cfg["runtime_mode"] = "review_only"  # a UI review is never routed to a billed sandbox
+            record["agent_id"] = cfg.get("id") or "manual"
+            await store.arset_json(f"run:{run_id}", record)
+            pr_job = {"repo": repo, "pr_number": pr_num, "sha": "", "action": "manual", "force_full": bool(body.force_full)}
+            accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+            return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
+        await store.arset_json(f"run:{run_id}", record)
         tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
         return {"run_id": run_id, "status": "queued"}
     return await _run_manual_review_for_pr(repo, pr_num, force_full=body.force_full)

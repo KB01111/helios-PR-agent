@@ -13,6 +13,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -48,7 +49,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     )
     from backend.sandboxes.safety import UnsafeSandboxInput, safe_repo  # type: ignore[no-redef]
 
-from .batches import batch_cache_key, plan_batches
+from .batches import batch_cache_key, plan_batches, stage_cache_key
 from .config import (
     RepoConfig,
     load_repo_config,
@@ -68,6 +69,7 @@ from .pipeline import (
     LLMCallable,
     evaluate_pre_merge_checks,
     extract_linked_issue_numbers,
+    fallback_walkthrough,
     generate_findings,
     generate_walkthrough,
     resolve_llm_runtime,
@@ -1363,6 +1365,40 @@ async def _fetch_pr_metadata(
         return {}
 
 
+STAGE_CACHE_TTL_S = 24 * 3600
+
+
+def _review_concurrency() -> int:
+    """Max simultaneous LLM calls per review. 1 restores strictly sequential passes (rate-limited free tiers)."""
+    try:
+        return max(1, min(int(os.environ.get("REVIEW_CONCURRENCY", "3")), 8))
+    except ValueError:
+        return 3
+
+
+def _walkthrough_budget(budget: int) -> int:
+    """The walkthrough needs the shape of the change, not every hunk, so it gets a smaller diff than Pass B."""
+    try:
+        cap = max(2000, int(os.environ.get("REVIEW_WALKTHROUGH_MAX_CHARS", "24000")))
+    except ValueError:
+        cap = 24000
+    return min(budget, cap)
+
+
+async def _gather_all(*coros: Any) -> list[Any]:
+    """Run coroutines concurrently and wait for every one, then re-raise the first failure.
+
+    Siblings are not cancelled on purpose: a call that already started has been paid for, and letting it finish
+    lets its result be checkpointed so a retry (or a durable replay) does not repeat it. Cancelling the caller
+    still cancels all of them.
+    """
+    results = await asyncio.gather(*coros, return_exceptions=True)
+    for item in results:
+        if isinstance(item, BaseException):
+            raise item
+    return list(results)
+
+
 async def run_structured_review(
     agent_config: dict[str, Any],
     pr_context: dict[str, Any],
@@ -1788,50 +1824,93 @@ async def run_structured_review(
         evaluated_pre_merge: list[dict[str, Any]] = []
         evaluated_linked_issues: list[dict[str, Any]] = []
 
-        try:
-            walkthrough = await generate_walkthrough(
-                parsed_diff,
-                pr_meta,
-                budgeted_diff=budgeted_raw,
-                cut_notes=cut_notes,
-                config=merged_cfg,
-                client=llm_client,
-                llm_call=llm_call,
-                logs=logs,
-            )
-            logs.append(f"review_only: Pass A walkthrough generated (effort={walkthrough.get('effort')}/5).")
+        provider, model, _, _ = resolve_llm_runtime()
+        run_id = str(pr_context.get("run_id") or "")
+        gate = asyncio.Semaphore(_review_concurrency())
+        reused_batches = 0
+        started = time.monotonic()
 
-            raw_findings = []
-            reused_batches = 0
-            started = time.monotonic()
-            provider, model, _, _ = resolve_llm_runtime()
-            for batch in batches:
+        async def _checkpoint_get(key: str) -> Any:
+            try:
+                return await store.arget_json(key)
+            except Exception:
+                return None
+
+        async def _checkpoint_set(key: str, value: Any) -> bool:
+            try:
+                return bool(await store.arset_json(key, value, ex=STAGE_CACHE_TTL_S))
+            except Exception:
+                return False
+
+        async def _pass_a() -> dict[str, Any]:
+            """Walkthrough. Best effort: a failed summary must never block the findings."""
+            wt_budget = _walkthrough_budget(budget)
+            wt_notes: list[str] = []
+            wt_diff = budgeted_raw
+            if wt_budget < len(budgeted_raw):
+                wt_diff, wt_notes = budget_diff_by_risk(
+                    parsed_diff, wt_budget, path_filters=path_filters, numbered=False
+                )
+            key = stage_cache_key("walkthrough", repo, pr_number, agent_key, head_sha, base_ref, base_sha,
+                                  provider, model, merged_cfg, title, description, run_id, wt_diff)
+            saved = await _checkpoint_get(key)
+            if isinstance(saved, dict) and saved.get("summary"):
+                logs.append("review_only: Pass A walkthrough reused from this run's checkpoint.")
+                return saved
+            try:
+                async with gate:
+                    wt = await generate_walkthrough(
+                        parsed_diff,
+                        pr_meta,
+                        budgeted_diff=wt_diff,
+                        cut_notes=list(dict.fromkeys([*cut_notes, *wt_notes])),
+                        config=merged_cfg,
+                        client=llm_client,
+                        llm_call=llm_call,
+                        logs=logs,
+                    )
+            except Exception as exc:
+                logs.append(f"review_only: Pass A walkthrough unavailable ({type(exc).__name__}); using a deterministic summary.")
+                return fallback_walkthrough(parsed_diff, "model error")
+            await _checkpoint_set(key, wt)
+            logs.append(f"review_only: Pass A walkthrough generated (effort={wt.get('effort')}/5).")
+            return wt
+
+        async def _pass_b_batch(batch: str) -> list[dm.Finding]:
+            nonlocal reused_batches
+            if sampled:
+                # Partial coverage: batches are shared across runs so a retry resumes where the last one stopped.
                 key = batch_cache_key(repo, pr_number, agent_key, head_sha, base_ref, base_sha,
-                                      provider, model, merged_cfg, effective_memories, batch)
-                saved = await store.arget_json(key) if sampled else None
-                if isinstance(saved, list):
-                    raw_findings.extend(dm.Finding.model_validate(item) for item in saved)
+                                      provider, model, merged_cfg, title, description, effective_memories, batch)
+            else:
+                key = stage_cache_key("findings", repo, pr_number, agent_key, head_sha, base_ref, base_sha,
+                                      provider, model, merged_cfg, title, description, effective_memories, run_id, batch)
+            saved = await _checkpoint_get(key)
+            if isinstance(saved, list):
+                try:
+                    reused = [dm.Finding.model_validate(item) for item in saved]
+                except Exception:
+                    reused = None
+                if reused is not None:
                     reused_batches += 1
-                    continue
+                    return reused
+            async with gate:
                 findings = await generate_findings(
                     parsed_diff, pr_meta, budgeted_diff=batch,
                     cut_notes=[] if sampled else cut_notes,
                     config=merged_cfg, memories=effective_memories,
                     client=llm_client, llm_call=llm_call, logs=logs,
                 )
-                if sampled:
-                    if not await store.arset_json(key, [item.model_dump(mode="json") for item in findings], ex=86400):
-                        raise LLMCallError("could not save review batch progress")
-                raw_findings.extend(findings)
-            logs.append(
-                f"review_metrics: scope={'incremental' if fetched.is_incremental else 'full'} "
-                f"files={len(parsed_diff.files)} batches={len(batches)} reused={reused_batches} "
-                f"partial={partial} analysis_ms={int(1000 * (time.monotonic() - started))}."
-            )
-            logs.append(f"review_only: Pass B emitted {len(raw_findings)} candidate finding(s).")
+            saved_ok = await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
+            if sampled and not saved_ok:
+                raise LLMCallError("could not save review batch progress")
+            return findings
 
-            if pre_merge_checks_cfg or linked_issues_raw:
-                pm_out = await evaluate_pre_merge_checks(
+        async def _pass_checks() -> dict[str, Any]:
+            if not (pre_merge_checks_cfg or linked_issues_raw):
+                return {}
+            async with gate:
+                return await evaluate_pre_merge_checks(
                     parsed_diff,
                     pr_meta,
                     checks=pre_merge_checks_cfg,
@@ -1841,17 +1920,33 @@ async def run_structured_review(
                     llm_call=llm_call,
                     logs=logs,
                 )
-                evaluated_pre_merge = list(pm_out.get("checks") or [])
-                evaluated_linked_issues = list(pm_out.get("linked_issues") or [])
-                if evaluated_pre_merge:
-                    failed_n = sum(1 for c in evaluated_pre_merge if not c.get("passed", True))
-                    logs.append(
-                        f"review_only: evaluated {len(evaluated_pre_merge)} custom pre-merge check(s) ({failed_n} failed)."
-                    )
-                if evaluated_linked_issues:
-                    logs.append(
-                        f"review_only: assessed {len(evaluated_linked_issues)} linked issue(s)."
-                    )
+
+        try:
+            # Independent LLM passes run concurrently (bounded by REVIEW_CONCURRENCY). Pass A is created first
+            # so it is dispatched first; a failure is raised once the other calls have finished and checkpointed.
+            walkthrough, batch_results, pm_out = await _gather_all(
+                _pass_a(),
+                _gather_all(*[_pass_b_batch(batch) for batch in batches]),
+                _pass_checks(),
+            )
+            raw_findings = [item for batch_findings in batch_results for item in batch_findings]
+            logs.append(
+                f"review_metrics: scope={'incremental' if fetched.is_incremental else 'full'} "
+                f"files={len(parsed_diff.files)} batches={len(batches)} reused={reused_batches} "
+                f"concurrency={_review_concurrency()} partial={partial} "
+                f"analysis_ms={int(1000 * (time.monotonic() - started))}."
+            )
+            logs.append(f"review_only: Pass B emitted {len(raw_findings)} candidate finding(s).")
+
+            evaluated_pre_merge = list(pm_out.get("checks") or [])
+            evaluated_linked_issues = list(pm_out.get("linked_issues") or [])
+            if evaluated_pre_merge:
+                failed_n = sum(1 for c in evaluated_pre_merge if not c.get("passed", True))
+                logs.append(
+                    f"review_only: evaluated {len(evaluated_pre_merge)} custom pre-merge check(s) ({failed_n} failed)."
+                )
+            if evaluated_linked_issues:
+                logs.append(f"review_only: assessed {len(evaluated_linked_issues)} linked issue(s).")
         except LLMCallError as exc:
             logs.append(f"review_only: {exc}.")
             return _review_result(

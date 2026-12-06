@@ -586,10 +586,8 @@ function Shell({ me }: { me: Me }) {
         open={reviewOpen}
         onClose={() => setReviewOpen(false)}
         repos={repos}
-        onDone={(repo) => {
-          void summary.reload();
-          navigate(`/inbox?repo=${encodeURIComponent(repo)}`);
-        }}
+        onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
+        onSettled={() => void summary.reload()}
       />
     </div>
   );

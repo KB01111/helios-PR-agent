@@ -77,14 +77,14 @@ def test_enqueue_dispatch_uses_the_worker_when_it_accepts(env, monkeypatch):
     calls = []
     monkeypatch.setattr(durable, "submit", lambda run_id: calls.append(run_id) or True)
     monkeypatch.setattr(main, "_enqueue_local", lambda *a, **k: pytest.fail("must not run in-process"))
-    main.enqueue_dispatch(AGENT, PR, RUN)
+    assert main.enqueue_dispatch(AGENT, PR, RUN) is True
     assert calls == [RUN]
     assert durable.load(RUN) == (AGENT, PR)
 
 
 def test_fallback_wins_the_lease_clears_the_job_and_runs_locally_once(env, monkeypatch):
     monkeypatch.setattr(durable, "submit", lambda run_id: False)
-    main.enqueue_dispatch(AGENT, PR, RUN)
+    assert main.enqueue_dispatch(AGENT, PR, RUN) is False  # in-process: not crash-safe
     assert env["started"] == [RUN]
     assert durable.load(RUN) is None  # a late ensure from the worker finds nothing to execute
     assert ensure(env) == "missing"
@@ -368,3 +368,47 @@ def test_reaper_still_fails_a_worker_owned_run_past_the_workers_own_deadline(env
     stage()
     main._reap_stale_queued_runs()
     assert store.rget_json(f"run:{RUN}")["status"] == "failed"
+
+
+def test_ui_review_is_delivered_through_the_worker_and_replays_with_its_run_id(env, monkeypatch):
+    """A UI-triggered review must survive a restart like a webhook run, and never route to a billed sandbox."""
+    monkeypatch.setenv("BACKEND_API_TOKEN", "admin-tok")
+    monkeypatch.setattr(main.runtime_settings, "refresh", lambda: None)
+    submitted = []
+    monkeypatch.setattr(durable, "submit", lambda run_id: submitted.append(run_id) or True)
+    local = []
+    monkeypatch.setattr(main, "_run_manual_review_for_pr", lambda *a, **k: local.append(a))
+
+    out = env["client"].post(
+        "/repos/Owner/Repo/pulls/9/review",
+        headers={"Authorization": "Bearer admin-tok"},
+        json={"queued": True, "force_full": True},
+    ).json()
+
+    assert out["status"] == "queued" and out["durable"] is True
+    assert submitted == [out["run_id"]]
+    assert local == []  # not left to an in-process background task that a restart would lose
+    agent_cfg, pr = durable.load(out["run_id"])
+    assert agent_cfg["runtime_mode"] == "review_only"
+    assert pr == {"repo": "Owner/Repo", "pr_number": 9, "sha": "", "action": "manual", "force_full": True}
+    assert store.rget_json(f"run:{out['run_id']}")["status"] == "queued"
+
+
+def test_dispatch_run_tags_the_review_with_its_run_id(monkeypatch):
+    seen = {}
+
+    class Router:
+        def __init__(self, *a, **k):
+            pass
+
+        async def run_pr_agent(self, agent_cfg, pr):
+            seen.update(pr)
+            return {"status": "completed", "logs": []}
+
+    import sandboxes.router as router_mod
+
+    monkeypatch.setattr(router_mod, "SandboxRouter", Router)
+    monkeypatch.setattr(main.runtime_settings, "refresh", lambda: None)
+    store.rset_json("run:r1", {"run_id": "r1", "status": "queued", "logs": []})
+    main.dispatch_run(AGENT, {"repo": "o/r", "pr_number": 7}, "r1")
+    assert seen["run_id"] == "r1"

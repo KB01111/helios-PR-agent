@@ -326,7 +326,10 @@ async def _generate_llm_edits(
         parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
     parts.append(f"Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n```\n{numbered}\n```")
 
-    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+    try:
+        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+    except ValueError as exc:
+        return [], f"LLM fix generation failed ({exc})"
     req_headers = {
         "Authorization": f"Bearer {llm_key}",
         "Content-Type": "application/json",
@@ -345,6 +348,8 @@ async def _generate_llm_edits(
                 "messages": messages,
                 "response_format": {"type": "json_object"},
             }
+            if llm_provider == "omniroute":
+                payload["stream"] = False
             resp = await http.post(llm_url, headers=req_headers, json=payload)
             if resp.status_code in (400, 422):
                 payload.pop("response_format", None)

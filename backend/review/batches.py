@@ -49,3 +49,10 @@ def plan_batches(files: list[tuple[DiffFile, str]], budget: int) -> tuple[list[s
 def batch_cache_key(*inputs: object) -> str:
     payload = json.dumps(inputs, sort_keys=True, default=str)
     return "review-batch:v1:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def stage_cache_key(stage: str, *inputs: object) -> str:
+    """Checkpoint key for one pipeline stage. Callers include the run id so a replayed run reuses its own
+    paid LLM output while a fresh run on the same head is analysed again."""
+    payload = json.dumps(inputs, sort_keys=True, default=str)
+    return f"review-stage:v1:{stage}:" + hashlib.sha256(payload.encode()).hexdigest()
