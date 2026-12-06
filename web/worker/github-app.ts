@@ -71,10 +71,13 @@ interface BackendAgent {
   [k: string]: unknown;
 }
 
+// Design agents are not code reviewers. `createWithDesignAgents` keeps
+// auto-setup from silently starting wildcard code reviews on a design-only
+// backend, while manifest completion still creates the promised default reviewer.
 async function ensureDefaultAgent(
   backend: Backend,
   fetchFn: typeof fetch,
-  enableRepos = false,
+  createWithDesignAgents = true,
 ): Promise<{ agent: BackendAgent | null; created: boolean; agents: BackendAgent[] }> {
   const headers = {
     Accept: "application/json",
@@ -106,7 +109,7 @@ async function ensureDefaultAgent(
     return { agent: agents[0], created: false, agents };
   }
 
-  if (hasDesignAgent && !enableRepos) {
+  if (hasDesignAgent && !createWithDesignAgents) {
     return { agent: null, created: false, agents };
   }
 
