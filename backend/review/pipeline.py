@@ -116,7 +116,7 @@ _STOP_WORDS = frozenset({
     "report", "pattern", "finding", "issue", "code", "file", "line", "lines",
 })
 
-LLMCallable = Callable[[list[dict[str, str]], bool], Awaitable[str]]
+LLMCallable = Callable[[list[dict[str, Any]], bool], Awaitable[str]]
 
 
 class LLMCallError(RuntimeError):
@@ -302,7 +302,7 @@ def resolve_llm_runtime(
 
 
 async def call_llm(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     repo: str,
     pr_number: int,

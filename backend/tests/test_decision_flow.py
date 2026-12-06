@@ -66,6 +66,23 @@ def test_docs_only_is_skipped_and_redelivery_is_deduped(env):
     assert again["deduped"] is True and again["id"] == first["id"]
 
 
+def test_design_addon_runs_when_code_review_triage_skips(env):
+    env["facts"] = DOCS
+    store.rset_json("agent:design", {
+        "id": "design", "name": "Design", "agent_kind": "design", "trigger": "on_commit",
+        "runtime_mode": "ephemeral", "target_repos": ["o/r"],
+    })
+    body = hook(env["client"]).json()
+    assert body["skipped"] == "DOCS_ONLY"
+    assert len(body["runs"]) == 1
+    agent, _, run_id = env["dispatched"][0]
+    assert agent["id"] == "design"
+    assert agent["runtime_mode"] == "ephemeral"
+    assert store.rget_json(f"run:{run_id}")["agent_kind"] == "design"
+    assert hook(env["client"]).status_code == 202
+    assert len(env["dispatched"]) == 1
+
+
 def test_fast_review_downgrades_an_interactive_agent_and_dedupes_per_sha(env):
     body = hook(env["client"]).json()
     assert len(body["runs"]) == 1

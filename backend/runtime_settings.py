@@ -45,7 +45,7 @@ _REFRESH_TTL_S = 10.0
 
 # Non-secret: safe to show back to the desktop app.
 PLAIN_KEYS: frozenset[str] = frozenset(
-    {"LLM_PROVIDER", "LLM_MODEL", "VERCEL_TEAM_ID", "GITHUB_APP_ID", "GITHUB_APP_SLUG"}
+    {"LLM_PROVIDER", "LLM_MODEL", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID", "GITHUB_APP_ID", "GITHUB_APP_SLUG"}
 )
 # Encrypted at rest, never returned (only whether they are set).
 SECRET_KEYS: frozenset[str] = frozenset(

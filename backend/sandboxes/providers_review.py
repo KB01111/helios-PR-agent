@@ -641,7 +641,8 @@ async def _find_previous_review(client: Any, comments_url: str, headers: dict, m
 
 
 async def _find_previous_review_comment(
-    client: Any, comments_url: str, headers: dict, marker: str, *, strict: bool = False
+    client: Any, comments_url: str, headers: dict, marker: str, *, strict: bool = False,
+    matches_comment=None,
 ) -> tuple[int, str] | None:
     """Newest comment carrying this agent's marker, or None (best effort)."""
     found = None
@@ -656,8 +657,11 @@ async def _find_previous_review_comment(
                 break
             batch = resp.json() or []
             for comment in batch:
-                if isinstance(comment, dict) and marker in str(comment.get("body", "")):
-                    found = (int(comment["id"]), str(comment["body"]))
+                if not isinstance(comment, dict):
+                    continue
+                body = str(comment.get("body") or "")
+                if marker in body and (matches_comment is None or matches_comment(comment)):
+                    found = (int(comment["id"]), body)
             if len(batch) < 100:
                 break
     except Exception:

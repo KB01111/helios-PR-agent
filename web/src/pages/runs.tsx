@@ -40,6 +40,7 @@ const STATUS_TONE: Record<string, "success" | "warning" | "danger" | "info" | "n
   succeeded: "success",
   completed: "success",
   completed_no_comment: "success",
+  completed_stale: "neutral",
   done: "success",
   queued: "warning",
   approved: "info",
@@ -52,7 +53,7 @@ function bucketStatus(s: string): "queued" | "running" | "completed" | "failed" 
   const low = s.toLowerCase();
   if (low === "queued") return "queued";
   if (low === "running" || low === "approved") return "running";
-  if (low === "completed" || low === "succeeded" || low === "done" || low === "completed_no_comment") return "completed";
+  if (low.startsWith("completed") || low === "succeeded" || low === "done") return "completed";
   if (low === "failed" || low === "error") return "failed";
   return "other";
 }
@@ -79,6 +80,62 @@ function formatDuration(r: Run): string | null {
     }
   }
   return null;
+}
+
+function DesignRunDetails({ run }: { run: Run }) {
+  const coverage = run.design_coverage;
+  const shots = run.screenshots?.filter((shot) => shot.url.startsWith("https://github.com/")) ?? [];
+  return (
+    <section className="grid gap-3 rounded-lg border border-border/80 bg-surface-subtle/60 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Design review</h3>
+        {run.design_comment_url?.startsWith("https://github.com/") && (
+          <a className="inline-flex items-center gap-1 text-xs font-medium text-primary underline" href={run.design_comment_url} target="_blank" rel="noreferrer">
+            Open PR comment <ArrowSquareOut />
+          </a>
+        )}
+      </div>
+      {run.design_review?.summary && <p className="text-sm">{run.design_review.summary}</p>}
+      {coverage && (
+        <div className="grid gap-1 text-xs text-muted-foreground">
+          <p>
+            {coverage.planned
+              ? `${coverage.captured}/${coverage.planned} views captured · ${coverage.attached} attached · ${coverage.model_images} sent to the model`
+              : "Diff-only review"}
+          </p>
+          {coverage.configured > coverage.planned && <p>{coverage.configured - coverage.planned} views exceeded the capture limit.</p>}
+          {coverage.reason && <p>{coverage.reason}</p>}
+          {coverage.analysis_reason && <p>{coverage.analysis_reason}</p>}
+          {coverage.upload_reason && <p>{coverage.upload_reason}</p>}
+          {coverage.failures.length > 0 && (
+            <ul className="grid gap-1">
+              {coverage.failures.map((item) => (
+                <li key={item.name}>`{item.route}` · {item.viewport} · {item.theme} · {item.reason}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {shots.length > 0 && (
+        <ul className="grid gap-2 sm:grid-cols-2">
+          {shots.map((shot) => (
+            <li key={shot.name}>
+              <a className="grid gap-2 rounded-md border border-border bg-card p-2 text-xs hover:border-primary"
+                href={shot.url} target="_blank" rel="noreferrer">
+                {shot.image_url?.startsWith("https://raw.githubusercontent.com/") && (
+                  <img className="h-28 w-full rounded object-contain" src={shot.image_url} alt="" loading="lazy" />
+                )}
+                <span className="flex items-center justify-between gap-2">
+                  <span className="break-all">{shot.route} · {shot.viewport} · {shot.theme}</span>
+                  <ArrowSquareOut className="size-3.5 shrink-0" />
+                </span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }
 
 export default function RunsPage() {
@@ -299,7 +356,9 @@ export default function RunsPage() {
               </thead>
               <tbody className="divide-y divide-border/75">
                 {visible.map((r) => {
-                  const findingsCount = typeof r.findings_count === "number" ? r.findings_count : null;
+                  const design = r.agent_kind === "design" || Boolean(r.design_review || r.design_coverage);
+                  const findingsCount = design ? r.design_review?.observations?.length ?? null
+                    : typeof r.findings_count === "number" ? r.findings_count : null;
                   const tone = STATUS_TONE[r.status] ?? "neutral";
                   const bucket = bucketStatus(r.status);
                   const errLine = bucket === "failed" ? firstErrorDiagnostic(r) : null;
@@ -346,6 +405,7 @@ export default function RunsPage() {
                         <CodeChip icon={<Robot />} className="max-w-44">
                           {agentLabel}
                         </CodeChip>
+                        {design && <span className="mt-1 block text-xs text-muted-foreground">Design add-on</span>}
                       </td>
                       <td className="px-2.5 py-3">
                         <StatusPill tone={tone} pulse={bucket === "running" || bucket === "queued"}>
@@ -434,6 +494,8 @@ export default function RunsPage() {
                 </p>
               </div>
             </div>
+
+            {(detail.design_review || detail.design_coverage) && <DesignRunDetails run={detail} />}
 
             {detailError && bucketStatus(detail.status) === "failed" && (
               <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">

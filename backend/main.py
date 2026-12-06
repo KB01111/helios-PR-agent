@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -254,6 +255,8 @@ AGENT_V2_DEFAULTS: dict[str, Any] = {
     "tools": [],
     "chat_enabled": True,
     "autofix": "suggest",
+    "agent_kind": "code",
+    "design": dm.DesignSettings().model_dump(),
 }
 
 
@@ -278,6 +281,10 @@ class AgentConfig(BaseModel):
     chat_enabled: bool = True
     autofix: Literal["off", "suggest", "stacked", "push"] = Field(
         default="suggest", description="suggest = suggestion blocks only; stacked = fix PR; push = commit to the PR branch")
+    # --- design add-on: frontend UI / theme / design review ---
+    agent_kind: Literal["code", "design"] = Field(
+        default="code", description="design = UI/theme add-on that posts a separate non-blocking design review")
+    design: dm.DesignSettings = Field(default_factory=dm.DesignSettings)
 
     @model_validator(mode="after")
     def _valid_id(self):
@@ -304,7 +311,7 @@ def _agent_v2(cfg: dict[str, Any]) -> dict[str, Any]:
     out = dict(cfg)
     for key, default in AGENT_V2_DEFAULTS.items():
         if key not in out:
-            out[key] = list(default) if isinstance(default, list) else default
+            out[key] = copy.deepcopy(default)
     return out
 
 
@@ -483,6 +490,9 @@ async def _read_bounded_body(request: Request, max_bytes: int = _MAX_WEBHOOK_BOD
 def _agent_matches(agent: dict[str, Any], repo: str, action: str, label: str | None) -> bool:
     if agent.get("enabled") is False:
         return False
+    design = agent.get("design")
+    if agent.get("agent_kind") == "design" and isinstance(design, dict) and design.get("enabled") is False:
+        return False
     targets = agent.get("target_repos") or []
     if targets and repo not in targets and "*" not in targets:
         return False
@@ -536,6 +546,9 @@ def _match_comment_agents(agent_configs: list[Any], repo: str) -> list[dict[str,
     matched: list[dict[str, Any]] = []
     for cfg in agent_configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False or cfg.get("chat_enabled", True) is False:
+            continue
+        # Design reviews are an automatic add-on, not a chat participant.
+        if str(cfg.get("agent_kind") or "code").lower() == "design":
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -614,7 +627,7 @@ _READINESS_DEBOUNCE_S = 12
 
 
 async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
-    """Return the first enabled agent config targeting ``repo`` (normalized to v2), or None."""
+    """Return the first enabled code reviewer targeting ``repo``."""
     try:
         keys = await store.arkeys(_AGENT_KEY_PATTERN)
         configs = await store.arget_json_many(keys)
@@ -622,6 +635,8 @@ async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
         return None
     for cfg in configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False:
+            continue
+        if cfg.get("agent_kind") == "design":
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -1384,9 +1399,7 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             else (result.get("findings") if isinstance(result.get("findings"), list) else [])
         )
         patch: dict[str, Any] = {
-            # NOTE: quota is incremented inside SandboxRouter only for real
-            # sandbox runs (status == "completed") — never here, so failures,
-            # retries, and review fallbacks don't burn quota.
+            # SandboxRouter accounts for sandbox usage before returning the result.
             "status": result.get("status", "completed"),
             "provider": result.get("provider", agent_cfg.get("runtime_mode", "review_only")),
             "diff": result.get("diff"),
@@ -1401,6 +1414,16 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["walkthrough"] = result["walkthrough"]
         if isinstance(result.get("readiness"), dict):
             patch["readiness"] = result["readiness"]
+        if isinstance(result.get("design_review"), dict):
+            patch["design_review"] = result["design_review"]
+        if isinstance(result.get("screenshots"), list):
+            patch["screenshots"] = result["screenshots"]
+        if isinstance(result.get("design_coverage"), dict):
+            patch["design_coverage"] = result["design_coverage"]
+        if result.get("design_comment_url"):
+            patch["design_comment_url"] = result["design_comment_url"]
+        if result.get("sandbox_provider"):
+            patch["sandbox_provider"] = result["sandbox_provider"]
         current.update(patch)
         store.rset_json(f"run:{run_id}", current)
         log.info("dispatch run=%s finished status=%s", run_id, patch["status"])
@@ -1678,6 +1701,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     # desktop that wakes up later never triggers a duplicate review. Returns None
     # to continue with the legacy flow below (labeled events, layer disabled, or
     # PR files unavailable).
+    code_agents = [a for a in matched if a.get("agent_kind") != "design"]
     gate = await decision_flow.gate_webhook(
         {
             "repo": repo,
@@ -1692,10 +1716,12 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
             "body": pr_body,
             "draft": pr_draft,
         },
-        matched,
-    )
+        code_agents,
+    ) if code_agents else None
     if gate is not None:
-        return JSONResponse(gate, status_code=202)
+        matched = [a for a in matched if a.get("agent_kind") == "design"]
+        if not matched:
+            return JSONResponse(gate, status_code=202)
 
     # Debounce: one trigger per PR/action/label per 45s.
     # Keyed by head SHA so a newer push is never swallowed, while redeliveries
@@ -1750,7 +1776,11 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
             await store.arset(debounce_key, "done", ex=DEBOUNCE_TTL_S)
     except Exception as exc:  # lease just lapses; worst case one duplicate set of runs
         log.warning("could not promote debounce claim: %s", exc)
-    return JSONResponse({"accepted": True, "runs": run_ids}, status_code=202)
+    return JSONResponse({
+        **(gate or {}),
+        "accepted": True,
+        "runs": [*(gate or {}).get("runs", []), *run_ids],
+    }, status_code=202)
 
 
 _CLAIM_LEASE_S = 60
@@ -1767,6 +1797,7 @@ async def _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, t
         record = {
             "run_id": run_id,
             "agent_id": agent_cfg.get("id"),
+            "agent_kind": agent_cfg.get("agent_kind", "code"),
             "repo": repo,
             "pr_number": pr_number,
             "sha": sha,
