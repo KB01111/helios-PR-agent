@@ -17,12 +17,12 @@
   --secondary: oklch(0.967 0.001 286.375);
   --secondary-foreground: oklch(0.21 0.006 285.885);
   --muted: oklch(0.967 0.001 286.375);
-  --muted-foreground: oklch(0.552 0.016 285.938);
+  --muted-foreground: oklch(0.5 0.016 285.938);
   --accent: oklch(0.967 0.001 286.375);
   --accent-foreground: oklch(0.21 0.006 285.885);
   --destructive: oklch(0.577 0.245 27.325);
-  --success: oklch(0.55 0.15 150);
-  --warning: oklch(0.68 0.16 75);
+  --success: oklch(0.48 0.14 150);
+  --warning: oklch(0.52 0.125 72);
   --border: oklch(0.92 0.004 286.32);
   --input: oklch(0.92 0.004 286.32);
   --ring: oklch(0.488 0.243 264.376);
@@ -108,4 +108,16 @@
   html, body, #root { height: 100%; }
   body { @apply bg-background text-foreground font-sans antialiased; }
   code { @apply bg-muted rounded px-1.5 py-0.5 font-mono text-[0.8em]; }
+}
+
+/* Honor the OS motion preference for every animation and transition. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

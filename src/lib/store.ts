@@ -226,9 +226,11 @@ export interface BackendState {
   label: string;
 }
 
+export type Theme = "light" | "dark" | "system";
+
 interface AppState {
-  theme: "dark" | "light";
-  setTheme: (t: "dark" | "light") => void;
+  theme: Theme;
+  setTheme: (t: Theme) => void;
 
   tab: TabId;
   /** True once the user explicitly picks a tab (or had one saved in localStorage). */
@@ -288,7 +290,10 @@ interface AppState {
   setCloudBase: (v: string) => void;
 }
 
-const initialTheme = (): "dark" | "light" => (lsGet("pragent.theme") === "light" ? "light" : "dark");
+const initialTheme = (): Theme => {
+  const saved = lsGet("pragent.theme");
+  return saved === "light" || saved === "system" ? saved : "dark";
+};
 const savedTab = (): TabId | null => {
   const t = lsGet("pragent.tab") as TabId;
   return TAB_IDS.includes(t) ? t : null;

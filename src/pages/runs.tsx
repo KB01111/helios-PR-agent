@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Check, ExternalLink, FileDiff, Radio, RefreshCw } from "lucide-react";
-import { AsyncButton, ButtonRow, Console, Hint, Page, Section } from "@/components/common";
+import { AsyncButton, ButtonRow, Console, Hint, InlineNotice, Page, Section } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -23,6 +23,9 @@ const runId = (r: Run) => String(r.run_id || r.id || "");
 export function RunsPage({ active }: { active: boolean }) {
   const runs = useApp((s) => s.runs);
   const msg = useApp((s) => s.runsMsg);
+  // syncRuns reports failures as "Sync failed (...): <reason>"; other run
+  // messages ("failed") are errors too. Anything else is not treated as one.
+  const syncFailed = /\bfailed\b/i.test(msg);
   const streaming = useApp((s) => s.streaming);
   const [diffFor, setDiffFor] = React.useState<Run | null>(null);
 
@@ -49,7 +52,7 @@ export function RunsPage({ active }: { active: boolean }) {
             <AsyncButton onClick={() => syncRuns()}>
               <RefreshCw /> Sync runs
             </AsyncButton>
-            <Button type="button" variant={streaming ? "default" : "outline"} onClick={() => toggleStream()}>
+            <Button type="button" variant={streaming ? "default" : "outline"} aria-pressed={streaming} onClick={() => toggleStream()}>
               <Radio className={streaming ? "animate-pulse" : ""} /> Live: {streaming ? "on" : "off"}
             </Button>
             <Button
@@ -66,7 +69,21 @@ export function RunsPage({ active }: { active: boolean }) {
       />
 
       {runs.length === 0 ? (
-        <Hint className="py-6 text-center">No runs yet.</Hint>
+        syncFailed ? (
+          <InlineNotice
+            variant="error"
+            title="Runs could not be synced."
+            action={
+              <Button type="button" variant="outline" size="sm" onClick={() => syncRuns()}>
+                <RefreshCw /> Retry
+              </Button>
+            }
+          >
+            {msg}
+          </InlineNotice>
+        ) : (
+          <Hint className="py-6 text-center">No runs yet.</Hint>
+        )
       ) : (
         <div className="grid gap-3">
           {runs.map((r, i) => {

@@ -591,12 +591,13 @@ export function PrInboxPage({ active }: { active: boolean }) {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filter by title, repo, author, or #PR…"
+            aria-label="Filter pull requests"
             className="h-8 pl-8 text-xs"
           />
         </div>
 
         <Select value={repoFilter} onValueChange={setRepoFilter}>
-          <SelectTrigger className="h-8 w-48 text-xs">
+          <SelectTrigger aria-label="Filter by repository" className="h-8 w-48 text-xs">
             <SelectValue placeholder="All repositories" />
           </SelectTrigger>
           <SelectContent>
@@ -621,6 +622,7 @@ export function PrInboxPage({ active }: { active: boolean }) {
             <button
               key={f.id}
               type="button"
+              aria-pressed={bandFilter === f.id}
               onClick={() => setBandFilter(f.id)}
               className={cn(
                 "cursor-pointer rounded px-2.5 py-1 text-xs font-medium transition-colors",
@@ -635,7 +637,7 @@ export function PrInboxPage({ active }: { active: boolean }) {
         </div>
 
         <Select value={stateFilter} onValueChange={(v) => setStateFilter(v as "open" | "all")}>
-          <SelectTrigger className="h-8 w-28 text-xs">
+          <SelectTrigger aria-label="Filter by state" className="h-8 w-28 text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -663,26 +665,28 @@ export function PrInboxPage({ active }: { active: boolean }) {
           <Skeleton className="h-72 rounded-xl" />
         </div>
       ) : items.length === 0 ? (
-        <Section
-          title="No tracked pull requests yet"
-          description="PRs appear here automatically as soon as your Cloud PR Agent reviews a PR or receives GitHub App webhook events."
-        >
-          <div className="flex flex-col items-center gap-3 py-8 text-center">
-            <Inbox className="text-muted-foreground/60 size-10" />
-            <p className="text-muted-foreground max-w-md text-xs leading-relaxed">
-              Finish Cloud Setup to connect your GitHub App and run your first live PR review — every open PR will show its
-              Merge Readiness score, blockers checklist, and inline findings right here.
-            </p>
-            <ButtonRow>
-              <Button type="button" onClick={() => setTab("setup")}>
-                <Sparkles /> Open Cloud Setup
-              </Button>
-              <AsyncButton variant="outline" onClick={() => loadInbox(backend)}>
-                <RefreshCw /> Check again
-              </AsyncButton>
-            </ButtonRow>
-          </div>
-        </Section>
+        err ? null : (
+          <Section
+            title="No tracked pull requests yet"
+            description="PRs appear here automatically as soon as your Cloud PR Agent reviews a PR or receives GitHub App webhook events."
+          >
+            <div className="flex flex-col items-center gap-3 py-8 text-center">
+              <Inbox className="text-muted-foreground/60 size-10" />
+              <p className="text-muted-foreground max-w-md text-xs leading-relaxed">
+                Finish Cloud Setup to connect your GitHub App and run your first live PR review — every open PR will show its
+                Merge Readiness score, blockers checklist, and inline findings right here.
+              </p>
+              <ButtonRow>
+                <Button type="button" onClick={() => setTab("setup")}>
+                  <Sparkles /> Open Cloud Setup
+                </Button>
+                <AsyncButton variant="outline" onClick={() => loadInbox(backend)}>
+                  <RefreshCw /> Check again
+                </AsyncButton>
+              </ButtonRow>
+            </div>
+          </Section>
+        )
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(320px,400px)_1fr]">
           {/* Left: PR List */}
@@ -706,6 +710,7 @@ export function PrInboxPage({ active }: { active: boolean }) {
                       <button
                         key={key}
                         type="button"
+                        aria-current={isSelected ? "true" : undefined}
                         onClick={() => setSelectedKey(key)}
                         className={cn(
                           "hover:bg-muted/40 grid w-full cursor-pointer gap-2 p-3.5 text-left transition-colors",
@@ -861,7 +866,17 @@ export function PrInboxPage({ active }: { active: boolean }) {
                 {detailErr ? (
                   <Alert variant="destructive">
                     <AlertTitle>Failed to load PR readiness details</AlertTitle>
-                    <AlertDescription>{detailErr}</AlertDescription>
+                    <AlertDescription>
+                      {detailErr}
+                      <AsyncButton
+                        variant="outline"
+                        size="xs"
+                        onClick={() => loadDetail(selectedPr, backend)}
+                        disabled={detailLoading}
+                      >
+                        <RefreshCw /> Retry
+                      </AsyncButton>
+                    </AlertDescription>
                   </Alert>
                 ) : null}
 
@@ -913,6 +928,7 @@ export function PrInboxPage({ active }: { active: boolean }) {
                       <button
                         key={tab.id}
                         type="button"
+                        aria-pressed={findingFilter === tab.id}
                         onClick={() => setFindingFilter(tab.id)}
                         className={cn(
                           "cursor-pointer rounded px-2 py-1 font-medium transition-colors",
