@@ -269,15 +269,16 @@ def sync_installed_repos_to_agents(
                 if len(next_targets) != len(old_targets):
                     detached.extend(r for r in old_targets if r.lower() in clean_rm)
                     ag["target_repos"] = next_targets
-                    if not next_targets and ag.get("agent_kind") == "design":
-                        design = ag.get("design")
-                        ag["design"] = {**(design if isinstance(design, dict) else {}), "enabled": False}
+                    kind = str(ag.get("agent_kind") or "code").lower()
+                    if not next_targets and kind in ("design", "impeccable"):
+                        addon = ag.get(kind)
+                        ag[kind] = {**(addon if isinstance(addon, dict) else {}), "enabled": False}
                     aid = str(ag.get("id") or "").strip()
                     if aid:
                         store.rset_json(f"agent:{aid}", ag)
 
         # New repositories get a code reviewer. Visual capture is configured per add-on.
-        reviewers = [ag for ag in agents if ag.get("agent_kind") != "design"]
+        reviewers = [ag for ag in agents if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")]
         newly_enabled: list[str] = []
         covered = {
             str(r).lower()

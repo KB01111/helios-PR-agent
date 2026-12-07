@@ -255,6 +255,64 @@ class DesignSettings(BaseModel):
         return self
 
 
+# Agent kinds that are automatic, non-blocking add-ons next to the code reviewer.
+ADDON_AGENT_KINDS: tuple[str, ...] = ("design", "impeccable")
+
+# Pinned so the sandbox never executes whatever `latest` happens to be.
+IMPECCABLE_PACKAGE = "impeccable@4.13.1"
+IMPECCABLE_SCOPES: tuple[str, ...] = ("type", "layout")
+
+
+def is_addon_kind(kind: object) -> bool:
+    """True for design-family add-on agents (never code reviewers)."""
+    return str(kind or "code").lower() in ADDON_AGENT_KINDS
+
+
+class ImpeccableSettings(BaseModel):
+    """Settings for an Impeccable UI-quality agent (``agent_kind="impeccable"``).
+
+    The agent runs the deterministic `impeccable detect` scanner (no model, no
+    API key) over the UI files a PR touches, then posts one sticky comment and a
+    non-blocking Check Run. It never creates inline findings or affects merge
+    readiness.
+    """
+
+    enabled: bool = True
+    ui_globs: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_DESIGN_GLOBS),
+        max_length=40,
+        description="Globs treated as UI surface (in addition to common UI file suffixes)",
+    )
+    sandbox: Literal["auto", "vercel", "box", "local", "none"] = Field(
+        default="auto",
+        description="auto = follow runtime_mode, falling back to a local npx scan; local = run npx on the backend host; none = skip")
+    scope: list[str] = Field(
+        default_factory=list, max_length=4,
+        description="Limit checks to design domains (e.g. type, layout). Empty = all")
+    design_system: bool = Field(default=True, description="Check against DESIGN.md when the repo has one")
+    max_files: int = Field(default=60, ge=1, le=200)
+    max_listed: int = Field(default=15, ge=1, le=50, description="Findings listed in the comment")
+    ignore_rules: list[str] = Field(default_factory=list, max_length=40, description="Rule ids to hide")
+    project_dir: str = Field(default="", max_length=200)
+
+    @model_validator(mode="after")
+    def _valid_impeccable_settings(self):
+        self.scope = list(dict.fromkeys(s.strip().lower() for s in self.scope if str(s).strip()))
+        if any(not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", s) for s in self.scope):
+            raise ValueError("scope entries must be lowercase domain names such as 'type' or 'layout'")
+        self.ignore_rules = list(dict.fromkeys(r.strip() for r in self.ignore_rules if str(r).strip()))
+        if any(not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", r) for r in self.ignore_rules):
+            raise ValueError("ignore_rules entries must be rule ids such as 'overused-font'")
+        self.ui_globs = [g.strip() for g in self.ui_globs if str(g).strip()] or list(DEFAULT_DESIGN_GLOBS)
+        self.project_dir = self.project_dir.strip()
+        if self.project_dir and any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", ".."}
+            for part in self.project_dir.split("/")
+        ):
+            raise ValueError("project_dir must be a repository-relative directory")
+        return self
+
+
 class Finding(BaseModel):
     """One review finding, as produced by the engine or a tool runner."""
 

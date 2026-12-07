@@ -87,11 +87,20 @@ export function RunsPage({ active }: { active: boolean }) {
                   </strong>
                   <Badge variant={statusTone(status)}>{status}</Badge>
                   {r.design_review || r.design_coverage ? <Badge variant="outline">Design review</Badge> : null}
+                  {r.impeccable_review ? <Badge variant="outline">Impeccable scan</Badge> : null}
                   <span className="text-muted-foreground ml-auto text-xs">
                     {provider} · {cpu} cpu
                   </span>
                 </div>
                 {r.design_review?.summary ? <p className="text-sm">{r.design_review.summary}</p> : null}
+                {r.impeccable_review?.summary ? (
+                  <p className="text-sm">
+                    {r.impeccable_review.summary}{" "}
+                    <span className="text-muted-foreground text-xs">
+                      ({r.impeccable_review.scanned} files scanned)
+                    </span>
+                  </p>
+                ) : null}
                 {r.design_coverage ? (
                   <div className="text-muted-foreground grid gap-1 text-xs">
                     <p>
@@ -126,7 +135,7 @@ export function RunsPage({ active }: { active: boolean }) {
                   <ButtonRow>
                     {r.design_comment_url?.startsWith("https://github.com/") ? (
                       <Button type="button" variant="outline" size="sm" onClick={() => openUrl(r.design_comment_url!)}>
-                        <ExternalLink /> Open design review
+                        <ExternalLink /> Open UI review
                       </Button>
                     ) : null}
                     {canOpenPr ? (

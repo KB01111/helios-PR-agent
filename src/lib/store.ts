@@ -115,7 +115,8 @@ export interface PathInstruction {
 export type ReviewProfile = "chill" | "assertive";
 export type MergeGateMode = "off" | "advisory" | "required";
 export type AutofixMode = "off" | "suggest" | "stacked" | "push";
-export type AgentKind = "code" | "design";
+export type AgentKind = "code" | "design" | "impeccable";
+export type ImpeccableSandbox = "auto" | "vercel" | "box" | "local" | "none";
 export type DesignSandbox = "auto" | "vercel" | "box" | "none";
 export type DesignTheme = "light" | "dark" | "both";
 export type DesignViewport = "desktop" | "mobile" | "tablet";
@@ -138,6 +139,18 @@ export interface DesignSettings {
   focus: string;
 }
 
+export interface ImpeccableSettings {
+  enabled: boolean;
+  ui_globs: string[];
+  sandbox: ImpeccableSandbox;
+  scope: string[];
+  design_system: boolean;
+  max_files: number;
+  max_listed: number;
+  ignore_rules: string[];
+  project_dir: string;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -157,6 +170,7 @@ export interface Agent {
   autofix?: AutofixMode;
   agent_kind?: AgentKind;
   design?: DesignSettings;
+  impeccable?: ImpeccableSettings;
   [k: string]: unknown;
 }
 
@@ -187,6 +201,14 @@ export interface Run {
     analysis_reason?: string;
     upload_reason?: string;
     failures?: { name: string; route: string; viewport: string; theme: string; reason: string }[];
+  };
+  impeccable_review?: {
+    verdict: string;
+    summary: string;
+    scanned: number;
+    new_total: number;
+    existing_total: number;
+    elsewhere: number;
   };
   design_comment_url?: string;
   screenshots?: { name: string; route: string; viewport: string; theme: string; url: string }[];
