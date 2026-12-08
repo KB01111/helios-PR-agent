@@ -1,4 +1,4 @@
-fastapi[standard]>=0.165.0
+fastapi[standard]>=0.165.1
 # FastAPI's telemetry adapter still passes legacy positional logger arguments.
 opentelemetry-api<1.46
 upstash-redis>=1.10.0
