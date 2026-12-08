@@ -132,8 +132,43 @@ class SandboxRouter:
         result.setdefault("screenshots", [])
         return result
 
+    # -- impeccable add-on ---------------------------------------------
+    async def _run_impeccable(self, agent_config: dict, pr_context: dict) -> dict:
+        """Impeccable agents run a deterministic scanner and never fall back to code review."""
+        try:
+            from impeccable.provider import ImpeccableReviewProvider, auto_scan_provider, settings_from
+        except ImportError:  # pragma: no cover - repo-root layout
+            from backend.impeccable.provider import (  # type: ignore[no-redef]
+                ImpeccableReviewProvider, auto_scan_provider, settings_from)
+
+        logs: list[str] = []
+        settings = settings_from(agent_config)
+        provider = auto_scan_provider(agent_config, settings)
+        if provider in ("vercel_sandbox", "upstash_box") and self._get_usage(provider) >= self.failover_cutoff:
+            logs.append(f"router: {provider} reached the quota threshold. Impeccable scan runs locally.")
+            provider = "local"
+        logs.append(f"router: impeccable agent -> scan={provider} (sandbox={settings.sandbox}).")
+        try:
+            result = await ImpeccableReviewProvider().run(agent_config, pr_context, scan_provider=provider)
+        except Exception as exc:
+            return {
+                "provider": "review_only", "sandbox_provider": None, "status": "failed",
+                "logs": logs + [f"router: impeccable provider raised {type(exc).__name__}"],
+                "diff": "", "cpu_seconds": 0.0, "pr_comment_posted": False,
+            }
+        cpu = float(result.get("cpu_seconds") or 0.0)
+        used_sandbox = provider in ("vercel_sandbox", "upstash_box") and cpu > 0 and result.get("capture_attempted")
+        if used_sandbox:
+            self._add_usage(provider, cpu)
+        result["logs"] = logs + result.get("logs", [])
+        result["sandbox_provider"] = provider if used_sandbox else None
+        result["provider"] = provider if used_sandbox else "review_only"
+        return result
+
     # -- main entry ----------------------------------------------------
     async def run_pr_agent(self, agent_config: dict, pr_context: dict) -> dict:
+        if str(agent_config.get("agent_kind") or "code").lower() == "impeccable":
+            return await self._run_impeccable(agent_config, pr_context)
         if str(agent_config.get("agent_kind") or "code").lower() == "design":
             return await self._run_design(agent_config, pr_context)
 

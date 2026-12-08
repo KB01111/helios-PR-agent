@@ -187,7 +187,13 @@ function SetupCard() {
               {connected ? (
                 <>
                   <span className="text-muted-foreground text-xs">{login ? `as ${login}` : "session token"}</span>
-                  <Button variant="link" size="xs" className="h-auto px-0" onClick={() => setShowSignIn((v) => !v)}>
+                  <Button
+                    variant="link"
+                    size="xs"
+                    className="h-auto px-0"
+                    aria-expanded={showSignIn}
+                    onClick={() => setShowSignIn((v) => !v)}
+                  >
                     {showSignIn ? "Hide" : "Switch account"}
                   </Button>
                 </>
@@ -222,6 +228,7 @@ function SetupCard() {
                 variant="link"
                 size="xs"
                 className="h-auto px-0"
+                aria-expanded={manualOr}
                 onClick={() => setManualOr((v) => !v)}
               >
                 {manualOr ? "Hide key input" : orKey ? "Edit key" : "Paste key manually"}
@@ -748,7 +755,9 @@ function TryDialog({ repo, onClose }: { repo: string | null; onClose: () => void
           </DialogDescription>
         </DialogHeader>
         {error ? (
-          <p className="text-destructive text-sm">{error}</p>
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
         ) : pulls === null ? (
           <Hint>Loading open pull requests…</Hint>
         ) : !pulls.length ? (

@@ -45,6 +45,8 @@ import {
   type AutofixMode,
   type DesignSandbox,
   type DesignSettings,
+  type ImpeccableSandbox,
+  type ImpeccableSettings,
   type DesignTheme,
   type DesignViewport,
   type MergeGateMode,
@@ -92,7 +94,55 @@ const AGENT_KINDS: { value: AgentKind; label: string; hint: string }[] = [
     label: "Design add-on — UI, theme & visual QA",
     hint: "Posts its own sticky design review and non-blocking check. Never inline code comments and never affects merge readiness.",
   },
+  {
+    value: "impeccable",
+    label: "Impeccable add-on — UI anti-pattern scan",
+    hint: "Runs the Impeccable detector (impeccable.style) on the UI files a PR changes. No model or API key. Posts a sticky comment and non-blocking check.",
+  },
 ];
+const IMPECCABLE_SANDBOXES: { value: ImpeccableSandbox; label: string }[] = [
+  { value: "auto", label: "auto — follow execution mode (review_only runs npx locally)" },
+  { value: "vercel", label: "vercel — Vercel Sandbox (ephemeral)" },
+  { value: "box", label: "Upstash Box (ephemeral)" },
+  { value: "local", label: "local — npx on the backend host" },
+  { value: "none", label: "none — pause scanning" },
+];
+const DEFAULT_IMPECCABLE: ImpeccableSettings = {
+  enabled: true,
+  ui_globs: [],
+  sandbox: "auto",
+  scope: [],
+  design_system: true,
+  max_files: 60,
+  max_listed: 15,
+  ignore_rules: [],
+  project_dir: "",
+};
+
+function readList(raw: any): string[] {
+  return Array.isArray(raw) ? raw.map((x: any) => String(x)).filter(Boolean) : [];
+}
+
+function readImpeccable(raw: any): ImpeccableSettings {
+  const d = raw && typeof raw === "object" ? raw : {};
+  const num = (v: any, lo: number, hi: number, dflt: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : dflt;
+  const sandbox: ImpeccableSandbox =
+    d.sandbox === "vercel" || d.sandbox === "box" || d.sandbox === "local" || d.sandbox === "none"
+      ? d.sandbox
+      : "auto";
+  return {
+    enabled: typeof d.enabled === "boolean" ? d.enabled : true,
+    ui_globs: readList(d.ui_globs),
+    sandbox,
+    scope: readList(d.scope),
+    design_system: typeof d.design_system === "boolean" ? d.design_system : true,
+    max_files: num(d.max_files, 1, 200, 60),
+    max_listed: num(d.max_listed, 1, 50, 15),
+    ignore_rules: readList(d.ignore_rules),
+    project_dir: typeof d.project_dir === "string" ? d.project_dir : "",
+  };
+}
 const DESIGN_SANDBOXES: { value: DesignSandbox; label: string }[] = [
   { value: "auto", label: "auto — follow execution mode" },
   { value: "vercel", label: "vercel — Vercel Sandbox (ephemeral)" },
@@ -175,6 +225,7 @@ interface Form {
   autofix: AutofixMode;
   pathInstructions: PathInstruction[];
   design: DesignSettings;
+  impeccable: ImpeccableSettings;
 }
 
 const EMPTY: Form = {
@@ -192,6 +243,7 @@ const EMPTY: Form = {
   autofix: "suggest",
   pathInstructions: [],
   design: DEFAULT_DESIGN,
+  impeccable: DEFAULT_IMPECCABLE,
 };
 
 export function AgentsPage({ active }: { active: boolean }) {
@@ -222,6 +274,8 @@ export function AgentsPage({ active }: { active: boolean }) {
   const patch = (p: Partial<Form>) => setForm((f) => ({ ...f, ...p }));
   const patchDesign = (p: Partial<DesignSettings>) =>
     setForm((f) => ({ ...f, design: { ...f.design, ...p } }));
+  const patchImpeccable = (p: Partial<ImpeccableSettings>) =>
+    setForm((f) => ({ ...f, impeccable: { ...f.impeccable, ...p } }));
   const setAgentKind = (kind: AgentKind) => {
     if (kind === "design") {
       // Design agents need a sandbox to screenshot; default to an ephemeral one.
@@ -231,6 +285,8 @@ export function AgentsPage({ active }: { active: boolean }) {
         trigger: form.trigger === "manual" ? "on_commit" : form.trigger,
         design: { ...form.design, screenshots: true },
       });
+    } else if (kind === "impeccable") {
+      patch({ kind, trigger: form.trigger === "manual" ? "on_commit" : form.trigger });
     } else {
       patch({ kind });
     }
@@ -247,10 +303,13 @@ export function AgentsPage({ active }: { active: boolean }) {
     setForm({
       name: a.name || "",
       prompt: a.system_prompt || "",
-      trigger: a.agent_kind === "design" && a.trigger === "manual" ? "on_commit" : a.trigger || "on_commit",
+      trigger:
+        (a.agent_kind === "design" || a.agent_kind === "impeccable") && a.trigger === "manual"
+          ? "on_commit"
+          : a.trigger || "on_commit",
       label: a.trigger_label || "",
       mode: a.runtime_mode || "review_only",
-      kind: a.agent_kind === "design" ? "design" : "code",
+      kind: a.agent_kind === "design" || a.agent_kind === "impeccable" ? a.agent_kind : "code",
       profile: a.profile === "assertive" ? "assertive" : "chill",
       memoryEnabled: typeof a.memory_enabled === "boolean" ? a.memory_enabled : true,
       mergeGate: a.merge_gate === "off" || a.merge_gate === "required" ? a.merge_gate : "advisory",
@@ -263,6 +322,7 @@ export function AgentsPage({ active }: { active: boolean }) {
         a.autofix === "off" || a.autofix === "stacked" || a.autofix === "push" ? a.autofix : "suggest",
       pathInstructions: rawInstructions,
       design: readDesign(a.design),
+      impeccable: readImpeccable(a.impeccable),
     });
     const targets: string[] = Array.isArray(a.target_repos) ? a.target_repos : [];
     loadedRepos.current = targets;
@@ -343,6 +403,13 @@ export function AgentsPage({ active }: { active: boolean }) {
       ready_selector: form.design.ready_selector.trim(),
       focus: form.design.focus.trim(),
     };
+    const impeccable: ImpeccableSettings = {
+      ...form.impeccable,
+      ui_globs: form.impeccable.ui_globs.map((g) => g.trim()).filter(Boolean),
+      scope: form.impeccable.scope.map((x) => x.trim().toLowerCase()).filter(Boolean),
+      ignore_rules: form.impeccable.ignore_rules.map((x) => x.trim()).filter(Boolean),
+      project_dir: form.impeccable.project_dir.trim(),
+    };
     const body = {
       name: form.name.trim(),
       system_prompt: form.prompt.trim(),
@@ -352,6 +419,7 @@ export function AgentsPage({ active }: { active: boolean }) {
       runtime_mode: form.mode,
       agent_kind: form.kind,
       design,
+      impeccable,
       schema_version: 2,
       profile: form.profile,
       memory_enabled: form.memoryEnabled,
@@ -643,7 +711,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                   <SelectItem key={a.id} value={a.id}>
                     {(a.name || a.id) +
                       (a.id ? ` (${a.id.slice(0, 8)})` : "") +
-                      (a.agent_kind === "design" ? " · 🎨 design" : "")}
+                      (a.agent_kind === "design" ? " · 🎨 design" : a.agent_kind === "impeccable" ? " · ✨ impeccable" : "")}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -686,7 +754,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TRIGGERS.filter((t) => form.kind !== "design" || t.value !== "manual").map((t) => (
+                {TRIGGERS.filter((t) => form.kind === "code" || t.value !== "manual").map((t) => (
                   <SelectItem key={t.value} value={t.value}>
                     {t.label}
                   </SelectItem>
@@ -765,7 +833,7 @@ export function AgentsPage({ active }: { active: boolean }) {
             </FieldGrid>
 
             {form.design.screenshots && form.mode === "review_only" && form.design.sandbox === "auto" ? (
-              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+              <div className="border-warning/40 bg-warning/10 text-warning rounded-md border px-3 py-2 text-[11px]">
                 Execution mode is <b>review_only</b> and sandbox is <b>auto</b>, so screenshots will be skipped. Pick an
                 ephemeral/interactive mode or set the screenshot sandbox explicitly.
               </div>
@@ -828,6 +896,7 @@ export function AgentsPage({ active }: { active: boolean }) {
               >
                 <div className="pt-2">
                   <Slider
+                    aria-label="Max screenshots"
                     min={1}
                     max={12}
                     step={1}
@@ -949,6 +1018,97 @@ export function AgentsPage({ active }: { active: boolean }) {
           </div>
         ) : null}
 
+        {form.kind === "impeccable" ? (
+          <div className="grid gap-4">
+            <div className="border-primary/25 bg-primary/5 rounded-lg border p-3.5 text-xs">
+              <div className="mb-1 font-semibold">✨ Impeccable UI scan</div>
+              Runs the deterministic <code>impeccable detect</code> scanner (impeccable.style) on the UI files a PR
+              changes — no model or API key. Findings on lines the PR touched are listed first; pre-existing ones are
+              collapsed. It posts a sticky comment and a non-blocking Check Run and never affects merge readiness.
+            </div>
+
+            <Field label="Enable Impeccable scans" htmlFor="impeccable-enabled" hint="Paused agents do not scan pull requests.">
+              <Switch
+                id="impeccable-enabled"
+                checked={form.impeccable.enabled}
+                onCheckedChange={(enabled) => patchImpeccable({ enabled })}
+              />
+            </Field>
+
+            <FieldGrid>
+              <Field label="Scan runtime" htmlFor="impeccable-sandbox" hint="Sandboxes isolate the npx download; local needs Node on the backend host.">
+                <Select
+                  value={form.impeccable.sandbox}
+                  onValueChange={(v) => patchImpeccable({ sandbox: v as ImpeccableSandbox })}
+                >
+                  <SelectTrigger id="impeccable-sandbox" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {IMPECCABLE_SANDBOXES.map((s) => (
+                      <SelectItem key={s.value} value={s.value}>
+                        {s.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Project directory" htmlFor="impeccable-project-dir" hint="Leave blank to scan from the repository root.">
+                <Input
+                  id="impeccable-project-dir"
+                  value={form.impeccable.project_dir}
+                  placeholder="apps/web"
+                  onChange={(e) => patchImpeccable({ project_dir: e.target.value })}
+                />
+              </Field>
+            </FieldGrid>
+
+            <FieldGrid>
+              <Field label="Check against DESIGN.md" htmlFor="impeccable-design-system" hint="Compares fonts, colors and radii with the repo's DESIGN.md when present.">
+                <Switch
+                  id="impeccable-design-system"
+                  checked={form.impeccable.design_system}
+                  onCheckedChange={(design_system) => patchImpeccable({ design_system })}
+                />
+              </Field>
+              <Field label="Scope (optional)" htmlFor="impeccable-scope" hint="Comma-separated design domains, e.g. type, layout. Blank = all.">
+                <Input
+                  id="impeccable-scope"
+                  value={form.impeccable.scope.join(", ")}
+                  placeholder="type, layout"
+                  onChange={(e) => patchImpeccable({ scope: e.target.value.split(",") })}
+                />
+              </Field>
+            </FieldGrid>
+
+            <Field label="Ignored rules (optional)" htmlFor="impeccable-ignore" hint="One rule id per line, e.g. overused-font.">
+              <Textarea
+                id="impeccable-ignore"
+                value={form.impeccable.ignore_rules.join("\n")}
+                placeholder={"overused-font"}
+                className="font-mono text-xs"
+                onChange={(e) => patchImpeccable({ ignore_rules: e.target.value.split(/\r?\n/) })}
+                autoComplete="off"
+              />
+            </Field>
+
+            <Field
+              label="UI file globs (optional)"
+              htmlFor="impeccable-globs"
+              hint="One glob per line. Common UI suffixes (.tsx, .css, .vue, …) are always included."
+            >
+              <Textarea
+                id="impeccable-globs"
+                value={form.impeccable.ui_globs.join("\n")}
+                placeholder={"src/components/**\nsrc/styles/**"}
+                className="font-mono text-xs"
+                onChange={(e) => patchImpeccable({ ui_globs: e.target.value.split(/\r?\n/) })}
+                autoComplete="off"
+              />
+            </Field>
+          </div>
+        ) : null}
+
         {form.trigger === "on_label" ? (
           <Field label="Trigger label (for on_label)" htmlFor="agent-label">
             <Input
@@ -1036,6 +1196,7 @@ export function AgentsPage({ active }: { active: boolean }) {
             >
               <div className="pt-2">
                 <Slider
+                  aria-label="Merge score threshold"
                   min={0}
                   max={100}
                   step={5}
@@ -1121,6 +1282,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                     </div>
                     <Textarea
                       rows={2}
+                      aria-label="Path rule instructions"
                       value={rule.instructions}
                       onChange={(e) => updatePathRule(idx, { instructions: e.target.value })}
                       placeholder="Review guidance applied only to files matching this glob…"
@@ -1245,7 +1407,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                 Preview to commit (.pragent.yaml){yamlLoading ? " — loading existing file…" : ""}
               </div>
               {yamlPreviewError ? (
-                <div className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
+                <div role="alert" className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
                   {yamlPreviewError}
                 </div>
               ) : (

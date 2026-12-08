@@ -257,6 +257,7 @@ AGENT_V2_DEFAULTS: dict[str, Any] = {
     "autofix": "suggest",
     "agent_kind": "code",
     "design": dm.DesignSettings().model_dump(),
+    "impeccable": dm.ImpeccableSettings().model_dump(),
 }
 
 
@@ -282,9 +283,11 @@ class AgentConfig(BaseModel):
     autofix: Literal["off", "suggest", "stacked", "push"] = Field(
         default="suggest", description="suggest = suggestion blocks only; stacked = fix PR; push = commit to the PR branch")
     # --- design add-on: frontend UI / theme / design review ---
-    agent_kind: Literal["code", "design"] = Field(
-        default="code", description="design = UI/theme add-on that posts a separate non-blocking design review")
+    agent_kind: Literal["code", "design", "impeccable"] = Field(
+        default="code",
+        description="design = UI/theme add-on with screenshots; impeccable = deterministic Impeccable UI-quality scan. Both post separate non-blocking reviews")
     design: dm.DesignSettings = Field(default_factory=dm.DesignSettings)
+    impeccable: dm.ImpeccableSettings = Field(default_factory=dm.ImpeccableSettings)
 
     @model_validator(mode="after")
     def _valid_id(self):
@@ -490,8 +493,9 @@ async def _read_bounded_body(request: Request, max_bytes: int = _MAX_WEBHOOK_BOD
 def _agent_matches(agent: dict[str, Any], repo: str, action: str, label: str | None) -> bool:
     if agent.get("enabled") is False:
         return False
-    design = agent.get("design")
-    if agent.get("agent_kind") == "design" and isinstance(design, dict) and design.get("enabled") is False:
+    kind = str(agent.get("agent_kind") or "code").lower()
+    addon = agent.get(kind) if dm.is_addon_kind(kind) else None
+    if isinstance(addon, dict) and addon.get("enabled") is False:
         return False
     targets = agent.get("target_repos") or []
     if targets and repo not in targets and "*" not in targets:
@@ -547,8 +551,8 @@ def _match_comment_agents(agent_configs: list[Any], repo: str) -> list[dict[str,
     for cfg in agent_configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False or cfg.get("chat_enabled", True) is False:
             continue
-        # Design reviews are an automatic add-on, not a chat participant.
-        if str(cfg.get("agent_kind") or "code").lower() == "design":
+        # Design-family reviews are automatic add-ons, not chat participants.
+        if dm.is_addon_kind(cfg.get("agent_kind")):
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -636,7 +640,7 @@ async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
     for cfg in configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False:
             continue
-        if cfg.get("agent_kind") == "design":
+        if dm.is_addon_kind(cfg.get("agent_kind")):
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -1418,6 +1422,8 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["readiness"] = result["readiness"]
         if isinstance(result.get("design_review"), dict):
             patch["design_review"] = result["design_review"]
+        if isinstance(result.get("impeccable_review"), dict):
+            patch["impeccable_review"] = result["impeccable_review"]
         if isinstance(result.get("screenshots"), list):
             patch["screenshots"] = result["screenshots"]
         if isinstance(result.get("design_coverage"), dict):
@@ -1703,7 +1709,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     # desktop that wakes up later never triggers a duplicate review. Returns None
     # to continue with the legacy flow below (labeled events, layer disabled, or
     # PR files unavailable).
-    code_agents = [a for a in matched if a.get("agent_kind") != "design"]
+    code_agents = [a for a in matched if not dm.is_addon_kind(a.get("agent_kind"))]
     gate = await decision_flow.gate_webhook(
         {
             "repo": repo,
@@ -1721,7 +1727,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
         code_agents,
     ) if code_agents else None
     if gate is not None:
-        matched = [a for a in matched if a.get("agent_kind") == "design"]
+        matched = [a for a in matched if dm.is_addon_kind(a.get("agent_kind"))]
         if not matched:
             return JSONResponse(gate, status_code=202)
 

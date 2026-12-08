@@ -1,9 +1,21 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>PR Agent Control</title>
+<script>
+  // Apply the saved theme before first paint so light-mode users never see a dark flash.
+  (function () {
+    try {
+      var t = localStorage.getItem("pragent.theme") || "dark";
+      var dark = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      var root = document.documentElement;
+      root.classList.toggle("dark", dark);
+      root.style.colorScheme = dark ? "dark" : "light";
+    } catch (e) {}
+  })();
+</script>
 </head>
 <body>
 <div id="root"></div>

@@ -1,6 +1,17 @@
 import * as React from "react";
 import { Eraser, Plug, ShieldCheck, Trash2, Wifi, X } from "lucide-react";
-import { AsyncButton, ButtonRow, Console, Field, FieldGrid, Hint, Page, SecretInput, Section } from "@/components/common";
+import {
+  AsyncButton,
+  ButtonRow,
+  ConfirmDialog,
+  Console,
+  Field,
+  FieldGrid,
+  Hint,
+  Page,
+  SecretInput,
+  Section,
+} from "@/components/common";
 import { GithubConnect, GithubStateBadge } from "@/components/github-connect";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,6 +38,7 @@ import {
 } from "@/lib/session";
 import { useApp } from "@/lib/store";
 import { errText, isTauri } from "@/lib/tauri";
+import { THEME_CYCLE, themeLabel } from "@/lib/theme";
 import { toastErr, toastOk } from "@/lib/toast";
 
 export function SettingsPage({ active }: { active: boolean }) {
@@ -43,10 +55,14 @@ export function SettingsPage({ active }: { active: boolean }) {
   const vaultError = useApp((s) => s.vaultError);
   const vaultKeys = useApp((s) => s.vaultKeys);
   const activeFlow = useOAuth((s) => s.activeFlow);
+  const theme = useApp((s) => s.theme);
+  const setTheme = useApp((s) => s.setTheme);
 
   const [urlDraft, setUrlDraft] = React.useState(backendUrl);
   const [out, setOut] = React.useState("Not tested.");
   const [confirmWipeAll, setConfirmWipeAll] = React.useState(false);
+  const [confirmForget, setConfirmForget] = React.useState(false);
+  const [confirmWipeVault, setConfirmWipeVault] = React.useState(false);
   React.useEffect(() => setUrlDraft(backendUrl), [backendUrl]);
 
   const commitUrl = () => {
@@ -137,7 +153,7 @@ export function SettingsPage({ active }: { active: boolean }) {
           </div>
 
           {vaultError ? (
-            <div className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
+            <div role="alert" className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
               Local vault could not be loaded: {vaultError}. Click <b>Wipe local vault</b> below to clear and recreate it.
             </div>
           ) : null}
@@ -178,7 +194,7 @@ export function SettingsPage({ active }: { active: boolean }) {
                   </AsyncButton>
                 ) : null}
                 {vaultKeys.length > 0 || vaultError ? (
-                  <AsyncButton variant="ghost" size="xs" onClick={() => wipeLocalVault(false)}>
+                  <AsyncButton variant="ghost" size="xs" onClick={() => setConfirmWipeVault(true)}>
                     <Trash2 /> Wipe local vault
                   </AsyncButton>
                 ) : null}
@@ -193,6 +209,24 @@ export function SettingsPage({ active }: { active: boolean }) {
           Integrations tab are encrypted in your cloud backend store (or local <code>backend/.env</code>).
         </Hint>
         <Console>{out}</Console>
+      </Section>
+
+      <Section title="Appearance">
+        <ButtonRow>
+          {THEME_CYCLE.map((t) => (
+            <Button
+              key={t}
+              type="button"
+              size="sm"
+              variant={theme === t ? "default" : "outline"}
+              aria-pressed={theme === t}
+              onClick={() => setTheme(t)}
+            >
+              {t === "system" ? "System" : themeLabel(t)}
+            </Button>
+          ))}
+        </ButtonRow>
+        <Hint>System follows your OS light/dark setting. The choice is remembered across launches.</Hint>
       </Section>
 
       <Section
@@ -212,13 +246,13 @@ export function SettingsPage({ active }: { active: boolean }) {
         }
         footer={
           <ButtonRow className="w-full">
-            <AsyncButton variant="outline" onClick={forgetSecrets}>
+            <AsyncButton variant="outline" onClick={() => setConfirmForget(true)}>
               <Eraser /> Forget session secrets
             </AsyncButton>
             <Button
               type="button"
               variant="destructive"
-              onClick={() => (vaultKeys.length > 0 || vaultError ? setConfirmWipeAll(true) : void forgetSecretsAndVault())}
+              onClick={() => setConfirmWipeAll(true)}
             >
               <Trash2 /> Forget session &amp; wipe local vault
             </Button>
@@ -293,6 +327,30 @@ export function SettingsPage({ active }: { active: boolean }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={confirmWipeVault}
+        onOpenChange={setConfirmWipeVault}
+        title="Wipe the local vault?"
+        description={
+          vaultKeys.length > 0
+            ? `This permanently deletes the ${vaultKeys.length} encrypted key(s) stored in your Windows DPAPI vault. You will need to re-enter them.`
+            : "This permanently deletes the local Windows DPAPI vault file on disk."
+        }
+        confirmLabel="Wipe vault"
+        destructive
+        onConfirm={() => wipeLocalVault(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmForget}
+        onOpenChange={setConfirmForget}
+        title="Forget session secrets?"
+        description="Clears every API key held in memory and sessionStorage, including the GitHub session. Keys saved in the Windows DPAPI vault are not touched."
+        confirmLabel="Forget secrets"
+        destructive
+        onConfirm={forgetSecrets}
+      />
     </Page>
   );
 }

@@ -153,6 +153,33 @@ private repos, the GitHub token needs `repo` scope.
   `github_token`, LLM API keys) encrypted via Windows DPAPI (current-user scope +
   app-specific entropy) at `%APPDATA%\com.pragent.control\vault.bin`.
 
+## Impeccable UI scan add-on
+
+A second design-family add-on (`agent_kind: impeccable`) that uses
+[Impeccable](https://impeccable.style) to analyze the UI. Where the design agent screenshots the
+app and asks a model for feedback, this one runs the deterministic `impeccable detect --json`
+scanner (pinned to `impeccable@4.13.1`) over the UI files a PR changes. It needs no model and no
+API key, and it never executes the PR's code.
+
+- Findings are split into **on lines this PR changes**, **pre-existing in touched files**
+  (collapsed) and untouched files (counted, not listed).
+- It posts one sticky PR comment and a non-blocking Check Run (`PR Agent · Impeccable UI scan`,
+  `success` when nothing new, otherwise `neutral`). It never affects merge readiness or chat.
+- If the scan itself fails, nothing is posted and the run is marked `failed` with the reason.
+
+| Setting | Meaning |
+| --- | --- |
+| `sandbox` | `auto` (`ephemeral` → Vercel, `interactive` → Box, `review_only` → local `npx`), `vercel`, `box`, `local`, or `none` |
+| `scope` | Limit checks to design domains, e.g. `["type", "layout"]` |
+| `design_system` | Check against the repo's `DESIGN.md` when present (default on) |
+| `ignore_rules` | Rule ids to hide, e.g. `["overused-font"]` |
+| `project_dir`, `ui_globs` | Scan root and extra UI globs |
+| `max_files`, `max_listed` | Files scanned (1–200) and findings listed in the comment (1–50) |
+
+Hosted backends have no Node runtime, so choose a Vercel or Box sandbox there. The `local` runtime
+extracts only UI and context files from the PR archive into a temp directory and runs `npx`.
+Repo-level suppressions live in the repo (`.impeccable/config.json`) and are honored by the scan.
+
 ## Design review add-on (UI / theme / visual QA)
 
 The design agent is an **add-on to the normal code reviewer**, not a replacement. Keep one

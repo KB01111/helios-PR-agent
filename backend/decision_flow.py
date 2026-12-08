@@ -365,9 +365,9 @@ async def _execute_plan(eid: str, plan: dict[str, Any], decision: dict[str, Any]
     base = {"id": eid, "decision": decision}
     if state == "dispatching":
         def mode_of(agent: dict[str, Any]) -> str | None:
-            # The design add-on is visual-only: keep the sandbox its owner chose
+            # The design-family add-ons are visual-only: keep the sandbox its owner chose
             # instead of letting a fast-review decision strip screenshots.
-            if str(agent.get("agent_kind") or "code").lower() == "design":
+            if str(agent.get("agent_kind") or "code").lower() in ("design", "impeccable"):
                 return _agent_mode(agent)
             return _agent_mode(agent) if plan.get("legacy") else decider.effective_mode(_agent_mode(agent), decision)
 

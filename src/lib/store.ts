@@ -115,7 +115,8 @@ export interface PathInstruction {
 export type ReviewProfile = "chill" | "assertive";
 export type MergeGateMode = "off" | "advisory" | "required";
 export type AutofixMode = "off" | "suggest" | "stacked" | "push";
-export type AgentKind = "code" | "design";
+export type AgentKind = "code" | "design" | "impeccable";
+export type ImpeccableSandbox = "auto" | "vercel" | "box" | "local" | "none";
 export type DesignSandbox = "auto" | "vercel" | "box" | "none";
 export type DesignTheme = "light" | "dark" | "both";
 export type DesignViewport = "desktop" | "mobile" | "tablet";
@@ -138,6 +139,18 @@ export interface DesignSettings {
   focus: string;
 }
 
+export interface ImpeccableSettings {
+  enabled: boolean;
+  ui_globs: string[];
+  sandbox: ImpeccableSandbox;
+  scope: string[];
+  design_system: boolean;
+  max_files: number;
+  max_listed: number;
+  ignore_rules: string[];
+  project_dir: string;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -157,6 +170,7 @@ export interface Agent {
   autofix?: AutofixMode;
   agent_kind?: AgentKind;
   design?: DesignSettings;
+  impeccable?: ImpeccableSettings;
   [k: string]: unknown;
 }
 
@@ -188,6 +202,14 @@ export interface Run {
     upload_reason?: string;
     failures?: { name: string; route: string; viewport: string; theme: string; reason: string }[];
   };
+  impeccable_review?: {
+    verdict: string;
+    summary: string;
+    scanned: number;
+    new_total: number;
+    existing_total: number;
+    elsewhere: number;
+  };
   design_comment_url?: string;
   screenshots?: { name: string; route: string; viewport: string; theme: string; url: string }[];
   [k: string]: unknown;
@@ -204,9 +226,11 @@ export interface BackendState {
   label: string;
 }
 
+export type Theme = "light" | "dark" | "system";
+
 interface AppState {
-  theme: "dark" | "light";
-  setTheme: (t: "dark" | "light") => void;
+  theme: Theme;
+  setTheme: (t: Theme) => void;
 
   tab: TabId;
   /** True once the user explicitly picks a tab (or had one saved in localStorage). */
@@ -251,6 +275,9 @@ interface AppState {
   setRuns: (r: Run[]) => void;
   runsMsg: string;
   setRunsMsg: (m: string) => void;
+  /** Set only by syncRuns(): "" when the last run sync succeeded, else its error text. */
+  runsSyncError: string;
+  setRunsSyncError: (m: string) => void;
   streaming: boolean;
   setStreaming: (s: boolean) => void;
 
@@ -266,7 +293,10 @@ interface AppState {
   setCloudBase: (v: string) => void;
 }
 
-const initialTheme = (): "dark" | "light" => (lsGet("pragent.theme") === "light" ? "light" : "dark");
+const initialTheme = (): Theme => {
+  const saved = lsGet("pragent.theme");
+  return saved === "light" || saved === "system" ? saved : "dark";
+};
 const savedTab = (): TabId | null => {
   const t = lsGet("pragent.tab") as TabId;
   return TAB_IDS.includes(t) ? t : null;
@@ -363,6 +393,8 @@ export const useApp = create<AppState>((set, get) => ({
   setRuns: (runs) => set({ runs }),
   runsMsg: "Runs not synced.",
   setRunsMsg: (runsMsg) => set({ runsMsg }),
+  runsSyncError: "",
+  setRunsSyncError: (runsSyncError) => set({ runsSyncError }),
   streaming: false,
   setStreaming: (streaming) => set({ streaming }),
 
