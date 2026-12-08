@@ -1,5 +1,6 @@
 import * as React from "react";
 import { AlertTriangle, Check, ClipboardCopy, Eye, EyeOff, Info, Loader2, type LucideIcon } from "lucide-react";
+import { FieldContext, joinDescribedBy, useFieldAria } from "@/components/field-context";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -42,18 +43,25 @@ export function Field({
 }) {
   const messageId = React.useId();
   const hasMessage = Boolean(error || hint);
+  const invalid = Boolean(error);
   const child = React.isValidElement(children)
     ? React.cloneElement(children as React.ReactElement<Record<string, unknown>>, {
         "aria-describedby": hasMessage ? messageId : undefined,
         ...(error ? { "aria-invalid": true } : null),
       })
     : children;
+  // The clone above only reaches a direct-child control; the provider lets
+  // controls nested inside wrapper markup (e.g. SecretInput) pick it up too.
+  const fieldAria = React.useMemo(
+    () => ({ describedBy: hasMessage ? messageId : undefined, invalid }),
+    [hasMessage, messageId, invalid],
+  );
   return (
     <div className={cn("grid gap-1.5", className)}>
       <Label htmlFor={htmlFor} className="text-[13px]">
         {label}
       </Label>
-      {child}
+      <FieldContext.Provider value={fieldAria}>{child}</FieldContext.Provider>
       {error ? (
         <p id={messageId} role="alert" className="text-destructive text-xs leading-relaxed">
           {error}
@@ -103,10 +111,16 @@ export function SecretInput({
   ...props
 }: Omit<React.ComponentProps<"input">, "type">) {
   const [show, setShow] = React.useState(false);
+  const fieldAria = useFieldAria();
   return (
     <div className="relative">
       <Input
+        {...fieldAria}
         {...props}
+        aria-describedby={joinDescribedBy(
+          props["aria-describedby"],
+          fieldAria["aria-describedby"],
+        )}
         type={show ? "text" : "password"}
         autoComplete="off"
         spellCheck={false}
@@ -347,7 +361,12 @@ export function ConfirmDialog({
   children?: React.ReactNode;
 }) {
   const [busy, setBusy] = React.useState(false);
+  const busyRef = React.useRef(false);
   const run = async () => {
+    // `aria-disabled` does not block clicks, so guard synchronously against a
+    // second click starting another destructive run while one is pending.
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onConfirm();
@@ -355,6 +374,7 @@ export function ConfirmDialog({
     } catch (e) {
       toastErr("Action failed", e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -374,6 +394,7 @@ export function ConfirmDialog({
             type="button"
             variant={destructive ? "destructive" : "default"}
             onClick={run}
+            disabled={busy}
             aria-disabled={busy || undefined}
             aria-busy={busy || undefined}
             className={cn(busy && "opacity-70")}

@@ -68,6 +68,7 @@ function stateTone(state: string): "success" | "warning" | "danger" | "outline" 
 export function AutonomyPage({ active }: { active: boolean }) {
   const setEscCount = useApp((s) => s.setEscCount);
   const apiToken = useApp((s) => s.secrets.api);
+  const backend = useApp((s) => s.backendUrl);
 
   /* ---------- autonomy level ---------- */
   const [level, setLevel] = React.useState<Level>("assist");
@@ -93,6 +94,7 @@ export function AutonomyPage({ active }: { active: boolean }) {
       setPolicy("policy " + (a.policy_version || "?"));
     } catch {
       setPolicy("backend unreachable");
+      setPolicyLoaded(false);
       setPolicyError(true);
     }
   };
@@ -112,23 +114,28 @@ export function AutonomyPage({ active }: { active: boolean }) {
   const [local, setLocal] = React.useState<any>(null);
   const [cloud, setCloud] = React.useState<any>(null);
   const [daemonErr, setDaemonErr] = React.useState("");
+  const daemonSeq = React.useRef(0);
 
   const refreshDaemon = React.useCallback(async () => {
+    // Only the newest response may render: the periodic poll and manual refreshes can overlap.
+    const seq = ++daemonSeq.current;
     let l: any = null;
     let c: any = null;
     try {
       l = await tauriInvoke("daemon_status");
-      setDaemonErr("");
+      if (seq === daemonSeq.current) setDaemonErr("");
     } catch (e) {
-      if (!tauriUnavailable(e)) console.warn("daemon_status", e);
-      setDaemonErr("The daemon runs in the desktop app (Tauri) only.");
+      if (seq === daemonSeq.current) {
+        if (!tauriUnavailable(e)) console.warn("daemon_status", e);
+        setDaemonErr("The daemon runs in the desktop app (Tauri) only.");
+      }
     }
     try {
       c = await apiGet("/daemon/status");
     } catch {
       /* cloud status is optional */
     }
-    if (l) {
+    if (l && seq === daemonSeq.current) {
       setLocal(l);
       setCloud(c);
     }
@@ -233,6 +240,17 @@ export function AutonomyPage({ active }: { active: boolean }) {
     if (loadPrefs().autostart) void startDaemon(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A keep-alive page outlives a backend change in Settings: the loaded policy belongs
+  // to the previous backend, so block saving again and reload from the new one.
+  const backendSeen = React.useRef(backend);
+  React.useEffect(() => {
+    if (backendSeen.current === backend) return; // boot already loaded this backend
+    backendSeen.current = backend;
+    setPolicyLoaded(false);
+    setPolicyError(false);
+    void refreshAll();
+  }, [backend, refreshAll]);
 
   // While the tab is open: refresh, poll the cheap local status, and poll the inbox.
   React.useEffect(() => {

@@ -275,6 +275,9 @@ interface AppState {
   setRuns: (r: Run[]) => void;
   runsMsg: string;
   setRunsMsg: (m: string) => void;
+  /** Set only by syncRuns(): "" when the last run sync succeeded, else its error text. */
+  runsSyncError: string;
+  setRunsSyncError: (m: string) => void;
   streaming: boolean;
   setStreaming: (s: boolean) => void;
 
@@ -390,6 +393,8 @@ export const useApp = create<AppState>((set, get) => ({
   setRuns: (runs) => set({ runs }),
   runsMsg: "Runs not synced.",
   setRunsMsg: (runsMsg) => set({ runsMsg }),
+  runsSyncError: "",
+  setRunsSyncError: (runsSyncError) => set({ runsSyncError }),
   streaming: false,
   setStreaming: (streaming) => set({ streaming }),
 

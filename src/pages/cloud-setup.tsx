@@ -426,7 +426,13 @@ export function CloudSetupPage({ active }: { active: boolean }) {
       setSecret("api", tok);
       if (rememberSecrets) {
         try {
-          await saveSecretToVault("api", tok);
+          const saved = await saveSecretToVault("api", tok);
+          if (!saved) {
+            toastErr(
+              "Token not saved to vault",
+              "It is kept for this session only — copy it now or enable Remember secrets on this PC.",
+            );
+          }
         } catch (e) {
           toastErr("Token not saved to vault", errText(e, 240));
         }

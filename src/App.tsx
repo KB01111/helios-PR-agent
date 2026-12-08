@@ -177,7 +177,7 @@ const TABS: TabDef[] = [
 
 const GROUPS = ["Workspace", "Operations", "System"] as const;
 
-function AppSidebar() {
+function AppSidebar({ resolvedTheme }: { resolvedTheme: "light" | "dark" }) {
   const tab = useApp((s) => s.tab);
   const setTab = useApp((s) => s.setTab);
   const backend = useApp((s) => s.backend);
@@ -245,11 +245,11 @@ function AppSidebar() {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
-              tooltip={`Theme: ${themeLabel(theme)} (click to change)`}
+              tooltip={`Theme: ${themeLabel(theme, resolvedTheme)} (click to change)`}
               onClick={() => setTheme(nextTheme(theme))}
             >
               {theme === "dark" ? <Moon /> : theme === "light" ? <Sun /> : <Monitor />}
-              <span>Theme: {themeLabel(theme)}</span>
+              <span>Theme: {themeLabel(theme, resolvedTheme)}</span>
             </SidebarMenuButton>
           </SidebarMenuItem>
           <SidebarMenuItem>
@@ -377,7 +377,7 @@ export function App() {
     () => new Set<TabId>([useApp.getState().tab]),
   );
 
-  useThemeEffect(theme);
+  const resolvedTheme = useThemeEffect(theme);
 
   // Pages mount lazily on first visit, then stay alive so long-running flows
   // (device sign-in, setup batches, timers) continue in the background.
@@ -490,7 +490,7 @@ export function App() {
         Skip to content
       </a>
       <SidebarProvider>
-        <AppSidebar />
+        <AppSidebar resolvedTheme={resolvedTheme} />
         <SidebarInset className="h-svh min-w-0 overflow-hidden">
           <Topbar />
           <main

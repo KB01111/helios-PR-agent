@@ -22,15 +22,23 @@ export function applyTheme(theme: Theme) {
 }
 
 /** Applies the theme and follows the OS while `theme === "system"`. */
-export function useThemeEffect(theme: Theme) {
+export function useThemeEffect(theme: Theme): "light" | "dark" {
+  const [resolved, setResolved] = React.useState<"light" | "dark">(() => resolveTheme(theme));
+
   React.useEffect(() => {
     applyTheme(theme);
+    setResolved(resolveTheme(theme));
     if (theme !== "system") return;
     const mql = window.matchMedia(DARK_QUERY);
-    const onChange = () => applyTheme("system");
+    const onChange = () => {
+      applyTheme("system");
+      setResolved(resolveTheme("system"));
+    };
     mql.addEventListener("change", onChange);
     return () => mql.removeEventListener("change", onChange);
   }, [theme]);
+
+  return resolved;
 }
 
 export const THEME_CYCLE: Theme[] = ["dark", "light", "system"];
@@ -39,7 +47,7 @@ export function nextTheme(theme: Theme): Theme {
   return THEME_CYCLE[(THEME_CYCLE.indexOf(theme) + 1) % THEME_CYCLE.length];
 }
 
-export function themeLabel(theme: Theme): string {
-  if (theme === "system") return `System (${systemPrefersDark() ? "dark" : "light"})`;
+export function themeLabel(theme: Theme, resolved: "light" | "dark" = resolveTheme(theme)): string {
+  if (theme === "system") return `System (${resolved})`;
   return theme === "dark" ? "Dark" : "Light";
 }

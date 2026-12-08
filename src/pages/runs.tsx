@@ -23,9 +23,10 @@ const runId = (r: Run) => String(r.run_id || r.id || "");
 export function RunsPage({ active }: { active: boolean }) {
   const runs = useApp((s) => s.runs);
   const msg = useApp((s) => s.runsMsg);
-  // syncRuns reports failures as "Sync failed (...): <reason>"; other run
-  // messages ("failed") are errors too. Anything else is not treated as one.
-  const syncFailed = /\bfailed\b/i.test(msg);
+  // Only syncRuns() writes runsSyncError, so quota/stream messages can neither
+  // fake a "could not be synced" notice nor hide a real sync failure.
+  const syncError = useApp((s) => s.runsSyncError);
+  const syncFailed = Boolean(syncError);
   const streaming = useApp((s) => s.streaming);
   const [diffFor, setDiffFor] = React.useState<Run | null>(null);
 
@@ -79,7 +80,7 @@ export function RunsPage({ active }: { active: boolean }) {
               </Button>
             }
           >
-            {msg}
+            {syncError}
           </InlineNotice>
         ) : (
           <Hint className="py-6 text-center">No runs yet.</Hint>
