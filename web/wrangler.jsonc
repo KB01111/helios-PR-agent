@@ -3,6 +3,8 @@
   "name": "pr-agent-dashboard",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // Custom domain on the kbhelios.dpdns.org zone (Cloudflare DNS). The workers.dev URL stays live too.
+  "routes": [{ "pattern": "dashboard.kbhelios.dpdns.org", "custom_domain": true }],
   "assets": {
     "not_found_handling": "single-page-application",
     // Only the API runs the Worker; everything else is a static asset.
@@ -15,8 +17,8 @@
     "BACKUP_BACKEND_URL": "https://pr-agent-backup.kbhelios.dpdns.org",
     "OPERATIONS_BACKEND": "backup",
     "REVIEW_OPERATOR_REPO": "KB01111/helios-PR-agent",
-    // Clerk publishable key (public). The Worker derives the JWKS URL from it.
-    "CLERK_PUBLISHABLE_KEY": "pk_test_ZXBpYy1ibG93ZmlzaC0yMDk3LmNsZXJrLmFjY291bnRzLmRldiQ",
+    // Clerk publishable key (public, production instance on clerk.kbhelios.dpdns.org). The Worker derives the JWKS URL from it.
+    "CLERK_PUBLISHABLE_KEY": "pk_live_Y2xlcmsua2JoZWxpb3MuZHBkbnMub3JnJA",
     // Who may use the dashboard: Clerk user ids (user_...) and/or org ids (org_...), comma-separated.
     // Empty = nobody. Sign in once; the dashboard shows your user id to paste here.
     "ALLOWED_USER_IDS": "user_3Mse95VK0e9TsMvw6Uwt4qlSS9v",
