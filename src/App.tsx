@@ -7,9 +7,9 @@ import {
   Gauge,
   Inbox,
   KeyRound,
+  Monitor,
   Moon,
   Plug,
-  RefreshCw,
   Rocket,
   ScanSearch,
   Scale,
@@ -19,7 +19,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import {
   Sidebar,
@@ -40,6 +39,8 @@ import {
 } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/sonner";
 import { Tooltip, TooltipContent, TooltipTrigger, TooltipProvider } from "@/components/ui/tooltip";
+import { AsyncButton, ConfirmDialog, StatusDot } from "@/components/common";
+import { ErrorBoundary } from "@/components/error-boundary";
 import { checkBackend, fetchQuota, loadConfig, refreshAgents, syncRuns } from "@/lib/actions";
 import { fetchAppHealth } from "@/lib/cloud";
 import { listPrInbox } from "@/lib/cloud-agent";
@@ -47,6 +48,7 @@ import { useGh, loadRepos } from "@/lib/github";
 import { refreshOAuthStatus } from "@/lib/oauth";
 import { forgetSecrets, hydrateFromVault, useVaultHydrated } from "@/lib/session";
 import { useApp, type TabId } from "@/lib/store";
+import { nextTheme, themeLabel, useThemeEffect } from "@/lib/theme";
 import { tauriInvoke } from "@/lib/tauri";
 import { AgentsPage } from "@/pages/agents";
 import { AutoReviewPage } from "@/pages/auto-review";
@@ -175,7 +177,7 @@ const TABS: TabDef[] = [
 
 const GROUPS = ["Workspace", "Operations", "System"] as const;
 
-function AppSidebar() {
+function AppSidebar({ resolvedTheme }: { resolvedTheme: "light" | "dark" }) {
   const tab = useApp((s) => s.tab);
   const setTab = useApp((s) => s.setTab);
   const backend = useApp((s) => s.backend);
@@ -183,6 +185,7 @@ function AppSidebar() {
   const blockedPrCount = useApp((s) => s.blockedPrCount);
   const theme = useApp((s) => s.theme);
   const setTheme = useApp((s) => s.setTheme);
+  const [confirmClear, setConfirmClear] = React.useState(false);
 
   return (
     <Sidebar collapsible="icon">
@@ -197,30 +200,36 @@ function AppSidebar() {
           </div>
         </div>
       </SidebarHeader>
-      <SidebarContent>
+      <SidebarContent role="navigation" aria-label="Main">
         {GROUPS.map((g) => (
           <SidebarGroup key={g}>
             <SidebarGroupLabel>{g}</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {TABS.filter((t) => t.group === g).map((t) => (
-                  <SidebarMenuItem key={t.id}>
-                    <SidebarMenuButton
-                      isActive={tab === t.id}
-                      tooltip={t.label}
-                      onClick={() => setTab(t.id)}
-                    >
-                      <t.icon />
-                      <span>{t.label}</span>
-                    </SidebarMenuButton>
-                    {t.id === "inbox" && blockedPrCount > 0 ? (
-                      <SidebarMenuBadge aria-label="blocked pull requests">{blockedPrCount}</SidebarMenuBadge>
-                    ) : null}
-                    {t.id === "autonomy" && escCount > 0 ? (
-                      <SidebarMenuBadge aria-label="escalations waiting">{escCount}</SidebarMenuBadge>
-                    ) : null}
-                  </SidebarMenuItem>
-                ))}
+                {TABS.filter((t) => t.group === g).map((t) => {
+                  const shortcut = TABS.indexOf(t) + 1;
+                  const shortcutLabel = shortcut <= 9 ? `Ctrl+${shortcut}` : null;
+                  return (
+                    <SidebarMenuItem key={t.id}>
+                      <SidebarMenuButton
+                        isActive={tab === t.id}
+                        tooltip={shortcutLabel ? `${t.label} (${shortcutLabel})` : t.label}
+                        aria-current={tab === t.id ? "page" : undefined}
+                        aria-keyshortcuts={shortcutLabel ? `Control+${shortcut}` : undefined}
+                        onClick={() => setTab(t.id)}
+                      >
+                        <t.icon />
+                        <span>{t.label}</span>
+                      </SidebarMenuButton>
+                      {t.id === "inbox" && blockedPrCount > 0 ? (
+                        <SidebarMenuBadge aria-label="blocked pull requests">{blockedPrCount}</SidebarMenuBadge>
+                      ) : null}
+                      {t.id === "autonomy" && escCount > 0 ? (
+                        <SidebarMenuBadge aria-label="escalations waiting">{escCount}</SidebarMenuBadge>
+                      ) : null}
+                    </SidebarMenuItem>
+                  );
+                })}
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
@@ -228,12 +237,7 @@ function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <div className="flex items-center gap-2 px-2 text-xs group-data-[collapsible=icon]:justify-center">
-          <span
-            className={
-              "size-2 shrink-0 rounded-full " +
-              (backend.ok === true ? "bg-success" : backend.ok === false ? "bg-destructive" : "bg-warning")
-            }
-          />
+          <StatusDot state={backend.ok === true ? "ok" : backend.ok === false ? "err" : "warn"} />
           <span className="text-muted-foreground truncate group-data-[collapsible=icon]:hidden">
             Backend: <b className="text-foreground font-medium">{backend.label}</b>
           </span>
@@ -241,15 +245,15 @@ function AppSidebar() {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
-              tooltip="Toggle theme"
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              tooltip={`Theme: ${themeLabel(theme, resolvedTheme)} (click to change)`}
+              onClick={() => setTheme(nextTheme(theme))}
             >
-              {theme === "dark" ? <Sun /> : <Moon />}
-              <span>{theme === "dark" ? "Light theme" : "Dark theme"}</span>
+              {theme === "dark" ? <Moon /> : theme === "light" ? <Sun /> : <Monitor />}
+              <span>Theme: {themeLabel(theme, resolvedTheme)}</span>
             </SidebarMenuButton>
           </SidebarMenuItem>
           <SidebarMenuItem>
-            <SidebarMenuButton tooltip="Clear session secrets" onClick={forgetSecrets}>
+            <SidebarMenuButton tooltip="Clear session secrets" onClick={() => setConfirmClear(true)}>
               <KeyRound />
               <span>Clear session secrets</span>
             </SidebarMenuButton>
@@ -257,7 +261,41 @@ function AppSidebar() {
         </SidebarMenu>
       </SidebarFooter>
       <SidebarRail />
+      <ConfirmDialog
+        open={confirmClear}
+        onOpenChange={setConfirmClear}
+        title="Clear session secrets?"
+        description="Signs you out of GitHub in this session and clears every API key held in memory and sessionStorage. Keys saved in the Windows DPAPI vault are not touched."
+        confirmLabel="Clear secrets"
+        destructive
+        onConfirm={forgetSecrets}
+      />
     </Sidebar>
+  );
+}
+
+function TopbarBadge({
+  onClick,
+  variant,
+  title,
+  children,
+}: {
+  onClick: () => void;
+  variant: React.ComponentProps<typeof Badge>["variant"];
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className="focus-visible:ring-ring inline-flex cursor-pointer rounded-full focus-visible:ring-2 focus-visible:outline-none"
+    >
+      <Badge variant={variant} className="hover:opacity-90">
+        {children}
+      </Badge>
+    </button>
   );
 }
 
@@ -269,25 +307,19 @@ function Topbar() {
   const openrouterConnected = useApp((s) => !!s.secrets.openrouter);
   const ghLogin = useGh((s) => s.login);
   const def = TABS.find((t) => t.id === tab) ?? TABS[0];
-  const [busy, setBusy] = React.useState(false);
 
   const reloadAll = async () => {
-    setBusy(true);
-    try {
-      await checkBackend(false);
-      await Promise.all([
-        loadConfig(),
-        refreshAgents(),
-        syncRuns(),
-        fetchQuota(),
-        refreshOAuthStatus(),
-        listPrInbox({ state: "open" })
-          .then((r) => useApp.getState().setBlockedPrCount(r.items.filter((p) => p.band === "blocked").length))
-          .catch(() => {}),
-      ]);
-    } finally {
-      setBusy(false);
-    }
+    await checkBackend(false);
+    await Promise.all([
+      loadConfig(),
+      refreshAgents(),
+      syncRuns(),
+      fetchQuota(),
+      refreshOAuthStatus(),
+      listPrInbox({ state: "open" })
+        .then((r) => useApp.getState().setBlockedPrCount(r.items.filter((p) => p.band === "blocked").length))
+        .catch(() => {}),
+    ]);
   };
 
   return (
@@ -296,51 +328,41 @@ function Topbar() {
         <TooltipTrigger asChild>
           <SidebarTrigger />
         </TooltipTrigger>
-        <TooltipContent>Toggle sidebar</TooltipContent>
+        <TooltipContent>Toggle sidebar (Ctrl+B)</TooltipContent>
       </Tooltip>
       <Separator orientation="vertical" className="h-6" />
       <div className="min-w-0 flex-1">
-        <h1 className="truncate text-base leading-tight font-semibold">{def.title}</h1>
-        <p className="text-muted-foreground truncate text-xs">{def.sub}</p>
+        <h1 className="truncate text-base leading-tight font-semibold" title={def.title}>
+          {def.title}
+        </h1>
+        <p className="text-muted-foreground truncate text-xs" title={typeof def.sub === "string" ? def.sub : undefined}>
+          {def.sub}
+        </p>
       </div>
-      <div className="hidden items-center gap-1.5 md:flex">
-        <button
-          type="button"
+      <div className="hidden items-center gap-1.5 lg:flex">
+        <TopbarBadge
           onClick={() => setTab("setup")}
-          className="focus-visible:ring-ring inline-flex cursor-pointer rounded-full focus-visible:ring-2 focus-visible:outline-none"
+          variant={githubConnected ? "success" : "outline"}
+          title="GitHub connection"
         >
-          <Badge variant={githubConnected ? "success" : "outline"} className="hover:opacity-90">
-            {githubConnected ? (ghLogin ? `@${ghLogin}` : "GitHub ✓") : "Connect GitHub"}
-          </Badge>
-        </button>
+          {githubConnected ? (ghLogin ? `@${ghLogin}` : "GitHub ✓") : "Connect GitHub"}
+        </TopbarBadge>
         {openrouterConnected ? (
-          <button
-            type="button"
-            onClick={() => setTab("integrations")}
-            className="focus-visible:ring-ring inline-flex cursor-pointer rounded-full focus-visible:ring-2 focus-visible:outline-none"
-          >
-            <Badge variant="success" className="hover:opacity-90">
-              OpenRouter ✓
-            </Badge>
-          </button>
+          <TopbarBadge onClick={() => setTab("integrations")} variant="success" title="OpenRouter connection">
+            OpenRouter ✓
+          </TopbarBadge>
         ) : null}
-        <button
-          type="button"
+        <TopbarBadge
           onClick={() => setTab(backend.ok === true ? "settings" : "setup")}
-          className="focus-visible:ring-ring inline-flex cursor-pointer rounded-full focus-visible:ring-2 focus-visible:outline-none"
+          variant={backend.ok === true ? "success" : backend.ok === false ? "danger" : "outline"}
+          title="Backend status"
         >
-          <Badge
-            variant={backend.ok === true ? "success" : backend.ok === false ? "danger" : "outline"}
-            className="hover:opacity-90"
-          >
-            backend: {backend.label}
-          </Badge>
-        </button>
+          backend: {backend.label}
+        </TopbarBadge>
       </div>
-      <Button variant="outline" size="sm" onClick={reloadAll} disabled={busy}>
-        <RefreshCw className={busy ? "animate-spin" : ""} />
+      <AsyncButton variant="outline" size="sm" onClick={reloadAll} className="shrink-0">
         Reload
-      </Button>
+      </AsyncButton>
     </header>
   );
 }
@@ -350,13 +372,47 @@ export function App() {
   const theme = useApp((s) => s.theme);
   const githubToken = useApp((s) => s.secrets.github);
   const vaultHydrated = useVaultHydrated();
+  const mainRef = React.useRef<HTMLElement>(null);
+  const [mountedTabs, setMountedTabs] = React.useState<ReadonlySet<TabId>>(
+    () => new Set<TabId>([useApp.getState().tab]),
+  );
 
-  // Theme: the `dark` class drives shadcn's CSS variables.
+  const resolvedTheme = useThemeEffect(theme);
+
+  // Pages mount lazily on first visit, then stay alive so long-running flows
+  // (device sign-in, setup batches, timers) continue in the background.
+  const firstTabRun = React.useRef(true);
   React.useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
-    root.style.colorScheme = theme;
-  }, [theme]);
+    setMountedTabs((prev) => (prev.has(tab) ? prev : new Set(prev).add(tab)));
+    mainRef.current?.scrollTo({ top: 0 });
+    // Move focus with the view so keyboard/screen-reader users land in the new
+    // page instead of on <body> (the previous page got hidden under them).
+    if (!firstTabRun.current) mainRef.current?.focus({ preventScroll: true });
+    firstTabRun.current = false;
+  }, [tab]);
+
+  // Ctrl/Cmd+1..9 jumps to the Nth tab, matching the sidebar order.
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      // Don't switch pages underneath an open modal.
+      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+      const n = Number(e.key);
+      if (!Number.isInteger(n) || n < 1 || n > 9) return;
+      const target = TABS[n - 1];
+      if (!target) return;
+      e.preventDefault();
+      useApp.getState().setTab(target.id);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Keep the OS window title in sync with the active tab.
+  React.useEffect(() => {
+    const def = TABS.find((t) => t.id === tab);
+    document.title = def ? `${def.title} · PR Agent Control` : "PR Agent Control";
+  }, [tab]);
 
   // Boot: hydrate Windows DPAPI vault first so BACKEND_API_TOKEN is present before backend requests fire.
   React.useEffect(() => {
@@ -410,28 +466,47 @@ export function App() {
     if (!githubToken) useGh.setState({ login: "" });
   }, [githubToken]);
 
+  const pages: { id: TabId; label: string; node: React.ReactNode }[] = [
+    { id: "setup", label: "Cloud setup", node: <CloudSetupPage active={tab === "setup"} /> },
+    { id: "inbox", label: "PR inbox", node: <PrInboxPage active={tab === "inbox"} /> },
+    { id: "memory", label: "Memory", node: <MemoryPage active={tab === "memory"} /> },
+    { id: "autoreview", label: "Auto review", node: <AutoReviewPage active={tab === "autoreview"} /> },
+    { id: "review", label: "Review", node: <ReviewPage active={tab === "review"} /> },
+    { id: "agents", label: "Agents & sync", node: <AgentsPage active={tab === "agents"} /> },
+    { id: "runs", label: "Runs", node: <RunsPage active={tab === "runs"} /> },
+    { id: "autonomy", label: "Autonomy", node: <AutonomyPage active={tab === "autonomy"} /> },
+    { id: "quota", label: "Quota", node: <QuotaPage active={tab === "quota"} /> },
+    { id: "providers", label: "Providers", node: <ProvidersPage active={tab === "providers"} /> },
+    { id: "integrations", label: "Integrations", node: <IntegrationsPage active={tab === "integrations"} /> },
+    { id: "settings", label: "Settings", node: <SettingsPage active={tab === "settings"} /> },
+  ];
+
   return (
     <TooltipProvider delayDuration={200}>
+      <a
+        href="#main"
+        className="focus:bg-background focus:text-foreground sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:px-3 focus:py-2 focus:text-sm focus:shadow-md"
+      >
+        Skip to content
+      </a>
       <SidebarProvider>
-        <AppSidebar />
+        <AppSidebar resolvedTheme={resolvedTheme} />
         <SidebarInset className="h-svh min-w-0 overflow-hidden">
           <Topbar />
-          <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+          <main
+            ref={mainRef}
+            id="main"
+            tabIndex={-1}
+            className="flex-1 overflow-y-auto p-4 outline-none sm:p-6"
+          >
             {vaultHydrated ? (
-              <>
-                <CloudSetupPage active={tab === "setup"} />
-                <PrInboxPage active={tab === "inbox"} />
-                <MemoryPage active={tab === "memory"} />
-                <AutoReviewPage active={tab === "autoreview"} />
-                <ReviewPage active={tab === "review"} />
-                <AgentsPage active={tab === "agents"} />
-                <RunsPage active={tab === "runs"} />
-                <AutonomyPage active={tab === "autonomy"} />
-                <QuotaPage active={tab === "quota"} />
-                <ProvidersPage active={tab === "providers"} />
-                <IntegrationsPage active={tab === "integrations"} />
-                <SettingsPage active={tab === "settings"} />
-              </>
+              pages.map((p) =>
+                mountedTabs.has(p.id) || tab === p.id ? (
+                  <ErrorBoundary key={p.id} label={p.label} active={tab === p.id}>
+                    {p.node}
+                  </ErrorBoundary>
+                ) : null,
+              )
             ) : (
               <div className="text-muted-foreground flex h-40 items-center justify-center text-xs">
                 Loading local session…
@@ -440,7 +515,7 @@ export function App() {
           </main>
         </SidebarInset>
       </SidebarProvider>
-      <Toaster theme={theme} position="bottom-right" richColors closeButton />
+      <Toaster theme={theme === "system" ? "system" : theme} position="bottom-right" richColors closeButton />
     </TooltipProvider>
   );
 }

@@ -117,15 +117,18 @@ export async function refreshAgents(): Promise<Agent[] | null> {
 
 /* ---------- runs ---------- */
 export async function syncRuns() {
-  const { setRuns, setRunsMsg } = useApp.getState();
+  const { setRuns, setRunsMsg, setRunsSyncError } = useApp.getState();
   setRunsMsg("Syncing runs…");
   try {
     const data = await apiGet("/runs?limit=50");
     const list: Run[] = Array.isArray(data) ? data : data.runs || [];
     setRuns(list);
+    setRunsSyncError("");
     setRunsMsg(`Synced ${list.length} run(s).`);
   } catch (e) {
-    setRunsMsg(`Sync failed (is backend up at ${backendUrl()}?): ${errText(e, 200)}`);
+    const failure = `Sync failed (is backend up at ${backendUrl()}?): ${errText(e, 200)}`;
+    setRunsSyncError(failure);
+    setRunsMsg(failure);
     toastErr("Runs sync failed", errText(e, 200));
   }
 }

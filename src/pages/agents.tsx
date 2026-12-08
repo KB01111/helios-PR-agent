@@ -833,7 +833,7 @@ export function AgentsPage({ active }: { active: boolean }) {
             </FieldGrid>
 
             {form.design.screenshots && form.mode === "review_only" && form.design.sandbox === "auto" ? (
-              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+              <div className="border-warning/40 bg-warning/10 text-warning rounded-md border px-3 py-2 text-[11px]">
                 Execution mode is <b>review_only</b> and sandbox is <b>auto</b>, so screenshots will be skipped. Pick an
                 ephemeral/interactive mode or set the screenshot sandbox explicitly.
               </div>
@@ -896,6 +896,7 @@ export function AgentsPage({ active }: { active: boolean }) {
               >
                 <div className="pt-2">
                   <Slider
+                    aria-label="Max screenshots"
                     min={1}
                     max={12}
                     step={1}
@@ -1195,6 +1196,7 @@ export function AgentsPage({ active }: { active: boolean }) {
             >
               <div className="pt-2">
                 <Slider
+                  aria-label="Merge score threshold"
                   min={0}
                   max={100}
                   step={5}
@@ -1280,6 +1282,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                     </div>
                     <Textarea
                       rows={2}
+                      aria-label="Path rule instructions"
                       value={rule.instructions}
                       onChange={(e) => updatePathRule(idx, { instructions: e.target.value })}
                       placeholder="Review guidance applied only to files matching this glob…"
@@ -1404,7 +1407,7 @@ export function AgentsPage({ active }: { active: boolean }) {
                 Preview to commit (.pragent.yaml){yamlLoading ? " — loading existing file…" : ""}
               </div>
               {yamlPreviewError ? (
-                <div className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
+                <div role="alert" className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs">
                   {yamlPreviewError}
                 </div>
               ) : (

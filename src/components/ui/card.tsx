@@ -31,6 +31,8 @@ function CardTitle({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="card-title"
+      role="heading"
+      aria-level={2}
       className={cn("leading-none font-semibold", className)}
       {...props}
     />

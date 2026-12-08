@@ -20,6 +20,7 @@ import {
   AsyncButton,
   ButtonRow,
   Console,
+  CopyButton,
   Field,
   FieldGrid,
   Hint,
@@ -1420,6 +1421,7 @@ function RepoSetupCard({ orKeyDraft }: { orKeyDraft: string }) {
               variant="link"
               size="xs"
               className="h-auto px-0"
+              aria-expanded={switchOpen}
               onClick={() => setSwitchOpen((v) => !v)}
             >
               {switchOpen ? "Hide sign-in" : "Switch account"}
@@ -1614,16 +1616,6 @@ function WebhookCard() {
   const base = resolvePublicWebhookBase(cloudBase, backend);
   const url = base ? base + "/webhooks/github" : "https://<cloud-app>/webhooks/github";
 
-  const copy = async () => {
-    if (!base) return toastErr("Webhook URL", "Enter a public HTTPS base URL first.");
-    try {
-      await navigator.clipboard.writeText(url);
-      toastOk("Copied", url);
-    } catch {
-      toastErr("Copy failed", url);
-    }
-  };
-
   return (
     <Section
       title="GitHub webhook URL"
@@ -1635,9 +1627,13 @@ function WebhookCard() {
       }
       action={<Badge variant="outline">copy-paste</Badge>}
       footer={
-        <Button type="button" variant="outline" size="sm" onClick={copy}>
-          <ClipboardCopy /> Copy webhook URL
-        </Button>
+        base ? (
+          <CopyButton value={url} label="Copy webhook URL" toastTitle={url} />
+        ) : (
+          <Button type="button" variant="outline" size="sm" disabled title="Enter a public HTTPS base URL first.">
+            <ClipboardCopy /> Copy webhook URL
+          </Button>
+        )
       }
     >
       <Field
