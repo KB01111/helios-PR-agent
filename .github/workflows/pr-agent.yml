@@ -39,7 +39,7 @@ jobs:
           fi
       - name: PR Agent review
         if: steps.key-check.outputs.skip != 'true'
-        uses: the-pr-agent/pr-agent@dec3e88c029c0a32957bd95aa694cb34d2b256e0
+        uses: the-pr-agent/pr-agent@c5af43a14fc9830574e37edce3b7a85a31d68555
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Get free key at https://openrouter.ai/settings/keys
