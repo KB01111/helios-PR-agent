@@ -6,6 +6,9 @@
 // token; we check signature, expiry, issuer and authorized party (azp), then an
 // explicit allowlist of user ids / organization ids. No allowlist = no access.
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import type { Role } from "./routes";
+
+export type { Role };
 
 export interface AuthEnv {
   CLERK_PUBLISHABLE_KEY: string;
@@ -15,11 +18,15 @@ export interface AuthEnv {
   ALLOWED_ORG_IDS?: string;
   /** Comma-separated extra origins allowed as `azp` (the dashboard's own origin is always allowed). */
   AUTHORIZED_PARTIES?: string;
+  /** "1"/"true" enables hosted self-serve: any authenticated user with an active org is authorized. */
+  SELF_SERVE_ORGS?: string;
 }
 
 export interface Session {
   userId: string;
   orgId: string | null;
+  tenantId: string;
+  role: Role;
   authorized: boolean;
 }
 
@@ -78,9 +85,41 @@ export function orgIdFromClaims(claims: JWTPayload): string | null {
   return typeof legacy === "string" ? legacy : null;
 }
 
+export function isSelfServe(env: AuthEnv): boolean {
+  const v = (env.SELF_SERVE_ORGS ?? "").trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
+/**
+ * Role from Clerk session claims, defensively across claim shapes, in order:
+ * `org_role`, `o.rol`, `o.role`, `org.role`. Values may look like
+ * "org:admin", "admin", "org:member", "viewer", "guest", ...
+ * A personal (org-less) allowlisted user is the legacy single operator: admin.
+ */
+export function roleFromClaims(claims: JWTPayload, orgId: string | null): Role {
+  if (orgId === null) return "admin";
+  const c = claims as {
+    org_role?: unknown;
+    o?: { rol?: unknown; role?: unknown };
+    org?: { role?: unknown };
+  };
+  const raw = [c.org_role, c.o?.rol, c.o?.role, c.org?.role].find(
+    (v): v is string => typeof v === "string" && v.trim() !== "",
+  );
+  if (!raw) return "member";
+  // Exact matching only (mirrors backend normalize_role): substring tests
+  // would promote custom roles like org:billing_admin / org:non_admin to
+  // admin. Unknown custom roles fail closed to viewer.
+  const v = raw.trim().toLowerCase().replace(/^org:/, "");
+  if (v === "admin") return "admin";
+  if (v === "member") return "member";
+  return "viewer";
+}
+
 export function isAllowed(env: AuthEnv, userId: string, orgId: string | null): boolean {
   if (csv(env.ALLOWED_USER_IDS).includes(userId)) return true;
-  return orgId !== null && csv(env.ALLOWED_ORG_IDS).includes(orgId);
+  if (orgId !== null && csv(env.ALLOWED_ORG_IDS).includes(orgId)) return true;
+  return isSelfServe(env) && orgId !== null;
 }
 
 export async function verifySession(
@@ -115,5 +154,11 @@ export async function verifySession(
   }
 
   const orgId = orgIdFromClaims(claims);
-  return { userId: claims.sub, orgId, authorized: isAllowed(env, claims.sub, orgId) };
+  return {
+    userId: claims.sub,
+    orgId,
+    tenantId: orgId ?? "default",
+    role: roleFromClaims(claims, orgId),
+    authorized: isAllowed(env, claims.sub, orgId),
+  };
 }

@@ -21,6 +21,10 @@
     // Empty = nobody. Sign in once; the dashboard shows your user id to paste here.
     "ALLOWED_USER_IDS": "user_3Mse95VK0e9TsMvw6Uwt4qlSS9v",
     "ALLOWED_ORG_IDS": "",
+    // Hosted self-serve multi-tenancy: "1" lets any signed-in user with an
+    // active Clerk organization in (role from their org role: admin/member/
+    // viewer). Leave unset/off for single-operator allowlist deployments.
+    "SELF_SERVE_ORGS": "",
     // Extra origins allowed as the token's `azp` (the Worker's own origin is always allowed).
     "AUTHORIZED_PARTIES": ""
   }

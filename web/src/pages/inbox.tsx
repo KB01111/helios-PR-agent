@@ -44,7 +44,7 @@ import {
 } from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
 import { useReviewSettled } from "@/lib/review-tracker";
-import { useSearchParam } from "@/lib/router";
+import { navigate, useSearchParam } from "@/lib/router";
 
 export const BAND: Record<Band, { label: string; tone: "success" | "info" | "warning" | "danger" }> = {
   ready: { label: "Ready", tone: "success" },
@@ -357,6 +357,18 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
             onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review queued")) && onChanged()}
           >
             <Sparkle /> Review
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            title="Open PR detail"
+            onClick={(e) => {
+              e.stopPropagation();
+              const [owner, name] = pr.repo.split("/");
+              if (owner && name) navigate(`/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${pr.pr_number}`);
+            }}
+          >
+            <GitPullRequest /> Detail
           </Button>
           <Button
             size="sm"
@@ -818,7 +830,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   );
 }
 
-function AiFixDialog({
+export function AiFixDialog({
   repo,
   prNumber,
   scope,

@@ -18,6 +18,7 @@ import {
   Sparkle,
   SquaresFour,
   Sun,
+  Users,
   X,
 } from "@phosphor-icons/react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -47,10 +48,12 @@ import MemoryPage from "./pages/memory";
 import OverviewPage from "./pages/overview";
 import ReposPage from "./pages/repos";
 import RunsPage from "./pages/runs";
+import PrDetailPage from "./pages/pr-detail";
 import SettingsPage from "./pages/settings";
+import TeamPage from "./pages/team";
 import WikiPage from "./pages/wiki";
 
-type NavKey = "overview" | "inbox" | "runs" | "wiki" | "memory" | "repos" | "agents" | "settings";
+type NavKey = "overview" | "inbox" | "runs" | "wiki" | "memory" | "repos" | "agents" | "team" | "settings";
 
 interface NavItem {
   key: NavKey;
@@ -70,6 +73,7 @@ const NAV: NavItem[] = [
   { key: "memory", path: "/memory", label: "Memory", section: "Intelligence", icon: Brain, page: () => <MemoryPage /> },
   { key: "repos", path: "/repos", label: "Repositories", section: "Platform", icon: GitFork, page: () => <ReposPage /> },
   { key: "agents", path: "/agents", label: "Agents", section: "Platform", icon: Robot, page: () => <AgentsPage /> },
+  { key: "team", path: "/team", label: "Team & access", section: "Platform", icon: Users, page: () => <TeamPage /> },
   { key: "settings", path: "/settings", label: "Settings", section: "Platform", icon: Gear, page: () => <SettingsPage /> },
 ];
 
@@ -363,8 +367,10 @@ function Shell({ me }: { me: Me }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [theme, setTheme] = useTheme();
-  const active = NAV.find((n) => n.path === path) ?? NAV[0];
   const isCallback = path === "/github-app/callback";
+  const isPrDetail = /^\/pulls\/[^/]+\/[^/]+\/\d+$/.test(path);
+  const inboxItem = NAV.find((n) => n.key === "inbox")!;
+  const active = isPrDetail ? inboxItem : (NAV.find((n) => n.path === path) ?? NAV[0]);
 
   // Lightweight background telemetry for sidebar badges + command palette repos
   const summary = useQuery(async () => {
@@ -527,7 +533,7 @@ function Shell({ me }: { me: Me }) {
             <span className="hidden text-muted-foreground sm:inline">{isCallback ? "Platform" : active.section}</span>
             <CaretRight className="hidden size-3.5 text-muted-foreground/60 sm:inline" />
             <span className="truncate font-semibold tracking-tight text-foreground">
-              {isCallback ? "GitHub App Setup" : active.label}
+              {isCallback ? "GitHub App Setup" : isPrDetail ? "Pull request" : active.label}
             </span>
           </div>
 
@@ -569,7 +575,7 @@ function Shell({ me }: { me: Me }) {
         </header>
 
         <main className="min-w-0 flex-1">
-          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : active.page()}</div>
+          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
         </main>
       </div>
 

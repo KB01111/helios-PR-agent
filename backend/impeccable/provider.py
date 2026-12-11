@@ -54,6 +54,11 @@ def auto_scan_provider(agent_config: dict[str, Any], settings: ImpeccableSetting
         return "vercel_sandbox"
     if choice == "box":
         return "upstash_box"
+    if choice == "codesandbox":
+        # The scan runner has no CodeSandbox exec runtime (SDK-only commands);
+        # SandboxRouter maps this to "local", and run_impeccable_review also
+        # downgrades unknown scan providers to "local".
+        return "codesandbox"
     if choice == "local":
         return "local"
     mode = str(agent_config.get("runtime_mode") or "review_only").lower()
