@@ -312,7 +312,7 @@ export default function SettingsPage() {
                 });
               }}
             >
-              <Field label="Default sandbox provider" hint="Auto preserves each agent's runtime-mode routing (ephemeral → Vercel Sandbox, interactive → Upstash Box). Choosing a provider overrides the ephemeral choice.">
+              <Field label="Default sandbox provider" hint="Auto preserves each agent's runtime-mode routing (ephemeral → Vercel Sandbox, interactive → Upstash Box); if Vercel has no token but CodeSandbox does, ephemeral runs use CodeSandbox. Choosing a provider overrides the ephemeral choice.">
                 <div className="flex gap-2">
                   <Select value={sandboxProvider} onChange={(e) => setSandboxProviderDraft(e.target.value)} className="flex-1">
                     <option value="auto">Auto</option>

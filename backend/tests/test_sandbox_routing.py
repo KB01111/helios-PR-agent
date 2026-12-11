@@ -72,6 +72,23 @@ def test_unset_preference_preserves_vercel_path(providers):
     assert result["provider"] == "vercel_sandbox"
 
 
+def test_auto_uses_codesandbox_when_vercel_unconfigured(monkeypatch, providers):
+    monkeypatch.delenv("VERCEL_TOKEN", raising=False)
+    monkeypatch.delenv("VERCEL_API_TOKEN", raising=False)
+    monkeypatch.setenv("CODESANDBOX_API_TOKEN", "csb-token")
+    result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
+    assert providers == ["codesandbox"]
+    assert result["provider"] == "codesandbox"
+
+
+def test_auto_prefers_vercel_when_both_configured(monkeypatch, providers):
+    monkeypatch.setenv("VERCEL_TOKEN", "vercel-token")
+    monkeypatch.setenv("CODESANDBOX_API_TOKEN", "csb-token")
+    result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
+    assert providers == ["vercel_sandbox"]
+    assert result["provider"] == "vercel_sandbox"
+
+
 def test_auto_preference_preserves_vercel_path(monkeypatch, providers):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "auto")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))

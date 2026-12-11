@@ -43,6 +43,17 @@ def _provider_preference() -> str | None:
     return _PREFERENCE_ALIASES.get(raw)
 
 
+def _provider_configured(provider: str) -> bool:
+    """True when ``provider`` has credentials configured (token presence only)."""
+    if provider == "vercel_sandbox":
+        return bool((os.environ.get("VERCEL_TOKEN") or os.environ.get("VERCEL_API_TOKEN") or "").strip())
+    if provider == "codesandbox":
+        return bool((os.environ.get("CODESANDBOX_API_TOKEN") or os.environ.get("CODESANDBOX_TOKEN") or "").strip())
+    if provider == "upstash_box":
+        return bool((os.environ.get("UPSTASH_BOX_API_KEY") or "").strip())
+    return provider == "review_only"
+
+
 def _month_key(provider: str) -> str:
     ym = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
     return f"quota:{provider}:{ym}"
@@ -261,6 +272,27 @@ class SandboxRouter:
                     f"(box {box_usage:.0f}/{self.limit}, vercel {vercel_usage:.0f}/{self.limit}, "
                     f"codesandbox {codesandbox_usage:.0f}/{self.limit})."
                 )
+        elif (
+            requested == "vercel_sandbox"
+            and preference is None
+            and not _provider_configured("vercel_sandbox")
+            and _provider_configured("codesandbox")
+        ):
+            # Auto routing with only CodeSandbox configured: use it instead of
+            # dispatching to an unconfigured Vercel (which would silently
+            # review-fallback inside the provider). Quota still applies.
+            if codesandbox_usage < self.failover_cutoff:
+                provider = "codesandbox"
+                logs.append(
+                    f"router: mode={mode} -> vercel_sandbox has no token; using configured "
+                    f"codesandbox (codesandbox {codesandbox_usage:.0f}/{self.limit})."
+                )
+            elif box_usage < self.failover_cutoff:
+                provider = "upstash_box"
+                logs.append("router: codesandbox quota >= 90% -> failover to upstash_box.")
+            else:
+                provider = "review_only"
+                logs.append("router: codesandbox quota >= 90% and box unavailable -> fallback review_only (0 CPU).")
         elif requested == "upstash_box" and box_usage >= self.failover_cutoff:
             if vercel_usage < self.failover_cutoff:
                 provider = "vercel_sandbox"
