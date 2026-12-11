@@ -46,7 +46,7 @@ Design runs additionally return `design_review`, `design_coverage`,
 ## Env vars
 
 - `GITHUB_TOKEN` — diff fetch + comment post (review path).
-- `LLM_PROVIDER` (`openrouter` default, `commandcode`, `opencode_go`) and
+- `LLM_PROVIDER` (`openrouter` default, `commandcode`, `opencode_go`, `opencode_zen`) and
   `LLM_MODEL` — review generation. `LLM_MODEL` blank uses the provider default.
 - `OPENROUTER_API_KEY`, or `COMMANDCODE_API_KEY` (`CMD_API_KEY`), or
   `OPENCODE_GO_API_KEY` (`OPENCODE_API_KEY`) — key for the selected provider.
