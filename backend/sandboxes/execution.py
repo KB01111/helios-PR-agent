@@ -126,10 +126,20 @@ class ExecutionCapabilities:
         return flags
 
     def supports(self, capability: Capability | str) -> bool:
-        try:
-            cap = Capability(str(capability))
-        except ValueError:
-            return False
+        if isinstance(capability, Capability):
+            cap = capability
+        else:
+            # Unwrap Enum members / "Capability.X" spellings defensively.
+            raw = capability.value if isinstance(capability, Enum) else str(capability)
+            if raw.startswith("Capability."):
+                raw = raw.split(".", 1)[1]
+            try:
+                cap = Capability(str(raw).strip().lower())
+            except ValueError:
+                try:
+                    cap = Capability[str(raw).strip().upper()]
+                except KeyError:
+                    return False
         return cap in self.capability_flags()
 
 
@@ -268,8 +278,10 @@ def execution_gate_satisfied(result: Any) -> bool:
 
     False for ``provider == "review_only"``, for ``UNAVAILABLE`` / ``TIMED_OUT``
     (and any other non-SUCCEEDED status), and for any non-zero/missing exit
-    code. Accepts an ``ExecutionResult``, a plain dict, or any object with the
-    same attributes.
+    code (a ``bool`` exit code never passes). Evidence must also bind to a
+    materialised revision: a missing/empty ``code_sha_or_candidate_hash``
+    never passes. Accepts an ``ExecutionResult``, a plain dict, or any object
+    with the same attributes.
     """
     if result is None:
         return False
@@ -281,7 +293,15 @@ def execution_gate_satisfied(result: Any) -> bool:
         status = _result_field(result, "status")
     if status is None or _coerce_execution_status(status) is not ExecutionStatus.SUCCEEDED:
         return False
-    return _result_field(result, "exit_code") == 0
+    exit_code = _result_field(result, "exit_code")
+    if type(exit_code) is not int or exit_code != 0:  # rejects bool (False == 0)
+        return False
+    sha = _result_field(result, "code_sha_or_candidate_hash")
+    if sha is None:
+        sha = _result_field(result, "sha")
+    if not str(sha or "").strip():
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +530,8 @@ class LocalExecutionBackend:
         self._workspace_path: Path | None = None
         self._workspace_id: str = ""
         self._code_sha_or_candidate_hash: str = ""
+        self._requested_ref: str = ""
+        self._checkout_root: Path | None = None
         self._artifacts: list[str] = []
         self._snapshot_path: Path | None = None
         self._snapshot_ref: str = ""
@@ -549,7 +571,25 @@ class LocalExecutionBackend:
         return self._workspace_path
 
     def _resolve_inside(self, path: str | os.PathLike[str], *, must_exist_file: bool = False) -> Path:
+        # Cross-platform traversal guard BEFORE Path resolution: on Linux a
+        # backslash is a literal filename char, so "..\\secret.txt" would
+        # otherwise resolve *inside* the workspace. Splitting on [/\\]+
+        # catches ".." segments with either separator on every platform;
+        # a windows-drive absolute path is rejected on every platform too.
+        raw = str(path)
         root = self._require_workspace().resolve()
+        if re.match(r"^[A-Za-z]:[\\/]", raw):
+            # Windows-drive absolute: on Windows fall through only when it
+            # natively resolves inside this workspace (e.g. an explicit cwd
+            # handed back by apply_patch); on any other platform reject.
+            if os.name != "nt":
+                raise PathTraversalError(f"path {raw!r} escapes the workspace")
+            try:
+                Path(raw).resolve().relative_to(root)
+            except ValueError:
+                raise PathTraversalError(f"path {raw!r} escapes the workspace") from None
+        if ".." in re.split(r"[/\\]+", raw) or "..\\" in raw:
+            raise PathTraversalError(f"path {raw!r} escapes the workspace")
         candidate = Path(path)
         resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
         try:
@@ -567,6 +607,22 @@ class LocalExecutionBackend:
         checkout = root / "checkout"
         if (checkout / ".git").exists():
             return checkout
+        return None
+
+    def _default_cwd(self) -> Path:
+        """Materialised checkout root when known, else the workspace root."""
+        workspace = self._require_workspace()
+        if self._checkout_root is not None and self._checkout_root.is_dir():
+            return self._checkout_root
+        inferred = self._infer_checkout_root()
+        return inferred if inferred is not None else workspace
+
+    def _infer_checkout_root(self) -> Path | None:
+        workspace = self._require_workspace()
+        if (workspace / "checkout" / ".git").exists():
+            return workspace / "checkout"
+        if (workspace / ".git").exists():
+            return workspace
         return None
 
     def _result(
@@ -632,6 +688,16 @@ class LocalExecutionBackend:
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=max(0.001, float(timeout_s)))
             return proc.returncode, out or b"", err or b"", time.monotonic() - started, False
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+            except ProcessLookupError:  # pragma: no cover - already dead
+                pass
+            try:
+                await asyncio.wait_for(asyncio.shield(proc.communicate()), timeout=5.0)
+            except Exception:  # pragma: no cover - stuck child / second cancel
+                pass
+            raise
         except asyncio.TimeoutError:
             try:
                 proc.kill()
@@ -657,6 +723,8 @@ class LocalExecutionBackend:
         self._workspace_id = workspace.name
         self._artifacts = []
         self._code_sha_or_candidate_hash = ""
+        self._requested_ref = ""
+        self._checkout_root = None
         return self._workspace_id
 
     async def checkout_snapshot(
@@ -675,8 +743,10 @@ class LocalExecutionBackend:
         - Any other value must pass ``safety.safe_git_ref`` or
           ``safety.safe_repo``; no clone is attempted (writing a marker file
           recording the requested ref is all a local temp dir can honestly
-          do) and the recorded revision is the ref itself when it looks like a
-          SHA, else its sha256.
+          do). A marker checkout materialises nothing, so it does NOT set
+          ``_code_sha_or_candidate_hash`` (left ``""``; the requested ref is
+          kept in ``_requested_ref``) and therefore can never pass
+          ``execution_gate_satisfied``.
         """
         workspace = self._require_workspace() if self._workspace_path else None
         if workspace is None:
@@ -694,37 +764,63 @@ class LocalExecutionBackend:
             src = str(Path(str(local_source)).expanduser().resolve())
             dest = workspace if not any(workspace.iterdir()) else workspace / "checkout"
             git_exe = shutil.which("git") or "git"
+            self._requested_ref = raw if raw and not Path(raw).expanduser().is_dir() else ""
             argv = [git_exe, "clone", "--depth", "1", "--", src, str(dest)]
-            _, _out, err, _dur, timed_out = await self._exec_argv(
+            clone_code, _out, err, _dur, timed_out = await self._exec_argv(
                 argv, cwd=workspace, timeout_s=120.0
             )
+            # Check the exit code BEFORE any HEAD read/record: a stale .git
+            # left in dest by an earlier clone must never be trusted.
             if timed_out:
                 raise RuntimeError("git clone of local source timed out")
+            if clone_code != 0:
+                detail = err.decode("utf-8", "replace").strip()[:300]
+                raise RuntimeError(f"git clone of local source failed: {detail or 'not a git repository'}")
             if not (dest / ".git").exists():
                 detail = err.decode("utf-8", "replace").strip()[:300]
                 raise RuntimeError(f"git clone of local source failed: {detail or 'not a git repository'}")
-            # Head of the clone is the materialised revision.
-            head_argv = [git_exe, "rev-parse", "HEAD"]
-            code, out, _err, _d, _t = await self._exec_argv(head_argv, cwd=dest, timeout_s=30.0)
-            self._code_sha_or_candidate_hash = (
-                out.decode("utf-8", "replace").strip() if code == 0 else ""
-            )
-            _also = raw if raw and not Path(raw).expanduser().is_dir() else ""
+
+            async def _head() -> tuple[int, str, bool]:
+                c, o, _e, _d, t = await self._exec_argv(
+                    [git_exe, "rev-parse", "HEAD"], cwd=dest, timeout_s=30.0
+                )
+                return c, o.decode("utf-8", "replace").strip(), t
+
+            head_code, head, head_timed_out = await _head()
+            if head_timed_out or head_code != 0 or not head:
+                raise RuntimeError("git clone succeeded but HEAD could not be resolved")
+            materialised = head
+            _also = self._requested_ref
             if _also:
                 try:
                     safe_git_ref(_also)
                 except UnsafeSandboxInput:
                     safe_repo(_also)  # raises UnsafeSandboxInput if unsafe too
-                # A cloned tree is already at its default branch; only claim
-                # a different ref if git can actually check it out.
-                code2, _o, _e, _d2, _t2 = await self._exec_argv(
+                # A cloned tree is already at its default branch; only move
+                # to a different ref if git can actually check it out, and
+                # record the ref only after that checkout succeeds (and
+                # HEAD is re-verified). On any failure raise honestly and
+                # leave _code_sha_or_candidate_hash untouched.
+                code2, _o, _e, _d2, t2 = await self._exec_argv(
                     [git_exe, "rev-parse", "--verify", "--quiet", f"{_also}^{{commit}}"],
                     cwd=dest, timeout_s=30.0,
                 )
-                if code2 == 0:
-                    await self._exec_argv([git_exe, "checkout", "--quiet", _also], cwd=dest, timeout_s=60.0)
-                    self._code_sha_or_candidate_hash = _also
-            return self._code_sha_or_candidate_hash or src
+                if t2 or code2 != 0:
+                    raise RuntimeError(f"requested ref {_also!r} not present in local clone")
+                co_code, _co, co_err, _cd, co_timed_out = await self._exec_argv(
+                    [git_exe, "checkout", "--quiet", _also], cwd=dest, timeout_s=60.0
+                )
+                if co_timed_out or co_code != 0:
+                    detail = co_err.decode("utf-8", "replace").strip()[:300]
+                    raise RuntimeError(f"git checkout of {_also!r} failed: {detail or 'checkout failed'}")
+                head_code, head, head_timed_out = await _head()
+                if head_timed_out or head_code != 0 or not head:
+                    raise RuntimeError(f"git checkout of {_also!r} succeeded but HEAD could not be resolved")
+                materialised = head
+            # Only now — clone + any checkout verified — attribute the SHA.
+            self._code_sha_or_candidate_hash = materialised
+            self._checkout_root = dest
+            return self._code_sha_or_candidate_hash
 
         # Marker path: validate, never interpolate into a shell, never clone remote.
         ref = raw
@@ -737,17 +833,23 @@ class LocalExecutionBackend:
             ref = "empty"
         is_hex_sha = bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", ref))
         revision = ref if is_hex_sha else hashlib.sha256(ref.encode("utf-8")).hexdigest()
-        self._code_sha_or_candidate_hash = revision
+        # Marker-only: nothing was materialised, so never attribute the
+        # requested ref as the code sha. Keep it in a separate attr; the
+        # marker file records it for diagnostics only.
+        self._requested_ref = ref
+        self._code_sha_or_candidate_hash = ""
+        self._checkout_root = None
         marker = {
             "ref": ref,
             "revision": revision,
             "mode": "marker",
+            "materialised": False,
             "note": "local backend records the requested ref; no remote clone performed",
         }
         (workspace / ".execution_checkout.json").write_text(
             json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        return revision
+        return ""
 
     async def prepare_environment(self, *_args: Any, **_kwargs: Any) -> str:
         """Locally a no-op beyond ensuring the workspace/artifacts dir exist.
@@ -775,7 +877,10 @@ class LocalExecutionBackend:
         """
         argv = _normalise_command(cmd)
         workspace = self._require_workspace()
-        workdir = workspace if cwd is None else self._resolve_inside(cwd)
+        # Default cwd is the materialised checkout root (checkout/ subdir
+        # when the clone landed there); an explicit cwd is honoured but
+        # still validated inside the workspace.
+        workdir = self._default_cwd() if cwd is None else self._resolve_inside(cwd)
         if not workdir.is_dir():
             raise FileNotFoundError(f"working directory does not exist: {cwd}")
 
@@ -882,9 +987,25 @@ class LocalExecutionBackend:
         return list(self._artifacts)
 
     # -- snapshot / pause / destroy (local honesty) ------------------------
+    _SNAPSHOT_META_NAME = ".helios-meta.json"
+
+    @staticmethod
+    def _rmtree_writable(path: Path) -> None:
+        """rmtree that first makes read-only git objects writable (Windows)."""
+        if not path.exists():
+            return
+        for candidate in [path, *path.rglob("*")]:
+            try:
+                candidate.chmod(0o700)
+            except OSError:  # pragma: no cover - best effort
+                pass
+        shutil.rmtree(path, ignore_errors=True)
+
     def _manifest_hash(self, root: Path) -> str:
         digest = hashlib.sha256()
         for path in sorted(p for p in root.rglob("*") if p.is_file()):
+            if path.parent == root and path.name == self._SNAPSHOT_META_NAME:
+                continue  # snapshot-internal sidecar, not workspace content
             rel = path.relative_to(root).as_posix()
             digest.update(rel.encode("utf-8"))
             digest.update(b"\0")
@@ -896,13 +1017,28 @@ class LocalExecutionBackend:
         return digest.hexdigest()
 
     async def snapshot_workspace(self, *_args: Any, **_kwargs: Any) -> str:
-        """Copy-based snapshot: sibling temp copy + manifest hash reference."""
+        """Copy-based snapshot: sibling temp copy + manifest hash reference.
+
+        The copy is taken first and the returned/stored hash is over the
+        *copy* (not the still-mutable live workspace). The current code sha
+        rides along in a ``.helios-meta.json`` sidecar in the snapshot copy
+        root so restore can re-bind the revision even from another backend
+        instance; a superseded snapshot dir is removed once the new one
+        is safely in place.
+        """
         workspace = self._require_workspace()
-        manifest = await asyncio.to_thread(self._manifest_hash, workspace)
         snapshot_dir = Path(tempfile.mkdtemp(prefix=f"{workspace.name}-snapshot-"))
         await asyncio.to_thread(shutil.copytree, workspace, snapshot_dir, dirs_exist_ok=True)
+        meta = {"code_sha_or_candidate_hash": self._code_sha_or_candidate_hash}
+        (snapshot_dir / self._SNAPSHOT_META_NAME).write_text(
+            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        manifest = await asyncio.to_thread(self._manifest_hash, snapshot_dir)
+        previous = self._snapshot_path
         self._snapshot_path = snapshot_dir
         self._snapshot_ref = manifest
+        if previous is not None and previous != snapshot_dir and previous.exists():
+            await asyncio.to_thread(self._rmtree_writable, previous)
         return manifest
 
     async def restore_workspace(self, snapshot_ref: str | None = None, *_args: Any, **_kwargs: Any) -> str:
@@ -914,15 +1050,35 @@ class LocalExecutionBackend:
         if snapshot_ref and str(snapshot_ref) != self._snapshot_ref:
             raise RuntimeError("unknown snapshot_ref for this local workspace")
 
+        snapshot_path = self._snapshot_path
+
         def _restore() -> None:
             for child in list(workspace.iterdir()):
                 if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
+                    self._rmtree_writable(child)
                 else:
+                    try:
+                        child.chmod(0o700)
+                    except OSError:  # pragma: no cover - best effort
+                        pass
                     child.unlink(missing_ok=True)
-            shutil.copytree(self._snapshot_path, workspace, dirs_exist_ok=True)
+            shutil.copytree(snapshot_path, workspace, dirs_exist_ok=True)
+            # The sidecar is snapshot-internal; don't leave it in the tree.
+            (workspace / self._SNAPSHOT_META_NAME).unlink(missing_ok=True)
 
         await asyncio.to_thread(_restore)
+        # Only after a successful copy: re-bind the revision recorded in the
+        # snapshot sidecar ("" when the snapshot predates the sidecar).
+        restored_sha = ""
+        meta_path = snapshot_path / self._SNAPSHOT_META_NAME
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                restored_sha = str(meta.get("code_sha_or_candidate_hash") or "")
+            except (OSError, ValueError):
+                restored_sha = ""
+        self._code_sha_or_candidate_hash = restored_sha
+        self._checkout_root = self._infer_checkout_root()
         return self._snapshot_ref
 
     async def pause_workspace(self, *_args: Any, **_kwargs: Any) -> bool:
@@ -937,17 +1093,17 @@ class LocalExecutionBackend:
         """Remove the workspace (and any local snapshot copy). Idempotent."""
         removed = False
         if self._workspace_path is not None:
-            await asyncio.to_thread(
-                shutil.rmtree, self._workspace_path, ignore_errors=True
-            )
+            await asyncio.to_thread(self._rmtree_writable, self._workspace_path)
             removed = not self._workspace_path.exists()
             if self._snapshot_path is not None:
-                await asyncio.to_thread(shutil.rmtree, self._snapshot_path, ignore_errors=True)
+                await asyncio.to_thread(self._rmtree_writable, self._snapshot_path)
         self._workspace_path = None
         self._workspace_id = ""
         self._artifacts = []
         self._snapshot_path = None
         self._snapshot_ref = ""
+        self._checkout_root = None
+        self._requested_ref = ""
         return removed
 
 

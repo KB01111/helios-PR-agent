@@ -97,6 +97,7 @@ class RepairLoop:
         self._head_sha: str | None = None
         self._current_head: str | None = None
         self._attempts: list[RepairOutcome] = []
+        self._last_completed_outcome: RepairOutcome | None = None
 
     # -- introspection ------------------------------------------------------
     @property
@@ -122,6 +123,12 @@ class RepairLoop:
     @property
     def current_head(self) -> str | None:
         return self._current_head
+
+    @property
+    def last_completed_outcome(self) -> RepairOutcome | None:
+        """Last non-pending outcome; pending iterations never become the
+        repeated-failure comparison baseline."""
+        return self._last_completed_outcome
 
     # -- lifecycle ----------------------------------------------------------
     def start(self, head_sha: str) -> RepairLoopState:
@@ -168,12 +175,16 @@ class RepairLoop:
         if not self._started:
             raise ValueError("repair loop not started; call start(head_sha) first")
 
-        previous = self._attempts[-1] if self._attempts else None
+        # Repeated-failure baseline: previous COMPLETED (non-pending)
+        # iteration only — a pending outcome must not become the baseline.
+        previous = self._last_completed_outcome
         self._attempts.append(outcome)
 
         iteration = int(outcome.iteration)
         nxt = iteration + 1
         ci_state = str(outcome.ci_state or "").strip().lower()
+        if ci_state != "pending":
+            self._last_completed_outcome = outcome
 
         # 1. Human escalation beats everything.
         if outcome.human_required:

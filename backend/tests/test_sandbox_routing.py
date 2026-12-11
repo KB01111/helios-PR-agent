@@ -183,3 +183,22 @@ def test_impeccable_codesandbox_choice_falls_back_to_local(monkeypatch):
     ))
     assert calls == ["local"]
     assert any("codesandbox" in line and "local" in line for line in result["logs"])
+
+
+def test_auto_uses_codesandbox_with_only_csb_api_key(monkeypatch, providers):
+    from sandboxes.router import _provider_configured
+
+    # Only CSB_API_KEY configured (no CODESANDBOX_* token, no Vercel/box):
+    # codesandbox must be recognized as configured so the auto chain can
+    # route ephemeral runs to it instead of an unconfigured Vercel.
+    for name in (
+        "VERCEL_TOKEN", "VERCEL_API_TOKEN", "CODESANDBOX_API_TOKEN",
+        "CODESANDBOX_TOKEN", "UPSTASH_BOX_API_KEY", "SANDBOX_DEFAULT_PROVIDER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CSB_API_KEY", "csb-only-token")
+    assert _provider_configured("codesandbox") is True
+    assert _provider_configured("vercel_sandbox") is False
+    result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
+    assert providers == ["codesandbox"]
+    assert result["provider"] == "codesandbox"

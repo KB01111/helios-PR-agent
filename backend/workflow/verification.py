@@ -14,6 +14,7 @@ Three concerns, all deterministic:
 
 from __future__ import annotations
 
+import math
 import statistics
 from enum import Enum
 from typing import Any
@@ -83,6 +84,10 @@ def classify_test_outcome(history: list[dict[str, Any]]) -> TestOutcomeClass:
     has_pass = "pass" in real
     has_fail = "fail" in real
     has_timeout = "timeout" in real
+    if "unknown" in kinds and not (has_fail and not has_pass and not has_timeout):
+        # Unknown outcomes are never discarded before a pass: pass+unknown
+        # (and any unknown mix without a deterministic failure) is UNKNOWN.
+        return TestOutcomeClass.UNKNOWN
     if has_timeout and has_pass:
         return TestOutcomeClass.LIKELY_FLAKY
     if has_timeout:
@@ -217,6 +222,7 @@ class PerfComparison(BaseModel):
     variance: dict[str, float] = Field(default_factory=dict)
     sample_counts: dict[str, int] = Field(default_factory=dict)
     verdict: str = "not_measured"  # improved | regressed | inconclusive | not_measured
+    rationale: str = ""
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -231,17 +237,23 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     return float(sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac)
 
 
+def _float_list(vals: Any) -> list[float]:
+    out: list[float] = []
+    for v in vals or []:
+        try:
+            out.append(float(v))
+        except OverflowError:
+            out.append(math.inf)  # huge int: treat as non-finite, never crash
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def _as_samples(value: Any) -> list[float]:
     if isinstance(value, PerfSamples):
-        return [float(v) for v in value.baseline_ms]  # replaced by caller for candidate side
+        return _float_list(value.baseline_ms)  # replaced by caller for candidate side
     if isinstance(value, (list, tuple)):
-        out: list[float] = []
-        for v in value:
-            try:
-                out.append(float(v))
-            except (TypeError, ValueError):
-                continue
-        return out
+        return _float_list(value)
     return []
 
 
@@ -268,20 +280,27 @@ def compare_perf(
         base_vals = _as_samples(baseline.get("baseline_ms") or [])
         cand_vals = _as_samples(baseline.get("candidate_ms") or [])
     elif isinstance(baseline, PerfSamples) and isinstance(candidate, PerfSamples):
-        base_vals = [float(v) for v in baseline.baseline_ms]
-        cand_vals = [float(v) for v in candidate.candidate_ms]
+        base_vals = _float_list(baseline.baseline_ms)
+        cand_vals = _float_list(candidate.candidate_ms)
     elif isinstance(baseline, PerfSamples) and candidate is not None and not isinstance(candidate, PerfSamples):
-        base_vals = [float(v) for v in baseline.baseline_ms]
+        base_vals = _float_list(baseline.baseline_ms)
         cand_vals = _as_samples(candidate)
     elif isinstance(candidate, PerfSamples):
         base_vals = _as_samples(baseline)
-        cand_vals = [float(v) for v in candidate.candidate_ms]
+        cand_vals = _float_list(candidate.candidate_ms)
     else:
         base_vals = _as_samples(baseline)
         cand_vals = _as_samples(candidate)
     base_vals = base_vals[drop:]
     cand_vals = cand_vals[drop:]
     counts = {"baseline": len(base_vals), "candidate": len(cand_vals)}
+    if any(not math.isfinite(v) for v in base_vals + cand_vals):
+        # Non-finite samples would poison median/IQR with NaN: refuse to claim.
+        return PerfComparison(
+            sample_counts=counts,
+            verdict="inconclusive",
+            rationale="non-finite samples present",
+        )
 
     def _stats(vals: list[float]) -> dict[str, float]:
         if not vals:

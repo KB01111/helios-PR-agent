@@ -11,10 +11,13 @@ only imported lazily when no backend is supplied.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
+import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
@@ -49,6 +52,9 @@ __all__ = [
 
 LEDGER_CAP = 500
 MANIFEST_TTL_S = 14 * 24 * 3600
+# Finding 12: dedupe markers and the ledger list share one TTL constant so
+# a marker can never expire before the list it guards (and vice versa).
+LEDGER_TTL_S = MANIFEST_TTL_S
 PAYLOAD_STRING_CAP = 2000
 
 # ---------------------------------------------------------------------------
@@ -224,19 +230,35 @@ class InMemoryLedgerBackend:
     def __init__(self) -> None:
         self._kv: dict[str, str] = {}
         self._lists: dict[str, list] = {}
+        # Finding 9: locks make nx_set / push atomic wrt seq allocation.
+        self._lock = threading.RLock()
+        self._key_locks: dict[str, threading.RLock] = {}
+
+    @contextmanager
+    def lock(self, key: str):
+        with self._lock:
+            lk = self._key_locks.setdefault(key, threading.RLock())
+        lk.acquire()
+        try:
+            yield True
+        finally:
+            lk.release()
 
     # kv surface
     def nx_set(self, key: str, val: str, ttl: int | None = None) -> bool:
-        if key in self._kv:
-            return False
-        self._kv[key] = val
-        return True
+        with self._lock:
+            if key in self._kv:
+                return False
+            self._kv[key] = val
+            return True
 
     def set(self, key: str, val: str, ttl: int | None = None) -> None:
-        self._kv[key] = val
+        with self._lock:
+            self._kv[key] = val
 
     def get(self, key: str) -> str | None:
-        return self._kv.get(key)
+        with self._lock:
+            return self._kv.get(key)
 
     # aliases matching store.py names
     def rset(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
@@ -257,16 +279,19 @@ class InMemoryLedgerBackend:
 
     # list surface (chronological; RPUSH semantics)
     def rpush_json_capped(self, key: str, obj: object, cap: int, ex: int | None = None) -> int:
-        items = self._lists.setdefault(key, [])
-        items.append(obj)
-        if cap and len(items) > cap:
-            del items[: len(items) - cap]
-        return len(items)
+        with self._lock:  # finding 9: atomic wrt Ledger seq allocation
+            items = self._lists.setdefault(key, [])
+            items.append(copy.deepcopy(obj))  # finding 8: detached on write
+            if cap and len(items) > cap:
+                del items[: len(items) - cap]
+            return len(items)
 
     def lrange_json(self, key: str, start: int = 0, stop: int = -1) -> list:
-        items = self._lists.get(key, [])
-        end = None if stop == -1 else stop + 1
-        return list(items[start:end])
+        with self._lock:
+            items = self._lists.get(key, [])
+            end = None if stop == -1 else stop + 1
+            # Finding 8: detached copies so caller mutation cannot corrupt.
+            return copy.deepcopy(list(items[start:end]))
 
     def lrange(self, key: str, start: int = 0, stop: int = -1) -> list[str]:
         return [json.dumps(v, separators=(",", ":")) if not isinstance(v, str) else v
@@ -277,11 +302,12 @@ class InMemoryLedgerBackend:
         return list(reversed(self.lrange_json(key, start, stop)))
 
     def rlpush_json_capped(self, key: str, obj: object, cap: int, ex: int | None = None) -> int:
-        items = self._lists.setdefault(key, [])
-        items.insert(0, obj)
-        if cap and len(items) > cap:
-            del items[cap:]
-        return len(items)
+        with self._lock:
+            items = self._lists.setdefault(key, [])
+            items.insert(0, copy.deepcopy(obj))
+            if cap and len(items) > cap:
+                del items[cap:]
+            return len(items)
 
 
 class StoreAdapter:
@@ -291,6 +317,29 @@ class StoreAdapter:
         if store_module is None:
             import store as store_module  # lazy: keep module importable sans store
         self._store = store_module
+        self._local_locks: dict[str, threading.RLock] = {}
+        self._locks_guard = threading.RLock()
+
+    @contextmanager
+    def lock(self, key: str):
+        """Finding 9: delegate to store key_lock/lock when exposed, else
+        fall back to a per-key thread lock (single-process correctness)."""
+        for name in ("key_lock", "lock"):
+            fn = getattr(self._store, name, None)
+            if callable(fn):
+                try:
+                    with fn(key) as token:
+                        yield token
+                    return
+                except TypeError:
+                    break
+        with self._locks_guard:
+            lk = self._local_locks.setdefault(key, threading.RLock())
+        lk.acquire()
+        try:
+            yield True
+        finally:
+            lk.release()
 
     def nx_set(self, key: str, val: str, ttl: int | None = None) -> bool:
         return bool(self._store.rset(key, val, ex=ttl, nx=True))
@@ -354,16 +403,58 @@ def _backend_set(backend: Any, key: str, val: str, ttl: int | None) -> None:
         raise TypeError("backend provides no set/rset")
 
 
-def _backend_push(backend: Any, key: str, obj: dict, cap: int) -> bool:
-    """Push one JSON event. Returns True if stored newest-first (LPUSH)."""
+def _backend_lock(backend: Any, key: str):
+    """Finding 9: backend lock context manager if one is exposed, else none.
+    Guarded with try so lock-less backends keep working unlocked."""
+    try:
+        for name in ("lock", "key_lock"):
+            fn = getattr(backend, name, None)
+            if callable(fn):
+                try:
+                    cm = fn(key)
+                except TypeError:
+                    continue
+                if hasattr(cm, "__enter__"):
+                    return cm
+            elif fn is not None and hasattr(fn, "__enter__"):
+                return fn
+    except Exception:
+        pass
+    return nullcontext()
+
+
+def _validate_manifest_generation(event: "LedgerEvent") -> None:
+    """Finding 7: manifest_built generation must be a non-negative int."""
+    if event.kind != "manifest_built":
+        return
+    payload = event.payload or {}
+    for field in ("generation", "head_generation"):
+        if field in payload and payload[field] is not None:
+            gen = payload[field]
+            if isinstance(gen, bool) or not isinstance(gen, int) or gen < 0:
+                raise ValueError(f"manifest_built {field} must be a non-negative int, got {gen!r}")
+
+
+def _backend_push(backend: Any, key: str, obj: dict, cap: int, ex: int | None = LEDGER_TTL_S) -> bool:
+    """Push one JSON event. Returns True if stored newest-first (LPUSH).
+    Finding 12: list TTL == dedupe-marker TTL (same constant)."""
     if hasattr(backend, "rpush_json_capped"):
         try:
-            backend.rpush_json_capped(key, obj, cap)
+            backend.rpush_json_capped(key, obj, cap, ex=ex)
         except TypeError:
-            backend.rpush_json_capped(key, obj, cap, None)
+            try:
+                backend.rpush_json_capped(key, obj, cap, ex)
+            except TypeError:
+                backend.rpush_json_capped(key, obj, cap)
         return False
     if hasattr(backend, "rlpush_json_capped"):
-        backend.rlpush_json_capped(key, obj, cap)
+        try:
+            backend.rlpush_json_capped(key, obj, cap, ex=ex)
+        except TypeError:
+            try:
+                backend.rlpush_json_capped(key, obj, cap, ex)
+            except TypeError:
+                backend.rlpush_json_capped(key, obj, cap)
         return True
     if hasattr(backend, "rpush"):
         backend.rpush(key, json.dumps(obj))
@@ -402,7 +493,7 @@ def _backend_range(backend: Any, key: str, newest_first: bool) -> list[dict]:
     out: list[dict] = []
     for item in raw:
         if isinstance(item, dict):
-            out.append(item)
+            out.append(copy.deepcopy(item))  # finding 8: detached rows
         elif isinstance(item, str):
             try:
                 parsed = json.loads(item)
@@ -448,18 +539,26 @@ class Ledger:
     ) -> tuple[LedgerEvent, bool]:
         """NX-dedupe on ``wfevt:...`` then append. Duplicate event_id returns
         ``(event, False)`` and appends nothing."""
+        _validate_manifest_generation(event)  # finding 7 (before consuming NX marker)
         key = event_key(repo, pr_number, head_sha, event.event_id)
-        if not _backend_nx_set(self.backend, key, "1", MANIFEST_TTL_S):
-            return event, False
-        stored = event.model_copy(deep=True)
-        if stored.seq is None:
-            stored.seq = len(self.events(repo, pr_number, head_sha)) + 1
-        _backend_push(self.backend, state_key(repo, pr_number, head_sha),
-                      stored.model_dump(mode="json"), self.cap)
-        return stored, True
+        lock_key = f"wfledgerlock:{repo}:{pr_number}:{head_sha}"
+        # Finding 9: seq compute + push under the backend lock when available.
+        with _backend_lock(self.backend, lock_key):
+            if not _backend_nx_set(self.backend, key, "1", LEDGER_TTL_S):  # finding 12
+                return event, False
+            stored = event.model_copy(deep=True)
+            if stored.seq is None:
+                stored.seq = len(self.events(repo, pr_number, head_sha)) + 1
+            _backend_push(self.backend, state_key(repo, pr_number, head_sha),
+                          stored.model_dump(mode="json"), self.cap, ex=LEDGER_TTL_S)
+            return stored, True
 
     # -- manifest persistence ---------------------------------------------
     def persist_manifest(self, manifest: ContextManifest) -> str:
+        # Finding 11: reject a manifest mutated after build (hash mismatch).
+        expected = compute_context_hash(manifest)
+        if manifest.context_hash != expected:
+            raise ValueError("manifest context_hash mismatch")
         key = manifest_key(manifest.repo, manifest.pr_number, manifest.head_sha)
         _backend_set(self.backend, key,
                      json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
@@ -483,7 +582,24 @@ class Ledger:
 
     # -- projection ---------------------------------------------------------
     def project(self, repo: str, pr_number: int, head_sha: str) -> "PRState":
-        return _project_events(repo, pr_number, head_sha, self.events(repo, pr_number, head_sha))
+        events = self.events(repo, pr_number, head_sha)
+        # Finding 10 (chosen approach: projector seeding, not a synthetic
+        # checkpoint event): if ledger trimming dropped every
+        # manifest_built event, seed generation/hash from the persisted
+        # manifest (which outlives the capped list) so a fresh projector
+        # still yields them. This avoids idempotency hazards of synthetic
+        # checkpoint events in the dedupe-NX space.
+        seed = None
+        if not any(ev.kind in ("manifest_built", "manifest_checkpoint") for ev in events):
+            try:
+                manifest = self.load_manifest(repo, pr_number, head_sha)
+            except Exception:
+                manifest = None
+            if manifest is not None:
+                seed = {"generation": manifest.head_generation,
+                        "manifest_hash": manifest.context_hash,
+                        "coverage_gaps": list(manifest.coverage_gaps or [])}
+        return _project_events(repo, pr_number, head_sha, events, seed=seed)
 
 
 # Module-level manifest persistence (backend-first, mirrors Ledger methods).
@@ -515,15 +631,24 @@ class PRState(BaseModel):
 
 
 def _project_events(
-    repo: str, pr_number: int, head_sha: str, events: list[LedgerEvent]
+    repo: str, pr_number: int, head_sha: str, events: list[LedgerEvent], seed: dict | None = None
 ) -> PRState:
     """Fold events in seq/append order. Uses recorded payloads only --
-    nothing is recomputed, so replay after restart/compaction is exact."""
+    nothing is recomputed, so replay after restart/compaction is exact.
+    ``seed`` (finding 10) pre-populates generation/hash when trimming
+    dropped manifest_built events; later events still override it."""
     st = PRState(repo=repo, pr_number=int(pr_number), head_sha=head_sha)
+    if seed:
+        if seed.get("generation") is not None:
+            st.generation = int(seed["generation"])
+        if seed.get("manifest_hash"):
+            st.manifest_hash = seed["manifest_hash"]
+        if seed.get("coverage_gaps"):
+            st.coverage_gaps = [str(x) for x in seed["coverage_gaps"]]
     for ev in events:
         p = ev.payload or {}
         kind = ev.kind
-        if kind == "manifest_built":
+        if kind in ("manifest_built", "manifest_checkpoint"):
             st.stage = str(p.get("stage") or "MANIFEST_BUILT")
             st.manifest_hash = p.get("manifest_hash") or p.get("context_hash") or p.get("hash") or st.manifest_hash
             gen = p.get("generation", p.get("head_generation"))

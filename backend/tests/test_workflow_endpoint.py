@@ -50,6 +50,9 @@ def _webhook_client(monkeypatch) -> TestClient:
     monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("GITHUB_APP_WEBHOOK_SECRET", raising=False)
     monkeypatch.setattr(main, "GITHUB_WEBHOOK_SECRET", "")
+    # _get_api_token falls back to the import-time cached token; delenv alone
+    # would leave auth enabled if BACKEND_API_TOKEN was set at import.
+    monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
     return TestClient(main.app)
 
 
@@ -210,3 +213,129 @@ def test_workflow_endpoint_cross_tenant_denied(client):
     created_b = client.post("/agents", headers=b, json={"name": "B agent", "target_repos": ["other/y"]})
     assert created_b.status_code == 200, created_b.text
     assert client.get("/repos/acme/x/pulls/7/workflow", headers=b).status_code == 403
+
+
+def test_workflow_endpoint_stale_report_head_prefers_task_head_and_null_gate(client):
+    _seed_workflow_state(31)
+    store.rset_json(
+        dm.merge_report_key(REPO, 31),
+        {"repo": REPO, "pr_number": 31, "head_sha": "9" * 40, "score": 80, "band": "needs_work",
+         "items": [], "policy_version": "v1", "computed_at": "2026-01-01T00:00:00+00:00"},
+    )
+    resp = client.get("/repos/acme/x/pulls/31/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["head_sha"] == HEAD  # task/pointer head wins over stale report head
+    assert body["gate"] is None  # report is for a different head
+    assert "manifest_built" in [e["kind"] for e in body["events"]]
+
+
+def test_workflow_endpoint_gate_signals_unknown_when_not_exposed(client):
+    _seed_workflow_state(32)
+    resp = client.get("/repos/acme/x/pulls/32/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    gate = resp.json()["gate"]
+    assert gate is not None
+    assert "readiness_signals_unknown" in gate["incomplete"]
+
+
+def test_workflow_endpoint_503_when_storage_read_fails(client, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("storage down")
+
+    monkeypatch.setattr(main.merge_mod, "get_stored_readiness", boom)
+    resp = client.get("/repos/acme/x/pulls/88/workflow", headers=_auth())
+    assert resp.status_code == 503, resp.text
+    assert "storage unavailable" in resp.text
+
+
+def _seeded_with_activity(pr_number: int) -> None:
+    _seed_workflow_state(pr_number)
+    store.rdelete(dm.activity_key(REPO, pr_number))
+
+
+def test_workflow_endpoint_external_providers_human_user_excluded(client):
+    _seeded_with_activity(33)
+    events.record_pr_activity(
+        REPO, 33,
+        {"kind": "review", "author": "coderabbit-fan", "author_type": "User", "is_bot": False,
+         "state": "commented"},
+        dirty=False,
+    )
+    resp = client.get("/repos/acme/x/pulls/33/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["external_providers"] == []
+
+
+def test_workflow_endpoint_external_providers_own_app_excluded(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_APP_SLUG", "helios-test")
+    _seeded_with_activity(34)
+    events.record_pr_activity(
+        REPO, 34,
+        {"kind": "review", "author": "helios-test[bot]", "author_type": "Bot", "is_bot": True,
+         "state": "commented"},
+        dirty=False,
+    )
+    resp = client.get("/repos/acme/x/pulls/34/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["external_providers"] == []
+
+
+def test_workflow_endpoint_external_providers_review_comment_only_in_progress(client):
+    _seeded_with_activity(35)
+    events.record_pr_activity(
+        REPO, 35,
+        {"kind": "review_comment", "author": "coderabbit[bot]", "author_type": "Bot", "is_bot": True,
+         "comment_id": 1, "commit_id": HEAD},
+        dirty=False,
+    )
+    resp = client.get("/repos/acme/x/pulls/35/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "IN_PROGRESS"}]
+
+    # An older full review from the same provider upgrades it to COMPLETED.
+    _seeded_with_activity(36)
+    events.record_pr_activity(
+        REPO, 36,
+        {"kind": "review", "author": "coderabbit[bot]", "author_type": "Bot", "is_bot": True,
+         "state": "commented", "commit_id": HEAD},
+        dirty=False,
+    )
+    events.record_pr_activity(
+        REPO, 36,
+        {"kind": "review_comment", "author": "coderabbit[bot]", "author_type": "Bot", "is_bot": True,
+         "comment_id": 2, "commit_id": HEAD},
+        dirty=False,
+    )
+    resp = client.get("/repos/acme/x/pulls/36/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]
+
+
+def test_shadow_hook_return_to_previous_sha_never_stamps_superseded(monkeypatch):
+    monkeypatch.delenv("HELIOS_WORKFLOW_ENABLED", raising=False)
+    sha_a, sha_b = "1" * 40, "2" * 40
+    taskmaster = TaskMaster(StoreTaskBackend(store))
+    taskmaster.ensure_task(REPO, 21, sha_a)
+    taskmaster.supersede_on_new_head(REPO, 21, sha_b)
+    superseded = taskmaster.get_task(TaskMaster.task_id_for(REPO, 21, sha_a))
+    assert superseded is not None and str(superseded.stage.value) == "SUPERSEDED"  # nosec B101
+
+    main._workflow_shadow_hook(REPO, 21, sha_a, BASE, {})
+
+    ledger = Ledger(StoreAdapter(store))
+    built = [e for e in ledger.events(REPO, 21, sha_a) if e.kind == "manifest_built"]
+    for ev in built:
+        assert ev.payload.get("stage") != "SUPERSEDED"  # nosec B101
+        assert ev.payload.get("generation") != superseded.generation  # nosec B101
+
+
+def test_shadow_hook_out_of_order_redelivery_does_not_supersede_current(monkeypatch):
+    monkeypatch.delenv("HELIOS_WORKFLOW_ENABLED", raising=False)
+    sha_a, sha_b = "1" * 40, "2" * 40
+    main._workflow_shadow_hook(REPO, 22, sha_b, BASE, {"pull_request": {"updated_at": "2026-12-11T17:00:00Z"}})
+    main._workflow_shadow_hook(REPO, 22, sha_a, BASE, {"pull_request": {"updated_at": "2026-12-11T16:00:00Z"}})
+    tm = TaskMaster(StoreTaskBackend(store))
+    current = tm.current_task(REPO, 22)
+    assert current is not None and current.head_sha == sha_b  # nosec B101
+    assert str(current.stage.value) != "SUPERSEDED"  # nosec B101

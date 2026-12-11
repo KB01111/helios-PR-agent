@@ -108,6 +108,15 @@ def _is_safe_repo_path(path: str) -> bool:
     return True
 
 
+def _contains_redacted_marker(value: Any) -> bool:
+    """True when ``value`` carries a redaction placeholder (``[REDACTED``).
+
+    Such text must never be committed: it means a secret was redacted on the
+    way to the model and the placeholder leaked back as committable code.
+    """
+    return isinstance(value, str) and "[REDACTED" in value
+
+
 def apply_line_suggestion(
     content: str,
     start_line: int,
@@ -117,7 +126,7 @@ def apply_line_suggestion(
     """Replace 1-indexed inclusive ``start_line..end_line`` in ``content`` with
     the cleaned ``suggestion_patch``. Returns updated content or ``None`` if out of bounds."""
     cleaned = strip_code_fences(suggestion_patch)
-    if cleaned is None:
+    if cleaned is None or _contains_redacted_marker(cleaned):
         return None
     # Guard against unified-diff-formatted patches (starting with @@ / --- / +++)
     first_line = cleaned.splitlines()[0] if cleaned.splitlines() else ""
@@ -149,6 +158,9 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, in
         old_text = edit.get("old_text")
         new_text = edit.get("new_text")
         if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
+            continue
+        if _contains_redacted_marker(old_text) or _contains_redacted_marker(new_text):
+            log.warning("autofix: skipping generated edit containing a redacted placeholder")
             continue
         count = updated.count(old_text)
         if count != 1:
@@ -280,6 +292,26 @@ def _numbered_context(
     return "\n".join(out)
 
 
+def _omit_redacted_lines(numbered: str) -> str:
+    """Replace lines carrying a ``[REDACTED`` placeholder with an omission note.
+
+    The line-number prefix (``"<n>: "``) is preserved so line references stay
+    usable, but the placeholder itself is removed so the model cannot copy it
+    back as ``old_text``/``new_text``.
+    """
+    out: list[str] = []
+    for line in numbered.splitlines():
+        if "[REDACTED" not in line:
+            out.append(line)
+            continue
+        head, sep, _ = line.partition(": ")
+        if sep and head.isdigit():
+            out.append(f"{head}: [redacted line omitted]")
+        else:
+            out.append("[redacted line omitted]")
+    return "\n".join(out)
+
+
 async def _generate_llm_edits(
     repo: str,
     pr_number: int,
@@ -305,25 +337,39 @@ async def _generate_llm_edits(
 
     # Add line numbers for reference while telling model old_text must be raw verbatim code.
     # Include windows around every finding so high-line findings still get context.
-    numbered = _numbered_context(file_content, findings, head_lines=600 if not findings else 80)
+    # Redact each part individually BEFORE joining (never re-redact the whole
+    # prompt): redacted file lines are then omitted outright and suggestion
+    # blocks carrying a placeholder are dropped, so the model cannot copy
+    # ``[REDACTED]`` back into committable old_text/new_text anchors.
+    numbered = _omit_redacted_lines(
+        redact_text(_numbered_context(file_content, findings, head_lines=600 if not findings else 80))
+    )
     finding_lines: list[str] = []
     for f in findings:
+        patch_block = ""
+        if f.get("suggestion_patch"):
+            patch_text = redact_text(str(f.get("suggestion_patch")))
+            patch_block = (
+                "\n  Suggested patch:\n[suggestion omitted: contained secrets]"
+                if _contains_redacted_marker(patch_text)
+                else f"\n  Suggested patch:\n{patch_text}"
+            )
         finding_lines.append(
             f"- [{f.get('severity', 'major')}/{f.get('category', 'bug')}] "
-            f"lines {f.get('start_line')}-{f.get('end_line')}: {f.get('title')}\n"
-            f"  Detail: {f.get('body', '')}"
-            + (f"\n  Suggested patch:\n{f.get('suggestion_patch')}" if f.get("suggestion_patch") else "")
+            f"lines {f.get('start_line')}-{f.get('end_line')}: {redact_text(str(f.get('title') or ''))}\n"
+            f"  Detail: {redact_text(str(f.get('body', '') or ''))}"
+            + patch_block
         )
-    mem_lines = [f"- {m.get('text', '')}" for m in memories[:6]]
+    mem_lines = [f"- {redact_text(str(m.get('text', '') or ''))}" for m in memories[:6]]
 
     parts = [
-        f"Repository: {repo} (PR #{pr_number})",
-        f"File: {file_path}",
+        redact_text(f"Repository: {repo} (PR #{pr_number})"),
+        redact_text(f"File: {file_path}"),
     ]
     if finding_lines:
         parts.append("Findings to fix:\n" + "\n".join(finding_lines))
     if instruction.strip():
-        parts.append(f"Additional fix instruction:\n{instruction.strip()}")
+        parts.append(f"Additional fix instruction:\n{redact_text(instruction.strip())}")
     if mem_lines:
         parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
     parts.append(f"Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n```\n{numbered}\n```")
@@ -339,10 +385,10 @@ async def _generate_llm_edits(
     }
     messages = [
         {"role": "system", "content": _FIX_SYSTEM_PROMPT},
-        # Redact secrets from file content/finding bodies before they leave
-        # for an external LLM (same choke point discipline as the review
-        # pipeline's call_llm).
-        {"role": "user", "content": redact_text("\n\n".join(parts))},
+        # Each part was redacted individually above (secrets in file content,
+        # finding bodies, instruction and memories) — join without
+        # re-redacting the whole prompt so omitted-line markers survive.
+        {"role": "user", "content": "\n\n".join(parts)},
     ]
 
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)

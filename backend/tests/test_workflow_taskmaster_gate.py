@@ -8,6 +8,11 @@ anywhere — the collector tests inject a fake clock/sleep.
 import asyncio
 import hashlib
 import inspect
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -476,10 +481,10 @@ def test_perf_regressed_and_improved():
     imp = verification.compare_perf(base, fast)
     assert imp.verdict == "improved" and imp.deltas["median_pct"] < -10.0
     assert imp.median_baseline == 100.0 and imp.sample_counts == {"baseline": 5, "candidate": 5}
-    # Same comparison via PerfSamples objects.
+    # Same comparison via PerfSamples objects (each carries only its own side).
     via_samples = verification.compare_perf(
-        verification.PerfSamples(baseline_ms=base, candidate_ms=slow),
-        verification.PerfSamples(baseline_ms=base, candidate_ms=slow),
+        verification.PerfSamples(baseline_ms=base),
+        verification.PerfSamples(candidate_ms=slow),
     )
     assert via_samples.verdict == "regressed"
 
@@ -500,15 +505,138 @@ def test_perf_not_measured_and_inconclusive_cases():
 
 
 def test_supersede_out_of_order_redelivery_does_not_corrupt_current_head():
-    # Late redelivery of head1 after head2 superseded it must NOT supersede
-    # the current head2 task or dangle the wfhead pointer.
+    # ensure_task alone returns the SUPERSEDED base record for an old head
+    # and must not move the wfhead pointer off the current head2 task.
     tm = taskmaster.TaskMaster(taskmaster.InMemoryBackend())
     tm.supersede_on_new_head("o/r", 7, "head1")
     tm.supersede_on_new_head("o/r", 7, "head2")
     current = tm.ensure_task("o/r", 7, "head2")[0]
     assert current.stage is taskmaster.Stage.NEW
-    tm.supersede_on_new_head("o/r", 7, "head1")  # out-of-order redelivery
-    current = tm.ensure_task("o/r", 7, "head2")[0]
-    assert current.stage is taskmaster.Stage.NEW
+    stale = tm.ensure_task("o/r", 7, "head1")[0]
+    assert stale.stage is taskmaster.Stage.SUPERSEDED
+    assert tm.ensure_task("o/r", 7, "head2")[0].stage is taskmaster.Stage.NEW
     pointer = tm.backend.get("wfhead:o/r:7")
     assert pointer is not None and "head2" in pointer
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit follow-ups: gate allowlist, repo casing, storage refusal,
+# A->B->A replacement, pointer recovery, standalone import, verification.
+# ---------------------------------------------------------------------------
+
+def test_gate_verification_level_allowlist():
+    for bad in ("unknown", "", "garbage", "FULLY"):
+        d = gate.evaluate_gate(head_sha="a", verification_level=bad)
+        assert d.status == gate.GateStatus.VERIFICATION_INCOMPLETE, bad
+        assert any(b.code == "verification_unknown" for b in d.blockers), bad
+    for good in ("full", "targeted", "FULL", " Targeted "):
+        d = gate.evaluate_gate(head_sha="a", verification_level=good)
+        assert d.status == gate.GateStatus.MERGE_READY, good
+
+
+def test_taskmaster_repo_case_normalized():
+    tm = _tm()
+    rec, created = tm.ensure_task("Owner/Repo", 7, "head1")
+    assert created is True
+    assert rec.task_id == "wf:owner/repo:7:head1"
+    again, created2 = tm.ensure_task("owner/repo", 7, "head1")
+    assert created2 is False and again.task_id == rec.task_id
+    assert taskmaster.TaskMaster.task_id_for("OWNER/REPO", 7, "head1") == rec.task_id
+    assert tm.backend.get("wfhead:owner/repo:7") is not None
+    assert tm.current_task("OWNER/Repo", 7).task_id == rec.task_id
+
+
+class _RefusingBackend(taskmaster.InMemoryBackend):
+    def set(self, key, value):
+        return False
+
+
+def test_taskmaster_backend_refusal_honored():
+    tm = taskmaster.TaskMaster(_RefusingBackend())
+    rec, _created = tm.ensure_task("o/r", 1, "h1")  # nx_set path still works
+    assert tm.acquire_lease(rec.task_id, "worker") is None
+    out = tm.transition(rec.task_id, taskmaster.Stage.SNAPSHOTTING, expected_version=1)
+    assert isinstance(out, dict) and out["conflict"] == "storage_error"
+    stored = tm.get_task(rec.task_id)
+    assert stored.stage == taskmaster.Stage.NEW and stored.version == 1
+
+
+def test_supersede_passes_manifest_hash_and_aba_mints_replacement():
+    tm = _tm()
+    tm.supersede_on_new_head("o/r", 9, "headA", manifest_hash="mh-a")
+    tm.supersede_on_new_head("o/r", 9, "headB", manifest_hash="mh-b")
+    head_b = tm.current_task("o/r", 9)
+    assert head_b.head_sha == "headB" and head_b.manifest_hash == "mh-b"
+    # Return to headA: base record is SUPERSEDED, so a #gen replacement is minted.
+    sup = tm.supersede_on_new_head("o/r", 9, "headA", manifest_hash="mh-a2")
+    assert sup is not None and sup.task_id == head_b.task_id
+    assert sup.stage == taskmaster.Stage.SUPERSEDED
+    replacement = tm.current_task("o/r", 9)
+    base_id = taskmaster.TaskMaster.task_id_for("o/r", 9, "headA")
+    assert replacement.task_id == f"{base_id}#gen3"
+    assert replacement.stage == taskmaster.Stage.NEW
+    assert replacement.generation == 3
+    assert replacement.head_sha == "headA"
+    assert sup.superseded_by == replacement.task_id
+
+
+def test_pointer_recovery_on_ensure_retry():
+    tm = _tm()
+    rec, _ = tm.ensure_task("o/r", 5, "h1")
+    # Simulate a crash after task creation but before the pointer write.
+    tm.backend._data.pop("wfhead:o/r:5", None)
+    assert tm.current_task("o/r", 5) is None
+    again, created = tm.ensure_task("o/r", 5, "h1")
+    assert created is False and again.task_id == rec.task_id
+    assert tm.current_task("o/r", 5).task_id == rec.task_id
+    # Pointer naming a missing record is also repaired (>= generation).
+    tm.backend.set("wfhead:o/r:5", '{"task_id": "wf:o/r:5:missing", "head_sha": "h1", "generation": 1}')
+    tm.ensure_task("o/r", 5, "h1")
+    assert tm.current_task("o/r", 5).task_id == rec.task_id
+
+
+def test_standalone_import_isolation_subprocess(tmp_path):
+    wf_dir = Path(__file__).resolve().parent.parent / "workflow"
+    code = (
+        "import importlib.util, sys\n"
+        "def load(name, path):\n"
+        "    spec = importlib.util.spec_from_file_location(name, path)\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[name] = mod\n"
+        "    spec.loader.exec_module(mod)\n"
+        "    return mod\n"
+        "tm = load('wf_taskmaster_iso', sys.argv[1])\n"
+        "gate = load('wf_gate_iso', sys.argv[2])\n"
+        "ver = load('wf_verification_iso', sys.argv[3])\n"
+        "assert hasattr(tm, 'TaskMaster') and hasattr(gate, 'evaluate_gate')\n"
+        "assert hasattr(ver, 'compare_perf')\n"
+        "print('ok')\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    out = subprocess.run(
+        [sys.executable, "-c", code,
+         str(wf_dir / "taskmaster.py"), str(wf_dir / "gate.py"), str(wf_dir / "verification.py")],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "ok" in out.stdout
+
+
+def test_classify_unknown_never_discarded_before_pass():
+    V = verification.TestOutcomeClass
+    assert verification.classify_test_outcome(
+        [{"outcome": "passed"}, {"outcome": "mystery"}]) == V.UNKNOWN
+    assert verification.classify_test_outcome(
+        [{"outcome": "passed"}, {"outcome": "passed"}, {}]) == V.UNKNOWN
+    # All known runs failed: deterministic failure still wins over unknown.
+    assert verification.classify_test_outcome(
+        [{"outcome": "failed"}, {"outcome": "mystery"}]) == V.DETERMINISTIC_FAILURE
+
+
+def test_perf_nonfinite_samples_inconclusive():
+    base = [100.0, 101.0, 99.0, 100.0, 101.0]
+    for bad in ([math.inf] * 5, [float("nan")] * 5, [100.0, 101.0, 10 ** 309, 100.0, 101.0]):
+        out = verification.compare_perf(base, bad)
+        assert out.verdict == "inconclusive"
+        assert out.deltas == {}
+        assert "non-finite" in out.rationale

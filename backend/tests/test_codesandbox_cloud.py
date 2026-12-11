@@ -49,10 +49,19 @@ for await (const line of rl) {
   let req = {};
   try { req = JSON.parse(line); } catch { reply({ ok: false, error: "invalid_json" }); continue; }
   const action = String(req.action || "");
-  record({ action, has_csb_key: hasKey });
+  record({
+    action,
+    has_csb_key: hasKey,
+    command: String(req.command || ""),
+    cwd: String(req.cwd || ""),
+    node_extra_ca_certs: process.env.NODE_EXTRA_CA_CERTS || "",
+    prefixed_node_extra_ca_certs: Boolean(process.env.HELIOS_CODESANDBOX_ENV_NODE_EXTRA_CA_CERTS),
+  });
   if (action === "create") {
     if (scenario === "frozen") {
       reply({ ok: false, error: "Failed to start VM: Your workspace has been frozen. Please upgrade or increase your spending limit" });
+    } else if (scenario === "connect_timeout") {
+      reply({ ok: false, error: "connect_timeout: connect timed out after 60000ms", id: "fake-ws-connect-timeout" });
     } else {
       reply({ ok: true, id: "fake-ws-1", workspacePath: "/workspace", state: "running" });
     }
@@ -65,13 +74,16 @@ for await (const line of rl) {
     } else if (scenario === "slow") {
       await delay(3000);
       reply({ ok: true, ...withMarker("slow done", 0) });
+    } else if (scenario === "big") {
+      reply({ ok: true, ...withMarker("x".repeat(200000), 0) });
     } else if (cmd.includes("exit 3")) {
       reply({ ok: true, ...withMarker("failing as requested", 3) });
     } else {
       reply({ ok: true, ...withMarker("hello from fake", 0) });
     }
   } else if (action === "read_file") {
-    reply({ ok: true, path: req.path || "", content: "fake file content" });
+    const content = scenario === "big" ? "y".repeat(200000) : "fake file content";
+    reply({ ok: true, path: req.path || "", content });
   } else if (action === "apply_patch") {
     reply({ ok: true, ...withMarker("patched", 0) });
   } else if (action === "pause") {
@@ -79,7 +91,13 @@ for await (const line of rl) {
   } else if (action === "resume") {
     reply({ ok: true, id: String(req.id || "fake-ws-1"), workspacePath: "/workspace", state: "running" });
   } else if (action === "destroy") {
-    reply({ ok: true, id: String(req.id || "fake-ws-1") });
+    if (scenario === "destroy_fail") {
+      reply({ ok: false, error: "delete failed: boom", id: String(req.id || "fake-ws-1") });
+    } else if (scenario === "destroy_not_found") {
+      reply({ ok: false, error: "sandbox not found: 404", id: String(req.id || "fake-ws-1") });
+    } else {
+      reply({ ok: true, id: String(req.id || "fake-ws-1") });
+    }
   } else {
     reply({ ok: false, error: "unknown_action" });
   }
@@ -315,8 +333,11 @@ def test_provider_flag_on_completed_with_gate_satisfied(fake_helper, fake_review
     ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo cloud-hello"}
     result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
     assert result["provider"] == "codesandbox"
-    assert result["status"] == "completed"
-    assert result["pr_comment_posted"] is False
+    # Verified success still runs the review (sandbox = verification only):
+    # honest completed_fallback with the review diff and execution attached.
+    assert result["status"] == "completed_fallback"
+    assert result["diff"] == "diff"
+    assert result["pr_comment_posted"] is True
     assert result["cpu_seconds"] >= 0
     execution = result["execution"]
     assert execution_gate_satisfied(execution) is True
@@ -354,14 +375,16 @@ def test_provider_flag_off_preserves_legacy_fallback(fake_helper, fake_review):
 
 
 def test_provider_checkout_only_is_not_completed_execution(fake_helper, fake_review, monkeypatch):
-    # Flag on + successful checkout but NO test_command: checkout alone is
-    # not execution evidence and must never surface as a completed run.
+    # Flag on but NO test_command: the precheck fires BEFORE provisioning,
+    # so no sandbox is created at all (checkout alone is not execution
+    # evidence) and the result is a plain review fallback with no execution.
+    _helper, actions_log = fake_helper
     monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
     ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA}  # no test_command
     result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
     assert result["status"] == "completed_fallback"
-    assert result["execution"]["execution_status"] == "unavailable"
-    assert result["execution"]["exit_code"] is None
+    assert "execution" not in result
+    assert not actions_log.exists()
 
 
 def test_provider_failing_test_command_falls_back_not_completed(fake_helper, fake_review, monkeypatch):
@@ -370,3 +393,180 @@ def test_provider_failing_test_command_falls_back_not_completed(fake_helper, fak
     result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
     assert result["status"] == "completed_fallback"
     assert result["execution"]["exit_code"] == 3
+
+
+def test_real_helper_static_guards():
+    # Cheap static assertions on the real helper (the fake helper above
+    # only mirrors the wire protocol, it does not build shell commands).
+    helper = Path(__file__).resolve().parents[1] / "sandboxes" / "codesandbox_exec.mjs"
+    text = helper.read_text(encoding="utf-8")
+    assert 'privacy: "private"' in text
+    assert "|| exit 99" in text
+    assert "{ git fetch --depth 50 origin" in text
+    assert "git checkout FETCH_HEAD; }" in text
+    assert "connect_timeout" in text
+    assert "checkoutDest" in text
+
+
+def test_connect_timeout_id_retained_for_destroy(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "connect_timeout")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        assert await backend.create_workspace() == ""
+        assert "connect_timeout" in backend._unavailable_reason
+        # Recoverable id is stored even though connect failed.
+        assert backend.workspace_id == "fake-ws-connect-timeout"
+        assert await backend.destroy_workspace() is True
+        assert backend.workspace_id == ""
+
+    _run(scenario())
+
+
+def test_destroy_fail_retains_id_then_retry_succeeds(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "destroy_fail")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            assert await backend.destroy_workspace() is False
+            assert backend.workspace_id == "fake-ws-1"
+            # Fresh helper spawn reads the updated scenario env.
+            monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "ok")
+            assert await backend.destroy_workspace() is True
+            assert backend.workspace_id == ""
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_destroy_not_found_clears_id(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "destroy_not_found")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        await backend.create_workspace()
+        assert await backend.destroy_workspace() is False
+        # Not-found means already gone: id is cleared, not retained.
+        assert backend.workspace_id == ""
+
+    _run(scenario())
+
+
+def test_cancelled_rpc_kills_helper_next_call_succeeds(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "slow")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            task = asyncio.create_task(backend.run_command(["echo", "slow"], timeout_s=30))
+            await asyncio.sleep(0.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # Helper was killed; a fresh helper resumes and runs fine.
+            monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "ok")
+            result = await backend.run_command(["echo", "again"], timeout_s=10)
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            assert result.exit_code == 0
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_big_reply_over_64k_succeeds_with_stream_limit(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "big")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            result = await backend.run_command(["echo", "big"], timeout_s=10)
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            assert len(Path(result.stdout_reference).read_text(encoding="utf-8")) >= 200000
+            content = await backend.read_file("big.txt")
+            assert len(content) >= 200000
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_precheck_no_test_command_spawns_no_helper(fake_helper, fake_review, monkeypatch):
+    _helper, actions_log = fake_helper
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA}  # no test_command
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert "execution" not in result
+    assert not actions_log.exists()
+
+
+def test_verified_success_preserves_review_with_execution(fake_helper, fake_review, monkeypatch):
+    _helper, actions_log = fake_helper
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo cloud-hello"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert result["diff"] == "diff"  # review ran and is preserved
+    assert execution_gate_satisfied(result["execution"]) is True
+    assert result["execution"]["exit_code"] == 0
+    assert result["cpu_seconds"] >= 0
+    assert [r["action"] for r in _actions(actions_log)] == ["create", "checkout", "run", "destroy"]
+
+
+def test_provider_destroy_fail_logs_unconfirmed(fake_helper, fake_review, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "destroy_fail")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo cloud-hello"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert result["execution"]["exit_code"] == 0
+    assert any(
+        "sandbox deletion unconfirmed (id retained for retry)" in line
+        for line in result["logs"]
+    )
+
+
+def test_restore_different_id_resets_attribution(fake_helper):
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            assert backend.code_sha_or_candidate_hash == SHA
+            assert await backend.restore_workspace("other-ws") == "other-ws"
+            assert backend.workspace_id == "other-ws"
+            assert backend.code_sha_or_candidate_hash == ""
+            assert backend._artifacts == []
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_env_node_extra_ca_certs_mapping(fake_helper, monkeypatch):
+    _helper, actions_log = fake_helper
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_NODE_EXTRA_CA_CERTS", "/fake/ca.pem")
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "ok")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+    records = _actions(actions_log)
+    assert records
+    # HELIOS_CODESANDBOX_ENV_NODE_* is stripped to NODE_* for the child.
+    assert all(r["node_extra_ca_certs"] == "/fake/ca.pem" for r in records)
+    assert all(r["prefixed_node_extra_ca_certs"] is False for r in records)

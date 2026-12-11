@@ -283,3 +283,89 @@ def test_collect_rate_limited_provider_is_incomplete():
     assert result.incomplete_sources == ["qodo"]
     assert result.providers["qodo"] == collector.ProviderState.RATE_LIMITED
     assert result.decided_by == "quiet"  # never silently treated as done
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit findings 1,2,4,5,6 + deadline (finding 3)
+# ---------------------------------------------------------------------------
+
+def test_unknown_provider_state_is_nonterminal_incomplete():
+    clock = FakeClock()
+    fetcher = SeqFetcher([([], {"coderabbit": "unknown"})])
+    result = _collect(fetcher, clock)
+    assert collector._coerce_state("unknown") == collector.ProviderState.IN_PROGRESS
+    assert result.providers["coderabbit"] == collector.ProviderState.IN_PROGRESS
+    assert result.complete is False
+    assert result.incomplete_sources == ["coderabbit"]
+
+
+def test_review_and_comment_ids_do_not_collide():
+    clock = FakeClock()
+    review = {"id": 42, "user": {"login": "coderabbitai[bot]"}, "body": "review body",
+              "commit_id": "h1"}
+    comment = {"id": 42, "user": {"login": "coderabbitai[bot]"}, "body": "comment body",
+               "path": "app.py", "line": 3, "commit_id": "h1"}
+    fetcher = SeqFetcher([([review, comment], {"coderabbit": "COMPLETED"})])
+    result = _collect(fetcher, clock)
+    assert len(result.findings) == 2  # same numeric id, different kind
+
+
+def test_collect_keeps_newest_revision_not_last_row():
+    clock = FakeClock()
+    newer = {"id": 556, "user": {"login": "coderabbitai[bot]"}, "body": "newer version",
+             "commit_id": "h1", "submitted_at": "2026-01-02T00:00:00Z"}
+    older = dict(newer, body="older version", submitted_at="2026-01-01T00:00:00Z")
+    fetcher = SeqFetcher([([newer], {"coderabbit": "IN_PROGRESS"}),
+                          ([older], {"coderabbit": "COMPLETED"})])
+    result = _collect(fetcher, clock)
+    assert len(result.findings) == 1
+    assert result.findings[0].evidence[0] == "newer version"
+    assert result.duplicates_dropped == 1
+
+
+def test_edit_beyond_200_chars_is_not_discarded():
+    clock = FakeClock()
+    prefix = "x" * 250
+    v1 = {"id": 557, "user": {"login": "coderabbitai[bot]"}, "body": prefix + " first",
+          "commit_id": "h1"}
+    v2 = dict(v1, body=prefix + " second changed tail")
+    fetcher = SeqFetcher([([v1], {"coderabbit": "IN_PROGRESS"}),
+                          ([v2], {"coderabbit": "COMPLETED"})])
+    result = _collect(fetcher, clock)
+    assert len(result.findings) == 1
+    assert result.findings[0].evidence[0].endswith("second changed tail")
+
+
+def test_metadata_only_edit_severity_change_is_not_discarded():
+    clock = FakeClock()
+    v1 = {"id": 558, "user": {"login": "coderabbitai[bot]"}, "body": "same body",
+          "severity": "minor", "commit_id": "h1"}
+    v2 = dict(v1, severity="critical")
+    fetcher = SeqFetcher([([v1], {"coderabbit": "IN_PROGRESS"}),
+                          ([v2], {"coderabbit": "COMPLETED"})])
+    result = _collect(fetcher, clock)
+    assert len(result.findings) == 1
+    assert result.findings[0].severity == "critical"
+
+
+def test_line_range_only_from_mention_of_same_file():
+    raw = {"id": 559, "user": {"login": "qodo-ci[bot]"}, "path": "src/auth.py",
+           "body": "see other.py:99 and src/auth.py:42", "commit_id": "h1"}
+    f = collector.normalize_review(raw)
+    assert f.file == "src/auth.py"
+    assert f.line_range == {"start": 42, "end": 42}  # not other.py:99
+
+
+def test_hanging_fetcher_is_bounded_by_deadline(monkeypatch):
+    monkeypatch.setattr(collector.WINDOWS["low"], "max_wait_s", 0.2)
+
+    async def hanging():
+        await asyncio.sleep(5)
+        return [], {"coderabbit": "IN_PROGRESS"}
+
+    result = asyncio.run(collector.collect(
+        hanging, risk="low", poll_interval_s=0.05, expected_providers=["coderabbit"]))
+    assert result.decided_by == "timeout"
+    assert result.providers["coderabbit"] == collector.ProviderState.TIMED_OUT
+    assert result.complete is False
+    assert result.incomplete_sources == ["coderabbit"]

@@ -303,6 +303,36 @@ def resolve_llm_runtime(
     return llm_provider, configured_model, llm_key, llm_key_env
 
 
+def _redact_message_content(content: Any) -> Any:
+    """Redact credential shapes from a message ``content`` value.
+
+    Plain strings are redacted directly. Multipart (list) content — e.g.
+    text + design-screenshot image parts — is walked recursively: string
+    parts and string ``text`` fields are redacted, while image parts
+    (``type`` mentioning ``image`` or carrying an ``image_url``) are passed
+    through untouched so base64/URL payloads are never mangled.
+    """
+    if isinstance(content, str):
+        return redaction.redact_text(content)
+    if isinstance(content, list):
+        return [_redact_message_content(part) for part in content]
+    if isinstance(content, dict):
+        part_type = str(content.get("type") or "").lower()
+        if "image" in part_type or "image_url" in content:
+            return dict(content)
+        return {
+            key: (
+                redaction.redact_text(value)
+                if key == "text" and isinstance(value, str)
+                else _redact_message_content(value)
+                if isinstance(value, (list, dict))
+                else value
+            )
+            for key, value in content.items()
+        }
+    return content
+
+
 async def call_llm(
     messages: list[dict[str, Any]],
     *,
@@ -320,8 +350,8 @@ async def call_llm(
     # shapes from diff/content before it leaves for an external provider
     # (and before an injected llm_call, so tests exercise the same path).
     messages = [
-        {**m, "content": redaction.redact_text(m["content"])}
-        if isinstance(m, dict) and isinstance(m.get("content"), str)
+        {**m, "content": _redact_message_content(m["content"])}
+        if isinstance(m, dict) and isinstance(m.get("content"), (str, list))
         else m
         for m in messages
     ]
@@ -469,7 +499,7 @@ def _normalize_walkthrough(data: dict[str, Any], parsed_diff: ParsedDiff) -> dic
     raw_effort = data.get("effort")
     try:
         effort = max(1, min(5, int(round(float(raw_effort))))) if raw_effort is not None else _heuristic_effort(parsed_diff)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         effort = _heuristic_effort(parsed_diff)
 
     file_table: list[dict[str, str]] = []
@@ -745,7 +775,9 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
     else:
         try:
             parsed_conf = float(raw_conf)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: float(10**400) — a huge int from a malformed
+            # model response is unknown confidence (0.0 sentinel), not a crash.
             parsed_conf = 0.0
     if not math.isfinite(parsed_conf):
         return None
@@ -1170,6 +1202,15 @@ def verify_and_filter_findings(
             continue
 
         start_line, end_line, side, final_patch = aligned
+
+        # A suggestion patch carrying a redaction placeholder must never be
+        # committed/published as-is: the model saw redacted prompt content and
+        # copied ``[REDACTED]`` into committable code. Drop the finding rather
+        # than strip/keep the patch (counted under dropped_low_confidence —
+        # the existing stats schema has no dedicated redacted-patch bucket).
+        if final_patch and "[REDACTED" in final_patch:
+            counters["dropped_low_confidence"] += 1
+            continue
 
         # When reviewing an incremental diff, validate the final anchor against the
         # full PR diff (`anchor_diff`) because GitHub interprets review comment

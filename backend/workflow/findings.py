@@ -107,6 +107,13 @@ def normalize_confidence(v: Any, *, source: str = "llm") -> float | None:
             v = float(v.strip())
         except (ValueError, AttributeError):
             return None
+    if isinstance(v, int) and not isinstance(v, bool):
+        # Clamp huge ints without float() (float(10**309) raises OverflowError).
+        if v > 1:
+            return 1.0
+        if v < 0:
+            return 0.0
+        return float(v)
     if not isinstance(v, (int, float)):
         return None
     f = float(v)
@@ -170,10 +177,9 @@ def root_cause_key(finding_like: Any) -> str:
     if fingerprint:
         return str(fingerprint)
     stem = _title_stem(title)
-    # Line numbers only distinguish findings carrying neither symbol nor
-    # title; otherwise file+symbol/category/title-stem is the identity
-    # (and, like the real fingerprint, survives line shifts).
-    line_part = "" if (symbol or title) else f"{start}-{end}"
+    # Include line(s) whenever present: spanless findings with the same
+    # title/file/category at different lines are different defects.
+    line_part = f"{start}-{end}" if start is not None else ""
     basis = "\x1f".join((file.strip(), symbol.strip(), category.strip(), stem, line_part))
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
 
@@ -247,6 +253,24 @@ def _evidence_match_strength(ev: Evidence, key: str, file: str) -> str | None:
     return None
 
 
+_POSITIVE_OUTCOMES = {"passed", "pass", "success", "succeeded", "ok"}
+
+
+def _evidence_confirms(ev: Evidence) -> bool:
+    """Supporting-outcome gate for confirmation.
+
+    A check/test_run whose ``outcome`` is present but not a positive pass
+    (not_executed/not_run/skipped/unknown/failed/...) corroborates at
+    most; it never confirms. Absent outcome keeps the legacy behaviour.
+    """
+    outcome = getattr(ev, "outcome", None)
+    if outcome is None and isinstance(ev, dict):
+        outcome = ev.get("outcome")
+    if outcome is None:
+        return True
+    return str(getattr(outcome, "value", outcome)).strip().lower() in _POSITIVE_OUTCOMES
+
+
 def unify(
     findings: Any,
     evidence: Any = (),
@@ -280,9 +304,18 @@ def unify(
     unified: list[UnifiedFinding] = []
     for key in order:
         members = groups[key]
+        # Members stamped with a different head than the known head are
+        # stale: excluded from representative choice and conflict
+        # detection (still kept in the group / sources).
+        def _is_stale_member(d: dict) -> bool:
+            mh = d.get("head_sha")
+            return bool(head_sha) and mh is not None and str(mh) != str(head_sha)
+
+        current_members = [d for d in members if not _is_stale_member(d)]
+        eligible = current_members or members
         # Representative: most severe first, then pipeline-style tie-breaks.
         rep = min(
-            members,
+            eligible,
             key=lambda d: (
                 _severity_index(d.get("severity")),
                 1 if d.get("source") == "tool" else 0,
@@ -292,12 +325,12 @@ def unify(
         )
         file = str(rep.get("file") or rep.get("path") or "")
 
-        # Conflict detection
-        sev_idx = [_severity_index(d.get("severity")) for d in members
+        # Conflict detection (current-head members only, when any exist).
+        sev_idx = [_severity_index(d.get("severity")) for d in eligible
                    if str(d.get("severity") or "").strip()]
         severity_conflict = bool(sev_idx) and (max(sev_idx) - min(sev_idx) > 1)
         all_verdicts: set[str] = set()
-        for d in members:
+        for d in eligible:
             all_verdicts |= _verdicts_of(d)
         verdict_conflict = bool(all_verdicts & _POSITIVE_VERDICTS) and bool(
             all_verdicts & _NEGATIVE_VERDICTS
@@ -314,19 +347,34 @@ def unify(
         effective_head = head_sha or rep.get("head_sha") or next(
             (str(d["head_sha"]) for d in members if d.get("head_sha")), None
         )
+        head_known = effective_head is not None
 
-        matched: list[Evidence] = []
-        for ev in evs:
-            if _match_evidence(ev, key, file) and ev.evidence_id not in {m.evidence_id for m in matched}:
-                matched.append(ev)
+        # Dedupe evidence_ids preferring a fresh exact record over a stale
+        # record carrying the same id (e.g. re-reported at the new head).
+        def _ev_rank(ev: Evidence) -> tuple[int, int]:
+            is_fresh = 1 if (head_known and str(ev.head_sha) == str(effective_head)) else 0
+            is_exact = 1 if _evidence_match_strength(ev, key, file) == "exact" else 0
+            return (is_fresh, is_exact)
+
+        matched_all = [ev for ev in evs if _match_evidence(ev, key, file)]
+        best_by_id: dict[str, Evidence] = {}
+        for ev in matched_all:
+            cur = best_by_id.get(ev.evidence_id)
+            if cur is None or _ev_rank(ev) > _ev_rank(cur):
+                best_by_id[ev.evidence_id] = ev
+        matched = [best_by_id[ev.evidence_id] for ev in matched_all
+                   if best_by_id[ev.evidence_id] is ev]
+        # Freshness requires a known head that matches: with no known head,
+        # matched evidence is corroboration only, never "fresh"/CONFIRMED.
         fresh = [ev for ev in matched
-                 if effective_head is None or str(ev.head_sha) == str(effective_head)]
-        stale = [ev for ev in matched if ev not in fresh]
+                 if head_known and str(ev.head_sha) == str(effective_head)]
+        stale = [ev for ev in matched if ev not in fresh] if head_known else []
         for ev in fresh:
             if ev.source and ev.source not in sources:
                 sources.append(str(ev.source))
 
-        kinds: set[str] = {str(ev.kind) for ev in fresh}
+        corroborating = fresh if head_known else matched
+        kinds: set[str] = {str(ev.kind) for ev in corroborating}
         for d in members:
             s = str(d.get("source") or "")
             if s in _EVIDENCE_KINDS:
@@ -337,27 +385,51 @@ def unify(
         ]
         if conflict:
             state = ValidationState.UNCERTAIN
-        elif any(ev.kind in ("test_run", "check") for ev in fresh_exact):
+        elif any(ev.kind in ("test_run", "check") and _evidence_confirms(ev)
+                 for ev in fresh_exact):
             state = ValidationState.CONFIRMED
         elif len(kinds) >= 2:
             state = ValidationState.CORROBORATED
-        elif matched and not fresh:
+        elif head_known and matched and not fresh:
             state = ValidationState.STALE
         else:
             state = ValidationState.UNVERIFIED
 
         confidence = normalize_confidence(rep.get("confidence"), source=str(rep.get("source") or "llm"))
         if confidence is None:
-            for d in members:
+            for d in eligible + members:
                 confidence = normalize_confidence(d.get("confidence"), source=str(d.get("source") or "llm"))
                 if confidence is not None:
                     break
 
-        rem = rep.get("remediation_state")
-        try:
-            remediation = RemediationState(str(getattr(rem, "value", rem))) if rem else RemediationState.OPEN
-        except ValueError:
-            remediation = RemediationState.OPEN
+        def _rem_of(d: dict) -> RemediationState | None:
+            r = d.get("remediation_state")
+            if not r:
+                return None
+            try:
+                return RemediationState(str(getattr(r, "value", r)))
+            except ValueError:
+                return None
+
+        remediation = _rem_of(rep) or RemediationState.OPEN
+        if remediation == RemediationState.RESOLVED:
+            # Never restore RESOLVED from member input on its own word: it
+            # stands only when the unified state is CONFIRMED and some
+            # member was CI/independently verified (can_mark_resolved on
+            # that member at this validation state). Otherwise coerce to
+            # a prior non-resolved member state, else OPEN.
+            verified_member = any(
+                _rem_of(d) in (RemediationState.CI_VERIFIED,
+                               RemediationState.INDEPENDENTLY_VERIFIED)
+                for d in members
+            )
+            restorable = state == ValidationState.CONFIRMED and verified_member
+            if not restorable:
+                remediation = next(
+                    (r for d in members
+                     if (r := _rem_of(d)) is not None and r != RemediationState.RESOLVED),
+                    RemediationState.OPEN,
+                )
 
         start_line = rep.get("start_line") or rep.get("line")
         unified.append(UnifiedFinding(

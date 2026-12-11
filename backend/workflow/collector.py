@@ -18,9 +18,11 @@ treated as if they had nothing to say.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import re
 import time
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
@@ -312,15 +314,31 @@ def normalize_review(raw: dict[str, Any]) -> ExternalFinding:
     line_range = _line_range(raw)
     mentions = metadata.get("file_mentions") or []
     if mentions:
-        parsed = _FILE_MENTION_PARSE_RE.match(str(mentions[0]))
-        if parsed:
-            if not file_value:
-                file_value = sanitize_external_text(parsed.group(1))
-            if line_range is None:
-                start = parsed.group(2) or parsed.group(4)
-                end = parsed.group(3) or parsed.group(5) or start
-                if start:
-                    line_range = {"start": int(start), "end": int(end)}
+        def _norm_path(p: Any) -> str:
+            s = str(p or "")
+            return s[2:] if s.startswith("./") else s
+
+        for mention in mentions:  # finding 6: same-file mention only
+            parsed = _FILE_MENTION_PARSE_RE.match(str(mention))
+            if not parsed:
+                continue
+            mention_file = sanitize_external_text(parsed.group(1))
+            if file_value:
+                if _norm_path(mention_file) != _norm_path(file_value):
+                    continue
+                if line_range is None:
+                    start = parsed.group(2) or parsed.group(4)
+                    end = parsed.group(3) or parsed.group(5) or start
+                    if start:
+                        line_range = {"start": int(start), "end": int(end)}
+                break
+            # File unset: take file + line from the same mention.
+            file_value = mention_file
+            start = parsed.group(2) or parsed.group(4)
+            end = parsed.group(3) or parsed.group(5) or start
+            if line_range is None and start:
+                line_range = {"start": int(start), "end": int(end)}
+            break
 
     action_text = sanitize_external_text(raw.get("action"))
     action = action_text.lower() if action_text else None
@@ -430,11 +448,17 @@ def _coerce_state(value: Any) -> ProviderState:
     try:
         return ProviderState(str(value).strip().upper())
     except ValueError:
-        return ProviderState.FAILED
+        # Finding 1: unknown provider state must NOT become terminal
+        # FAILED/complete; keep it incomplete & non-terminal.
+        return ProviderState.IN_PROGRESS
 
 
 def _finding_key(f: ExternalFinding) -> tuple[Any, ...]:
     body = f.evidence[0] if f.evidence else ""
+    # Finding 2: hash the FULL sanitized body (not first 200 chars) plus
+    # shipping fields, so edits past 200 chars / metadata-only changes
+    # (severity, observed commit) are not discarded as duplicates.
+    body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return (
         f.provider,
         f.external_review_id,
@@ -443,8 +467,54 @@ def _finding_key(f: ExternalFinding) -> tuple[Any, ...]:
         f.source_url,
         f.file,
         str(f.line_range),
-        body[:200],
+        len(body),
+        body_hash,
+        f.severity,
+        f.observed_head_sha,
     )
+
+
+def _dedupe_key(f: ExternalFinding) -> tuple[Any, ...] | None:
+    """Finding 4: (provider, kind, id) — review ids != comment ids."""
+    if f.external_comment_id is not None:
+        return (f.provider, "comment", f.external_comment_id)
+    if f.external_review_id is not None:
+        return (f.provider, "review", f.external_review_id)
+    return None
+
+
+def _parse_ts(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _raw_timestamp(raw: dict[str, Any]) -> float | None:
+    """Finding 5: newest-revision timestamp from submitted/edited/updated."""
+    stamps = [
+        ts
+        for ts in (_parse_ts(raw.get(k)) for k in ("submitted_at", "edited_at", "updated_at"))
+        if ts is not None
+    ]
+    return max(stamps) if stamps else None
 
 
 Fetcher = Callable[[], Awaitable[Any]]
@@ -472,8 +542,10 @@ async def collect(
 
     Historical recovery: the fetcher may supply historical finding lists
     (e.g. after a restart); ``collect`` dedupes them by
-    ``(provider, external_comment_id or external_review_id)`` keeping the
-    latest submitted/edited version and counting dropped duplicates.
+    ``(provider, kind, id)`` (review vs comment ids are distinct) keeping
+    the newest submitted/edited/updated revision (tie -> later row) and
+    counting dropped duplicates. Unknown provider states are treated as
+    non-terminal IN_PROGRESS, never complete.
     The wait never exceeds the window's absolute cap, even if
     ``max_wait_s`` is larger. A provider stuck in RATE_LIMITED is
     non-terminal, so it lands in ``incomplete_sources`` and ``complete``
@@ -491,15 +563,25 @@ async def collect(
     findings: list[ExternalFinding] = []
     seen: set[tuple[Any, ...]] = set()
     by_dedupe_key: dict[tuple[Any, ...], int] = {}
+    dedupe_ts: dict[tuple[Any, ...], float | None] = {}  # finding 5
     duplicates_dropped = 0
     start = now()
     last_new_at = start
     decided_by: str | None = None
 
     for _ in range(100_000):  # hard guard; time-based exits fire long before
+        # Finding 3: bound every fetch/sleep by the remaining budget.
+        remaining = effective_max_wait_s - (now() - start)
+        if remaining <= 0:
+            decided_by = "timeout"
+            break
         res = fetcher()
         if inspect.isawaitable(res):
-            res = await res
+            try:
+                res = await asyncio.wait_for(res, timeout=remaining)
+            except (TimeoutError, asyncio.TimeoutError):
+                decided_by = "timeout"
+                break
         reviews: list[Any] = []
         states: dict[str, Any] | None = None
         if isinstance(res, tuple) and len(res) == 2:
@@ -532,16 +614,24 @@ async def collect(
                 finding.evidence.append(
                     f"stale:observed_head={finding.observed_head_sha} current_head={current_head}"
                 )
-            dedupe_id = finding.external_comment_id or finding.external_review_id
-            if dedupe_id is not None:
-                dedupe_key = (finding.provider, dedupe_id)
+            dedupe_key = _dedupe_key(finding)  # finding 4
+            if dedupe_key is not None:
+                new_ts = _raw_timestamp(raw)
                 existing_idx = by_dedupe_key.get(dedupe_key)
                 if existing_idx is not None:
-                    findings[existing_idx] = finding  # keep latest version
+                    # Finding 5: keep newest revision; tie -> later row.
+                    old_ts = dedupe_ts.get(dedupe_key)
+                    if new_ts is not None and old_ts is not None and new_ts < old_ts:
+                        duplicates_dropped += 1
+                        continue
+                    findings[existing_idx] = finding
+                    if new_ts is not None:
+                        dedupe_ts[dedupe_key] = new_ts
                     duplicates_dropped += 1
                     new_count += 1
                     continue
                 by_dedupe_key[dedupe_key] = len(findings)
+                dedupe_ts[dedupe_key] = new_ts
             findings.append(finding)
             new_count += 1
         if new_count:
@@ -563,7 +653,11 @@ async def collect(
         if elapsed >= window.initial_wait_s and (now() - last_new_at) >= window.quiet_period_s:
             decided_by = "quiet" if providers else "no_providers"
             break
-        await sleep(poll_interval_s)
+        # Finding 3: never sleep past the deadline.
+        remaining = effective_max_wait_s - (now() - start)
+        sleep_res = sleep(min(poll_interval_s, max(0.0, remaining)))
+        if inspect.isawaitable(sleep_res):
+            await sleep_res
     else:  # pragma: no cover - guard against a fetcher/clock that never advances
         decided_by = "timeout"
 

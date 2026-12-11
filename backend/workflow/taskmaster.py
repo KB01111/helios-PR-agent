@@ -301,11 +301,17 @@ class StoreTaskBackend:
 
 
 def _task_key(task_id: str) -> str:
+    # Normalize the repo segment (wf:{repo}:{pr}:{head}[#genN]) so reads and
+    # writes agree regardless of repo casing.
+    parts = str(task_id).split(":")
+    if len(parts) >= 4 and parts[0] == "wf":
+        parts[1] = parts[1].lower()
+        task_id = ":".join(parts)
     return f"wf-task:{task_id}"
 
 
 def _pointer_key(repo: str, pr_number: int) -> str:
-    return f"wfhead:{repo}:{pr_number}"
+    return f"wfhead:{str(repo).lower()}:{pr_number}"
 
 
 def _conflict(code: str, task_id: str, detail: str, **extra: Any) -> dict[str, Any]:
@@ -325,9 +331,10 @@ class TaskMaster:
             return None
         return TaskRecord.model_validate_json(raw)
 
-    def _save(self, rec: TaskRecord) -> None:
+    def _save(self, rec: TaskRecord) -> bool:
+        """Persist ``rec``; False when the backend refused the write."""
         rec.updated_at = _now_iso()
-        self.backend.set(_task_key(rec.task_id), rec.model_dump_json())
+        return self.backend.set(_task_key(rec.task_id), rec.model_dump_json()) is not False
 
     def _read_pointer(self, repo: str, pr_number: int) -> dict[str, Any] | None:
         raw = self.backend.get(_pointer_key(repo, pr_number))
@@ -339,15 +346,44 @@ class TaskMaster:
             return None
         return data if isinstance(data, dict) else None
 
-    def _write_pointer(self, repo: str, pr_number: int, task_id: str, head_sha: str, generation: int) -> None:
-        self.backend.set(
+    def _write_pointer(self, repo: str, pr_number: int, task_id: str, head_sha: str, generation: int) -> bool:
+        return self.backend.set(
             _pointer_key(repo, pr_number),
             json.dumps({"task_id": task_id, "head_sha": head_sha, "generation": generation}),
-        )
+        ) is not False
+
+    def _repair_pointer(self, repo: str, pr_number: int, rec: TaskRecord) -> None:
+        """Best-effort pointer repair (called under the pointer lock).
+
+        If the pointer is absent, or points at a missing record, and this
+        task's generation is >= the pointer generation (or there is no
+        pointer), rewrite the pointer to this task. This recovers a
+        previous ensure_task whose pointer write never landed.
+        """
+        try:
+            pointer = self._read_pointer(repo, pr_number)
+            if pointer is None:
+                self._write_pointer(repo, pr_number, rec.task_id, rec.head_sha, rec.generation)
+                return
+            pointed_id = str(pointer.get("task_id") or "")
+            if pointed_id and self._load(pointed_id) is not None:
+                return
+            if rec.generation >= int(pointer.get("generation") or 1):
+                self._write_pointer(repo, pr_number, rec.task_id, rec.head_sha, rec.generation)
+        except Exception:
+            pass  # repair is best-effort; never break ensure_task
+
+    def current_task(self, repo: str, pr_number: int) -> TaskRecord | None:
+        """Task record the head pointer currently names, or None."""
+        pointer = self._read_pointer(repo, pr_number)
+        if not pointer:
+            return None
+        task_id = str(pointer.get("task_id") or "")
+        return self._load(task_id) if task_id else None
 
     @staticmethod
     def task_id_for(repo: str, pr_number: int, head_sha: str) -> str:
-        return f"wf:{repo}:{pr_number}:{head_sha}"
+        return f"wf:{str(repo).lower()}:{pr_number}:{head_sha}"
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         return self._load(task_id)
@@ -370,9 +406,10 @@ class TaskMaster:
         (same algorithm as ``store.eval_id``).
         """
         task_id = self.task_id_for(repo, pr_number, head_sha)
-        with self.backend.lock(f"wflock:pointer:{repo}:{pr_number}"):
+        with self.backend.lock(f"wflock:pointer:{str(repo).lower()}:{pr_number}"):
             existing = self._load(task_id)
             if existing is not None:
+                self._repair_pointer(repo, pr_number, existing)
                 return existing, False
             pointer = self._read_pointer(repo, pr_number)
             if pointer is None:
@@ -398,6 +435,8 @@ class TaskMaster:
                 # Lost an NX race outside the pointer lock (should not happen
                 # with a locking backend); idempotent replay wins.
                 raced = self._load(task_id)
+                if raced is not None:
+                    self._repair_pointer(repo, pr_number, raced)
                 return (raced, False) if raced is not None else (rec, False)
             self._write_pointer(repo, pr_number, task_id, head_sha, generation)
             return rec, True
@@ -446,10 +485,11 @@ class TaskMaster:
             rec.history.append(
                 {"from": previous.value, "to": target.value, "reason": reason, "at": _now_iso(), "version": rec.version}
             )
-            self._save(rec)
+            if not self._save(rec):
+                return _conflict("storage_error", task_id, "backend refused task write")
             return rec
 
-    def acquire_lease(self, task_id: str, owner: str) -> str | dict[str, Any]:
+    def acquire_lease(self, task_id: str, owner: str) -> str | dict[str, Any] | None:
         """Take the fencing lease; returns the token, or a conflict dict if held."""
         with self.backend.lock(f"wflock:{task_id}"):
             rec = self._load(task_id)
@@ -465,7 +505,8 @@ class TaskMaster:
                 {"from": rec.stage.value, "to": rec.stage.value, "reason": f"lease_acquired:{owner}",
                  "at": _now_iso(), "version": rec.version}
             )
-            self._save(rec)
+            if not self._save(rec):
+                return None  # no token handed out when the write was refused
             return token
 
     def release_lease(self, task_id: str, token: str) -> bool:
@@ -481,8 +522,7 @@ class TaskMaster:
                 {"from": rec.stage.value, "to": rec.stage.value, "reason": "lease_released",
                  "at": _now_iso(), "version": rec.version}
             )
-            self._save(rec)
-            return True
+            return self._save(rec)
 
     def claim_idempotency_key(self, task_id: str, key: str) -> bool:
         """Record an idempotency key on the task; False if already claimed."""
@@ -492,10 +532,11 @@ class TaskMaster:
                 return False
             rec.idempotency_keys.append(key)
             rec.version += 1
-            self._save(rec)
-            return True
+            return self._save(rec)
 
-    def supersede_on_new_head(self, repo: str, pr_number: int, new_head: str) -> TaskRecord | None:
+    def supersede_on_new_head(
+        self, repo: str, pr_number: int, new_head: str, manifest_hash: str | None = None
+    ) -> TaskRecord | None:
         """Supersede the previous head's task when a new head is pushed.
 
         The old task moves to SUPERSEDED (``superseded_by`` = new task id) and
@@ -503,22 +544,62 @@ class TaskMaster:
         generation+1. Returns the old record, or None when there was no
         different-head predecessor. This cancels incompatible *state* only —
         it does not cancel runs already executing (see module docstring).
+
+        A->B->A (return to a previously superseded head): the base task for
+        the revisited head is SUPERSEDED, so a replacement record
+        ``{base_id}#gen{gen}`` is minted at NEW; ``ensure_task`` alone would
+        return the superseded base record unchanged (callers that need the
+        live task should use :meth:`current_task` via the pointer).
+
+        Serialized per PR under ``wfheadlock:{repo}:{pr}`` when the backend
+        provides a lock.
         """
+        entered = None
+        if hasattr(self.backend, "lock"):
+            try:
+                entered = self.backend.lock(f"wfheadlock:{str(repo).lower()}:{pr_number}")
+                entered.__enter__()
+            except Exception:
+                entered = None  # lock unavailable: run unlocked, best effort
+        if entered is None:
+            return self._supersede_on_new_head_inner(repo, pr_number, new_head, manifest_hash)
+        try:
+            return self._supersede_on_new_head_inner(repo, pr_number, new_head, manifest_hash)
+        finally:
+            try:
+                entered.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    def _supersede_on_new_head_inner(
+        self, repo: str, pr_number: int, new_head: str, manifest_hash: str | None
+    ) -> TaskRecord | None:
         pointer = self._read_pointer(repo, pr_number)
         if pointer is None or str(pointer.get("head_sha")) == new_head:
-            self.ensure_task(repo, pr_number, new_head)
+            self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
             return None
         old_id = str(pointer.get("task_id") or "")
-        new_id = self.task_id_for(repo, pr_number, new_head)
-        if old_id and self._load(new_id) is not None:
-            # new_head already has a task: this is a late/out-of-order
-            # redelivery of an OLDER head. Never supersede the current
-            # pointer task with a known older head (that would corrupt the
-            # current head's state and dangle the pointer).
+        base_id = self.task_id_for(repo, pr_number, new_head)
+        existing_new = self._load(base_id) if base_id else None
+        if existing_new is not None and existing_new.stage is not Stage.SUPERSEDED:
+            # new_head already has a live task: a late/out-of-order
+            # redelivery of an older head. Never supersede the current
+            # pointer task in that case.
             return None
+        # Determine the new task id: a fresh mint for a never-seen head, or a
+        # #gen replacement when returning to a superseded head (A->B->A).
+        if existing_new is not None:
+            gen = int(pointer.get("generation") or existing_new.generation or 1) + 1
+            new_id = f"{base_id}#gen{gen}"
+        else:
+            gen = int(pointer.get("generation") or 1) + 1
+            new_id = base_id
         old = self._load(old_id) if old_id else None
         if old is None:
-            self.ensure_task(repo, pr_number, new_head)
+            if existing_new is not None:
+                self._mint_replacement(repo, pr_number, new_head, existing_new, gen, new_id, manifest_hash)
+            else:
+                self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
             return None
         if old.stage is not Stage.SUPERSEDED:
             with self.backend.lock(f"wflock:{old_id}"):
@@ -532,8 +613,36 @@ class TaskMaster:
                      "reason": "new_head_pushed", "at": _now_iso(), "version": old.version}
                 )
                 self._save(old)
-        self.ensure_task(repo, pr_number, new_head)
+        if existing_new is not None:
+            self._mint_replacement(repo, pr_number, new_head, existing_new, gen, new_id, manifest_hash)
+        else:
+            self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
         return old
+
+    def _mint_replacement(
+        self, repo: str, pr_number: int, new_head: str, base_rec: TaskRecord,
+        generation: int, replacement_id: str, manifest_hash: str | None,
+    ) -> TaskRecord:
+        replacement = self._load(replacement_id)
+        if replacement is None:
+            replacement = TaskRecord(
+                task_id=replacement_id,
+                repo=base_rec.repo,
+                pr_number=int(pr_number),
+                head_sha=new_head,
+                eval_id=base_rec.eval_id,
+                manifest_hash=manifest_hash if manifest_hash is not None else base_rec.manifest_hash,
+                stage=Stage.NEW,
+                generation=generation,
+                version=1,
+                budget_mode=base_rec.budget_mode,
+                history=[{"from": None, "to": Stage.NEW.value, "reason": "created",
+                          "at": _now_iso(), "version": 1}],
+            )
+            if not self.backend.nx_set(_task_key(replacement_id), replacement.model_dump_json()):
+                replacement = self._load(replacement_id) or replacement
+        self._write_pointer(repo, pr_number, replacement.task_id, new_head, replacement.generation)
+        return replacement
 
     def claim_delivery(self, delivery_id: str) -> bool:
         """NX dedupe for webhook deliveries: True the first time only."""

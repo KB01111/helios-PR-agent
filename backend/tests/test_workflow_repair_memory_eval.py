@@ -256,6 +256,20 @@ def test_repair_start_returns_state_and_preserves_attempts():
     assert [a.failure_signature for a in loop.attempts] == ["a"]
 
 
+def test_repair_pending_outcome_not_repeated_failure_baseline():
+    loop = _loop(max_iterations=5)
+    loop.record(_outcome(iteration=1, progress=True, failure_signature="sig-a", ci_state="failed"))
+    waited = loop.record(
+        _outcome(iteration=2, progress=True, failure_signature="sig-b", ci_state="pending"))
+    assert waited.action == repair.LoopAction.WAIT_CI
+    # Baseline is still the last COMPLETED iteration (sig-a), not the pending
+    # sig-b outcome: a completed sig-b is new information, not a repeat.
+    third = loop.record(
+        _outcome(iteration=3, progress=True, failure_signature="sig-b", ci_state="failed"))
+    assert third.action == repair.LoopAction.CONTINUE
+    assert loop.last_completed_outcome.failure_signature == "sig-b"
+
+
 # ---------------------------------------------------------------------------
 # reviewer_memory
 # ---------------------------------------------------------------------------

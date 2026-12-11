@@ -1,6 +1,8 @@
 """Additive workflow package: context ledger, finding unification, impact.
 
-Importable without store/redis. Not wired into main/pipeline yet.
+Importable without store/redis. Shadow integration: wired into the webhook
+and workflow endpoint in main.py for observation only -- it does not
+enforce merges or replace the published readiness decision.
 """
 from .context import (
     AgentTaskResult,

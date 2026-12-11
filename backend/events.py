@@ -17,6 +17,7 @@ redeliveries by ``X-GitHub-Delivery``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -120,11 +121,85 @@ def mark_dirty(repo: str, pr_number: int) -> str | None:
     return token
 
 
+def _activity_entry_is_bot(entry: Any) -> bool:
+    """True when a stored activity entry was authored by a bot."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("is_bot") is True:
+        return True
+    if str(entry.get("author_type") or "") == "Bot":
+        return True
+    for key in ("author", "author_login", "login", "sender", "user"):
+        val = entry.get(key)
+        login = ""
+        if isinstance(val, dict):
+            login = str(val.get("login") or "")
+        elif isinstance(val, str):
+            login = val
+        if login.lower().endswith("[bot]"):
+            return True
+    return False
+
+
+def _trim_activity_newest_first(
+    newest_first: list[dict[str, Any]], cap: int
+) -> list[dict[str, Any]]:
+    """Trim to ``cap`` entries, evicting the oldest BOT entries first.
+
+    Human entries are only evicted (oldest first) when every retained entry
+    is human, so a bot flood cannot evict human activity that thread/review
+    state derivation still needs.
+    """
+    retained = list(newest_first)
+    excess = len(retained) - max(1, int(cap))
+    if excess <= 0:
+        return retained
+    idx = len(retained) - 1
+    while excess > 0 and idx >= 0:
+        if _activity_entry_is_bot(retained[idx]):
+            del retained[idx]
+            excess -= 1
+        idx -= 1
+    while excess > 0 and retained:
+        retained.pop()  # oldest remaining (all human)
+        excess -= 1
+    return retained
+
+
 def record_pr_activity(repo: str, pr_number: int, entry: dict[str, Any], *, dirty: bool = True) -> None:
     if not dm.valid_repo(repo) or pr_number <= 0:
         return
     entry = {"at": _now(), **entry}
-    store.rlpush_json_capped(dm.activity_key(repo, pr_number), entry, dm.ACTIVITY_CAP, ex=dm.ACTIVITY_TTL_S)
+    key = dm.activity_key(repo, pr_number)
+    cap = dm.ACTIVITY_CAP
+    existing: list[dict[str, Any]] | None = None
+    try:
+        rows = store.rlrange_json(key, 0, cap - 1)
+        existing = [r for r in rows if isinstance(r, dict)]
+    except Exception:
+        existing = None
+    if existing is not None and len(existing) >= cap:
+        # Full: rebuild under a lock, evicting oldest bots first (see
+        # _trim_activity_newest_first) instead of blindly dropping the tail.
+        done = False
+        try:
+            with store.key_lock(f"activity:{key}"):
+                try:
+                    rows = store.rlrange_json(key, 0, cap - 1)
+                    current = [r for r in rows if isinstance(r, dict)]
+                except Exception:
+                    current = existing
+                retained = _trim_activity_newest_first([entry] + current, cap)
+                store.rdelete(key)
+                for item in reversed(retained):
+                    store.rlpush_json_capped(key, item, cap, ex=dm.ACTIVITY_TTL_S)
+                done = True
+        except Exception:
+            done = False
+        if not done:
+            store.rlpush_json_capped(key, entry, cap, ex=dm.ACTIVITY_TTL_S)
+    else:
+        store.rlpush_json_capped(key, entry, cap, ex=dm.ACTIVITY_TTL_S)
     if dirty:
         mark_dirty(repo, pr_number)
 
@@ -292,10 +367,14 @@ def sync_installed_repos_to_agents(
     can supply one; installation webhooks carry no Clerk tenant mapping —
     repo attachment is scoped to that tenant's reviewers and a created
     default reviewer is stamped with it (under a tenant-specific id so it
-    cannot collide with another tenant's default). ``None``/``"default"``
-    preserves the legacy cross-agent behaviour. Detach on removal stays
-    global: an uninstalled repo is detached everywhere. A full tenancy
-    rewrite (mapping GitHub installations to tenants) is deferred.
+    cannot collide with another tenant's default). Candidate repos are
+    additionally restricted to repos already in that tenant's agents'
+    ``target_repos`` (union) — a tenant with no agents/repos yet gets
+    nothing attached, so another org's installed repo can never be pulled
+    into this tenant's reviewer. ``None``/``"default"`` preserves the legacy
+    cross-agent behaviour. Detach on removal stays global: an uninstalled
+    repo is detached everywhere. A full tenancy rewrite (mapping GitHub
+    installations to tenants) is deferred.
     """
     scoped_tid = _sync_tenant_id(tenant_id)
     if scoped_tid == "default":
@@ -334,6 +413,20 @@ def sync_installed_repos_to_agents(
             if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")
             and (not scoped_tid or str(ag.get("tenant_id") or "default") == scoped_tid)
         ]
+        # Tenant scope: only repos this tenant already targets (union over
+        # ALL of the tenant's agents) are eligible candidates. With no
+        # tenant agents/repos yet this empties the candidate set, so sync
+        # attaches nothing rather than claiming arbitrary installations.
+        if scoped_tid:
+            tenant_existing = {
+                str(r).lower()
+                for ag in agents
+                if str(ag.get("tenant_id") or "default") == scoped_tid
+                for r in (ag.get("target_repos") or [])
+                if isinstance(r, str)
+            }
+            clean_add = [r for r in clean_add if r.lower() in tenant_existing]
+
         newly_enabled: list[str] = []
         covered = {
             str(r).lower()
@@ -346,8 +439,10 @@ def sync_installed_repos_to_agents(
             if not reviewers:
                 default_id = "default-reviewer"
                 if scoped_tid:
-                    suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", scoped_tid).strip("-.") or "tenant"
-                    default_id = f"default-reviewer-{suffix}"[:80].rstrip("-.")
+                    # Hash suffix: sanitized tenant ids collide ("org_a" vs
+                    # ".org_a"); sha256[:12] cannot.
+                    suffix = hashlib.sha256(scoped_tid.encode("utf-8")).hexdigest()[:12]
+                    default_id = f"default-reviewer-{suffix}"
                 default_agent: dict[str, Any] = {
                     "id": default_id,
                     "enabled": True,
@@ -547,6 +642,7 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
         "author_type": _str(comment, "user", "type"),
         "is_bot": _author_is_bot(comment.get("user")),
         "association": _str(comment, "author_association"),
+        "commit_id": _str(comment, "commit_id"),
         "mentions_agent": mentions_agent(_str(comment, "body")),
     }
     await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)

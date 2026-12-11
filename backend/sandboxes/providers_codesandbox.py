@@ -110,6 +110,15 @@ class CodeSandboxProvider:
 
         if (os.environ.get("HELIOS_CODESANDBOX_EXEC") or "").strip() == "1":
             if pr_context.get("repo") and pr_context.get("sha"):
+                if not pr_context.get("test_command"):
+                    # Precheck BEFORE provisioning a VM: checkout alone is
+                    # not execution evidence, so never create a sandbox that
+                    # cannot verify anything. Legacy review fallback instead.
+                    logs.append(
+                        "codesandbox: HELIOS_CODESANDBOX_EXEC=1 but pr_context lacks "
+                        "test_command — review fallback (no sandbox provisioned)."
+                    )
+                    return await self._review_fallback(agent_config, pr_context, logs)
                 return await self._run_cloud_exec(agent_config, pr_context, logs, token)
             logs.append("codesandbox: HELIOS_CODESANDBOX_EXEC=1 but pr_context lacks repo/sha — review fallback.")
 
@@ -136,22 +145,27 @@ class CodeSandboxProvider:
 
         from .execution import ExecutionStatus, execution_gate_satisfied
 
-        def _scrub(text: object) -> str:
+        def _scrub(text: object, limit: int | None = 200) -> str:
             out = str(text or "")
             if token:
                 out = out.replace(token, "[redacted]")
-            return out[:200]
+            return out[:limit] if limit is not None else out
 
         repo = str(pr_context.get("repo", ""))
         sha = str(pr_context.get("sha", ""))
         backend = CodeSandboxCloudBackend(repo=repo)
         started = time.monotonic()
+        # Tracked so the finally block can append the deletion-unconfirmed
+        # log line to the exact dict being returned (fallback dicts copy the
+        # logs list, so appending to ``logs`` alone would not surface).
+        pending_result: dict[str, Any] | None = None
         try:
             workspace_id = await backend.create_workspace()
             if not workspace_id:
                 reason = _scrub(getattr(backend, "_unavailable_reason", "") or "unavailable")
                 logs.append(f"codesandbox: cloud exec unavailable ({reason}) — review fallback.")
-                return await self._review_fallback(agent_config, pr_context, logs)
+                pending_result = await self._review_fallback(agent_config, pr_context, logs)
+                return pending_result
             ref = await backend.checkout_snapshot(sha)
             logs.append(f"codesandbox: cloud workspace {workspace_id} checked out {ref}.")
             test_command = pr_context.get("test_command")
@@ -174,7 +188,8 @@ class CodeSandboxProvider:
                     except OSError:
                         output_text = ""
                 if output_text:
-                    execution["output"] = _scrub(output_text)[:4000]
+                    # Redact the full text first, then truncate the excerpt.
+                    execution["output"] = _scrub(output_text, limit=4000)
                 if (
                     result.execution_status in (ExecutionStatus.UNAVAILABLE, ExecutionStatus.TIMED_OUT)
                     or result.exit_code is None
@@ -189,6 +204,7 @@ class CodeSandboxProvider:
                     )
                     fallback = await self._review_fallback(agent_config, pr_context, logs)
                     fallback["execution"] = execution
+                    pending_result = fallback
                     return fallback
                 logs.append(
                     "codesandbox: cloud test command finished "
@@ -204,6 +220,7 @@ class CodeSandboxProvider:
                     )
                     fallback = await self._review_fallback(agent_config, pr_context, logs)
                     fallback["execution"] = execution
+                    pending_result = fallback
                     return fallback
             else:
                 logs.append(
@@ -229,25 +246,38 @@ class CodeSandboxProvider:
                 }
                 fallback = await self._review_fallback(agent_config, pr_context, logs)
                 fallback["execution"] = execution
+                pending_result = fallback
                 return fallback
+            # Verified success: still run the review (the sandbox was
+            # verification evidence, not the review itself) and attach the
+            # execution dict. Status stays completed_fallback (honest: the
+            # review ran via the fallback path) with real cloud cpu time.
             elapsed = round(time.monotonic() - started, 2)
-            return {
-                "provider": "codesandbox",
-                "status": "completed",
-                "logs": logs,
-                "diff": "",
-                "cpu_seconds": elapsed,
-                "pr_comment_posted": False,
-                "execution": execution,
-            }
+            pending_result = await self._review_fallback(agent_config, pr_context, logs)
+            pending_result["execution"] = execution
+            pending_result["cpu_seconds"] = elapsed
+            return pending_result
         except Exception as exc:  # noqa: BLE001 - honest fallback, class/message only
             logs.append(f"codesandbox: cloud exec failed ({_scrub(f'{type(exc).__name__}: {exc}')}) — review fallback.")
-            return await self._review_fallback(agent_config, pr_context, logs)
+            pending_result = await self._review_fallback(agent_config, pr_context, logs)
+            return pending_result
         finally:
+            destroyed = False
+            had_workspace = bool(getattr(backend, "workspace_id", "") or "")
             try:
-                await backend.destroy_workspace()
+                destroyed = await backend.destroy_workspace()
             except Exception:  # noqa: BLE001 - teardown must never mask the result
-                pass
+                destroyed = False
+            if not destroyed and had_workspace:
+                line = "codesandbox: sandbox deletion unconfirmed (id retained for retry)"
+                logs.append(line)
+                if pending_result is not None:
+                    result_logs = pending_result.get("logs")
+                    if isinstance(result_logs, list):
+                        if line not in result_logs:
+                            result_logs.append(line)
+                    else:
+                        pending_result["logs"] = [line]
 
     async def _review_fallback(self, agent_config: dict, pr_context: dict,
                                logs: list[str]) -> dict:

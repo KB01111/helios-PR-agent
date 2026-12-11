@@ -119,6 +119,8 @@ def evaluate_gate(
     but none performed) likewise yields VERIFICATION_INCOMPLETE; only
     ``"full"`` / ``"targeted"`` count as satisfied levels. Unknown required
     signals (``incomplete_signals``) can never yield MERGE_READY.
+    Any ``verification_level`` outside the allowlist {full, targeted, none}
+    (including "unknown", "" or garbage) is incomplete/unknown.
     """
     failing = [_name(c) for c in (failing_checks or ())]
     pending = [_name(c) for c in (pending_checks or ())]
@@ -211,6 +213,16 @@ def evaluate_gate(
         incomplete.append("verification_level_none")
         blockers.append(GateBlocker(
             code="verification_missing", text="required verification level is 'none' (not performed)",
+        ))
+    elif str(verification_level).strip().lower() not in ("full", "targeted"):
+        # Allowlist: any other string ("unknown", "", garbage, ...) is
+        # unrecognized evidence and fails closed as unknown.
+        verification_incomplete = True
+        if "verification_level_unknown" not in incomplete:
+            incomplete.append("verification_level_unknown")
+        blockers.append(GateBlocker(
+            code="verification_unknown",
+            text=f"unrecognized verification level: {verification_level!r}",
         ))
     if not verification_evidence_ok:
         verification_incomplete = True

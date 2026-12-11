@@ -89,6 +89,13 @@ class _HelperTimeout(Exception):
     """Internal: helper did not reply within the allotted timeout."""
 
 
+class _HelperLimitExceeded(RuntimeError):
+    """Internal: helper reply exceeded the stream limit (helper terminated)."""
+
+
+_HELPER_STREAM_LIMIT = 16 * 1024 * 1024
+
+
 class CodeSandboxCloudBackend:
     """ExecutionBackend backed by a real CodeSandbox VM via the SDK helper."""
 
@@ -223,7 +230,17 @@ class CodeSandboxCloudBackend:
         # Explicit operator opt-in: vars prefixed HELIOS_CODESANDBOX_ENV_ are
         # forwarded to the helper (e.g. HELIOS_CODESANDBOX_ENV_NODE_EXTRA_CA_CERTS,
         # proxy settings for the SDK). Nothing else leaks through.
-        env.update({k: v for k, v in os.environ.items() if k.startswith("HELIOS_CODESANDBOX_ENV_")})
+        # General rule: HELIOS_CODESANDBOX_ENV_NODE_* maps to NODE_* in the
+        # child (e.g. ..._NODE_EXTRA_CA_CERTS -> NODE_EXTRA_CA_CERTS, which
+        # Node itself reads); any other prefixed var is forwarded as-is.
+        for _k, _v in os.environ.items():
+            if not _k.startswith("HELIOS_CODESANDBOX_ENV_"):
+                continue
+            _stripped = _k[len("HELIOS_CODESANDBOX_ENV_"):]
+            if _stripped.startswith("NODE_"):
+                env[_stripped] = _v
+            else:
+                env[_k] = _v
         env["CSB_API_KEY"] = self._token()
         self._proc = await asyncio.create_subprocess_exec(
             self._node_bin(),
@@ -232,6 +249,7 @@ class CodeSandboxCloudBackend:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_HELPER_STREAM_LIMIT,
         )
         self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
         return self._proc
@@ -268,20 +286,39 @@ class CodeSandboxCloudBackend:
     async def _call(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         """One JSON-lines RPC. Raises _HelperTimeout / RuntimeError honestly."""
         async with self._get_lock():
-            proc = await self._spawn()
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
             try:
-                line = await asyncio.wait_for(
-                    proc.stdout.readline(), timeout=max(0.001, float(timeout_s))
-                )
-            except asyncio.TimeoutError as exc:
-                # Reply stream is now desynchronised; kill the helper. The
-                # workspace id is kept so a later call can resume it.
+                proc = await self._spawn()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+                try:
+                    line = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=max(0.001, float(timeout_s))
+                    )
+                except asyncio.TimeoutError as exc:
+                    # Reply stream is now desynchronised; kill the helper. The
+                    # workspace id is kept so a later call can resume it.
+                    self._connected = False
+                    await self._terminate_helper()
+                    raise _HelperTimeout("codesandbox helper timed out") from exc
+                except asyncio.LimitOverrunError as exc:
+                    # Reply exceeded the stream limit; the stream is desynced,
+                    # so terminate the helper. Callers map this to FAILED
+                    # (run_command) / "" (create_workspace), never success.
+                    self._connected = False
+                    await self._terminate_helper()
+                    raise _HelperLimitExceeded(
+                        "codesandbox helper reply exceeded stream limit"
+                    ) from exc
+            except asyncio.CancelledError:
+                # A stale reply must never be read by the next call: kill the
+                # helper and clear proc, then propagate the cancellation.
                 self._connected = False
-                await self._terminate_helper()
-                raise _HelperTimeout("codesandbox helper timed out") from exc
+                try:
+                    await self._terminate_helper()
+                except asyncio.CancelledError:
+                    self._proc = None
+                raise
             if not line:
                 self._connected = False
                 self._proc = None
@@ -501,6 +538,16 @@ class CodeSandboxCloudBackend:
             self._unavailable_reason = self._scrub(f"{type(exc).__name__}: {exc}")
             return ""
         if not reply.get("ok") or not reply.get("id"):
+            # Connect may fail/time out after the sandbox exists; the helper
+            # returns its id (e.g. on connect_timeout) so we can retain it
+            # for destroy/retry instead of leaking an orphaned VM.
+            if reply.get("id"):
+                self._workspace_id = str(reply["id"])
+                self._remote_workspace_path = str(
+                    reply.get("workspacePath") or self._remote_workspace_path or ""
+                )
+                self._connected = False
+                self._paused = False
             self._unavailable_reason = self._scrub(reply.get("error") or "create_failed")
             return ""
         self._workspace_id = str(reply["id"])
@@ -743,7 +790,13 @@ class CodeSandboxCloudBackend:
         if not reply.get("ok"):
             detail = self._scrub(reply.get("error") or "resume_failed")
             raise RuntimeError(f"codesandbox cloud resume failed: {detail}")
+        previous_id = self._workspace_id
         self._workspace_id = str(reply.get("id") or target)
+        if self._workspace_id != previous_id:
+            # A different workspace has no checkout attribution or artifacts
+            # from the previous one until checkout is called again.
+            self._code_sha_or_candidate_hash = ""
+            self._artifacts = []
         if reply.get("workspacePath"):
             self._remote_workspace_path = str(reply["workspacePath"])
         self._connected = True
@@ -769,11 +822,23 @@ class CodeSandboxCloudBackend:
         await self._terminate_helper()
         return True
 
+    @staticmethod
+    def _is_not_found_error(text: Any) -> bool:
+        lowered = str(text or "").lower()
+        return "not found" in lowered or "404" in lowered or "gone" in lowered
+
     async def destroy_workspace(self, *_args: Any, **_kwargs: Any) -> bool:
-        """Delete the remote sandbox (by id when no client is connected)."""
+        """Delete the remote sandbox (by id when no client is connected).
+
+        The workspace id is retained when the remote delete is not
+        confirmed (``ok: false`` / helper failure) so a later destroy can
+        retry by id; it is cleared only on ``ok: true`` or a not-found /
+        gone error (the sandbox is already gone).
+        """
         had_id = bool(self._workspace_id)
         had_proc = self._proc is not None and self._proc.returncode is None
         deleted = False
+        clear = False
         try:
             if had_proc:
                 try:
@@ -781,28 +846,48 @@ class CodeSandboxCloudBackend:
                         {"action": "destroy", "id": self._workspace_id},
                         timeout_s=self.create_timeout_s,
                     )
-                    deleted = bool(reply.get("ok")) and had_id
-                except Exception:  # noqa: BLE001 - reported via False below
+                    if reply.get("ok"):
+                        deleted = True
+                        clear = True
+                    else:
+                        clear = self._is_not_found_error(reply.get("error"))
+                except Exception as exc:  # noqa: BLE001 - reported via False below
                     deleted = False
+                    clear = self._is_not_found_error(f"{type(exc).__name__}: {exc}")
             elif had_id and not self._availability_reason():
+                # Helper is dead/absent but we still have the id: spawn a
+                # fresh helper and delete by id.
                 try:
                     reply = await self._call(
                         {"action": "destroy", "id": self._workspace_id},
                         timeout_s=self.create_timeout_s,
                     )
-                    deleted = bool(reply.get("ok"))
-                except Exception:  # noqa: BLE001
+                    if reply.get("ok"):
+                        deleted = True
+                        clear = True
+                    else:
+                        clear = self._is_not_found_error(reply.get("error"))
+                except Exception as exc:  # noqa: BLE001
                     deleted = False
+                    clear = self._is_not_found_error(f"{type(exc).__name__}: {exc}")
         finally:
             await self._terminate_helper()
-            if self._local_dir is not None:
-                shutil.rmtree(self._local_dir, ignore_errors=True)
-            self._local_dir = None
-            self._workspace_id = ""
-            self._remote_workspace_path = ""
-            self._code_sha_or_candidate_hash = ""
-            self._artifacts = []
-            self._snapshot_ref = ""
-            self._connected = False
-            self._paused = False
+            if clear or not had_id:
+                if self._local_dir is not None:
+                    shutil.rmtree(self._local_dir, ignore_errors=True)
+                self._local_dir = None
+                self._workspace_id = ""
+                self._remote_workspace_path = ""
+                self._code_sha_or_candidate_hash = ""
+                self._artifacts = []
+                self._snapshot_ref = ""
+                self._connected = False
+                self._paused = False
+            else:
+                # Deletion unconfirmed: retain the id (and its snapshot ref)
+                # so destroy can be retried by id.
+                self._connected = False
+                self._paused = False
+                if self._workspace_id:
+                    self._snapshot_ref = self._workspace_id
         return bool(deleted and had_id)

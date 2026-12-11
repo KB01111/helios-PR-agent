@@ -1689,7 +1689,7 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
     else:
         manifest = existing_manifest
     taskmaster = TaskMaster(StoreTaskBackend(store))
-    pointer_raw = store.rget(f"wfhead:{repo}:{int(pr_number)}")
+    pointer_raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
     existing_head = None
     if pointer_raw:
         try:
@@ -1698,11 +1698,86 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             pointer = None
         if isinstance(pointer, dict):
             existing_head = str(pointer.get("head_sha") or "") or None
+    # Out-of-order redelivery guard: a payload whose PR updated_at predates
+    # the last processed event must never supersede the current head (a
+    # genuine A->B->A force-push carries a NEWER updated_at and proceeds).
+    _pr_payload = payload.get("pull_request") if isinstance(payload, dict) else None
+    _event_at = str(_pr_payload.get("updated_at") or "") if isinstance(_pr_payload, dict) else ""
+    _order_key = f"wfhead-event:{repo.lower()}:{int(pr_number)}"
+    if _event_at:
+        try:
+            _stored_at = store.rget(_order_key) or ""
+            if _stored_at and _event_at < _stored_at:
+                return
+        except Exception:
+            pass
     if existing_head and existing_head != head_sha:
         taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha)
-    task, _created = taskmaster.ensure_task(
-        repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash
-    )
+
+    def _stage_value(rec: Any) -> str:
+        stage = getattr(rec, "stage", None)
+        return str(getattr(stage, "value", stage) or "")
+
+    def _current_task_for_head() -> Any:
+        """Pointer task when it already targets this head, else None.
+
+        ``ensure_task`` may replay a SUPERSEDED record (return-to-previous-SHA:
+        A->B->A), which must never be treated as the current task. A parallel
+        TaskMaster ``current_task`` (when present) is tried defensively.
+        """
+        try:
+            current_fn = getattr(taskmaster, "current_task", None)
+            if callable(current_fn):
+                for args in ((repo, int(pr_number), head_sha), (repo, int(pr_number))):
+                    try:
+                        rec = current_fn(*args)
+                    except TypeError:
+                        continue
+                    except Exception:
+                        break
+                    if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                        return rec
+        except Exception:
+            pass
+        try:
+            raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+            if not raw:
+                return None
+            ptr = json.loads(raw)
+            if not isinstance(ptr, dict):
+                return None
+            ptr_task_id = str(ptr.get("task_id") or "")
+            if not ptr_task_id:
+                return None
+            rec = None
+            get_task = getattr(taskmaster, "get_task", None)
+            if callable(get_task):
+                rec = get_task(ptr_task_id)
+            if rec is None:
+                load = getattr(taskmaster, "_load", None)
+                if callable(load):
+                    rec = load(ptr_task_id)
+            if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                return rec
+        except Exception:
+            return None
+        return None
+
+    task = _current_task_for_head()
+    if task is None:
+        task, _created = taskmaster.ensure_task(
+            repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash
+        )
+        if task is not None and _stage_value(task) == "SUPERSEDED":
+            # Replayed superseded record (A->B->A without a replacement):
+            # never stamp a manifest_built payload from it as current.
+            resolved = _current_task_for_head()
+            if resolved is not None and _stage_value(resolved) != "SUPERSEDED":
+                task = resolved
+            else:
+                return
+    elif _stage_value(task) == "SUPERSEDED":
+        return
     # Shadow only: stage stays NEW (no transitions are claimed here).
     ledger.append_event(
         repo,
@@ -1720,6 +1795,11 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             },
         ),
     )
+    if _event_at:
+        try:
+            store.rset(_order_key, _event_at)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -3365,12 +3445,15 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
 
+    storage_read_failed = False
+
     # --- stored readiness (same source as the readiness endpoint) ---
     report: dict[str, Any] | None = None
     try:
         stored = merge_mod.get_stored_readiness(repo, pr_num)
         report = stored if isinstance(stored, dict) else None
     except Exception as exc:
+        storage_read_failed = True
         log.warning("workflow: stored readiness read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
     report_head = str(report.get("head_sha") or "").strip() or None if report else None
 
@@ -3402,17 +3485,20 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         if task is None and report_head:
             task = taskmaster.get_task(taskmaster.task_id_for(repo, pr_num, report_head))
     except Exception as exc:
+        storage_read_failed = True
         log.warning("workflow: task read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
-    # --- ledger events + manifest (per head; report head first, then task head) ---
+    # --- ledger events + manifest (per head; task/pointer head first, then
+    # report head — a stale report must not shadow the current head) ---
     raw_events: list[Any] = []
     projected = None
     manifest_obj = None
     coverage_complete: bool | None = None
     coverage_gaps: list[str] = []
+    task_head = str(task.head_sha) if task else None
     head_candidates = [
         h for h in dict.fromkeys(
-            [report_head, str(task.head_sha) if task else None, pointer_head]
+            [task_head, pointer_head, report_head]
         ) if h
     ]
     try:
@@ -3465,6 +3551,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                     coverage_complete = not manifest_gaps
             coverage_gaps = manifest_gaps
     except Exception as exc:
+        storage_read_failed = True
         log.warning("workflow: ledger/manifest read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
     events_out: list[dict[str, Any]] = []
@@ -3476,11 +3563,12 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             "summary": str(payload.get("summary") or payload.get("reason") or ""),
         })
 
+    # Single-head snapshot: task/pointer head wins over a stale report head.
     head_sha = (
-        report_head
-        or (str(task.head_sha) if task else None)
-        or (str(projected.head_sha) if projected is not None else None)
+        task_head
         or pointer_head
+        or report_head
+        or (str(projected.head_sha) if projected is not None else None)
         or (head_candidates[0] if head_candidates else None)
     )
 
@@ -3491,11 +3579,23 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             from workflow.collector import detect_provider
         except ImportError:  # pragma: no cover - repo-root import layout
             from backend.workflow.collector import detect_provider  # type: ignore[no-redef]
-        seen_providers: set[str] = set()
+        own_slugs = {
+            s.lower()
+            for s in {
+                (os.getenv("GITHUB_APP_SLUG") or "").strip(),
+                (github_app.app_slug() or "").strip(),
+                (github_app.hosted_slug() or "").strip()
+                if hasattr(github_app, "hosted_slug")
+                else "",
+            }
+            if s
+        }
+        provider_states: dict[str, str] = {}
         for entry in events.pr_activity(repo, pr_num, limit=100) or []:
             if not isinstance(entry, dict):
                 continue
-            if str(entry.get("kind") or "") not in ("review", "review_comment"):
+            kind = str(entry.get("kind") or "")
+            if kind not in ("review", "review_comment"):
                 continue
             login = ""
             for key in ("author", "sender", "user", "author_login", "login"):
@@ -3506,16 +3606,33 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 if isinstance(val, str) and val:
                     login = val
                     break
-            if "pr-agent" in login.lower():
-                continue  # own bot activity is never external evidence
+            login_low = login.lower()
+            # Own Helios App is never external evidence.
+            if "pr-agent" in login_low or any(
+                login_low in (slug, f"{slug}[bot]") for slug in own_slugs
+            ):
+                continue
+            # A human author (type "User", or is_bot explicitly False with a
+            # non-Bot type) stays human even if the login matches a provider.
+            author_type = str(entry.get("author_type") or "")
+            if author_type == "User":
+                continue
+            if entry.get("is_bot") is False and author_type and author_type != "Bot":
+                continue
             entry_commit = str(entry.get("commit_id") or "")
             if entry_commit and head_sha and entry_commit.lower() != str(head_sha).lower():
                 continue  # review of an older head is not current-head evidence
             provider = detect_provider(login)
-            if provider == "human" or provider in seen_providers:
+            if provider == "human":
                 continue
-            seen_providers.add(provider)
-            external_providers.append({"provider": provider, "state": "COMPLETED"})
+            state = "COMPLETED" if kind == "review" else "IN_PROGRESS"
+            if provider not in provider_states:
+                provider_states[provider] = state
+            elif state == "COMPLETED":
+                provider_states[provider] = "COMPLETED"
+        external_providers = [
+            {"provider": p, "state": s} for p, s in provider_states.items()
+        ]
     except Exception as exc:
         log.warning("workflow: external provider scan failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
@@ -3525,15 +3642,18 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
     # nice_to_have, code, text, url, done} -- there is no incomplete/signals
     # field on the model, and no safety fields): open blocker items become
     # open_blockers (severity "blocker"); incomplete flags are taken from the
-    # stored dict only if actually exposed, else a single
-    # "readiness_signals_unknown" when the report head cannot be verified
-    # against the task/pointer head; safety is derived from item codes /
+    # stored dict only if actually exposed, else always a single
+    # "readiness_signals_unknown" (a verified head does not prove the
+    # persisted report exposed its incomplete signals); safety is derived
+    # from item codes /
     # explicit flags only, else False. collection_complete is False until an
     # external provider is observed (honest shadow semantics: the gate is
     # advisory, so this shows WAITING_FOR_REVIEW rather than MERGE_READY).
     # manifest_complete mirrors manifest coverage (absent manifest = False).
     gate_out: dict[str, Any] | None = None
-    if report is not None:
+    # Gate only for the chosen (task/pointer) head: a stale report for an
+    # older head must not produce a current-head gate verdict.
+    if report is not None and report_head and head_sha and report_head == head_sha:
         try:
             try:
                 from workflow.gate import evaluate_gate
@@ -3558,9 +3678,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             if isinstance(exposed_incomplete, list):
                 incomplete_signals = [str(x) for x in exposed_incomplete if str(x).strip()]
             else:
-                known_head = (str(task.head_sha) if task else None) or pointer_head
-                head_verified = bool(known_head and report_head and known_head == report_head)
-                incomplete_signals = [] if head_verified else ["readiness_signals_unknown"]
+                incomplete_signals = ["readiness_signals_unknown"]
             decision = evaluate_gate(
                 head_sha=report_head or head_sha or "",
                 current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
@@ -3602,6 +3720,8 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         unified_findings = []
 
     if task is None and not raw_events and report is None:
+        if storage_read_failed:
+            raise HTTPException(status_code=503, detail="storage unavailable")
         raise HTTPException(status_code=404, detail="workflow state not available")
 
     risk_band = None

@@ -98,13 +98,16 @@ def _parse_python(text: str) -> tuple[list[str], list[str], list[tuple[int, str]
             for a in node.names:
                 imports.append(a.name)
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.append(node.module)
-                if node.level:
+            if node.level:
+                # Relative import: resolve ONLY against the package, never
+                # also as an absolute top-level module.
+                if node.module:
                     rel.append((node.level, node.module))
-            elif node.level:
-                for a in node.names:
-                    rel.append((node.level, a.name))
+                else:
+                    for a in node.names:
+                        rel.append((node.level, a.name))
+            elif node.module:
+                imports.append(node.module)
     # Calls -> symbols (spec: imports, defs/classes, calls->symbols)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -142,22 +145,43 @@ def _py_module_candidates(module: str, importer: str, level: int = 0) -> list[st
     return [f"{mod_path}.py", f"{mod_path}/__init__.py"]
 
 
+class _PathIndex:
+    """Path lookups built once per ``analyze_impact`` call."""
+
+    def __init__(self, paths: Any) -> None:
+        self.paths: set[str] = set(paths)
+        self.sorted_paths: list[str] = sorted(self.paths)
+        self.by_suffix: dict[str, list[str]] = {}
+        self.by_stem: dict[str, list[str]] = {}
+        for p in self.sorted_paths:
+            segs = p.split("/")
+            for i in range(len(segs)):
+                self.by_suffix.setdefault("/".join(segs[i:]), []).append(p)
+            stem = posixpath.splitext(segs[-1])[0]
+            self.by_stem.setdefault(stem, []).append(p)
+
+
+def _as_index(all_paths: Any) -> _PathIndex:
+    return all_paths if isinstance(all_paths, _PathIndex) else _PathIndex(all_paths)
+
+
 def _resolve_py(imports: list[str], rel: list[tuple[int, str]], importer: str,
-                all_paths: set[str]) -> set[str]:
+                all_paths: Any) -> set[str]:
+    index = _as_index(all_paths)
     targets: set[str] = set()
-    pathset = set(all_paths)
 
     def match(cands: list[str]) -> None:
         for c in cands:
-            if c in pathset:
+            if c in index.paths:
                 targets.add(c)
                 return
-        # suffix match: a/b/c.py provided as src/a/b/c.py etc.
+        # suffix match: a/b/c.py provided as src/a/b/c.py etc. (deterministic:
+        # by_suffix lists are in sorted-path order).
         for c in cands:
-            for p in pathset:
-                if p.endswith("/" + c) or p == c:
-                    targets.add(p)
-                    return
+            hits = index.by_suffix.get(c)
+            if hits:
+                targets.add(hits[0])
+                return
 
     for imp in imports:
         match(_py_module_candidates(imp, importer))
@@ -166,7 +190,16 @@ def _resolve_py(imports: list[str], rel: list[tuple[int, str]], importer: str,
     return targets
 
 
-def _resolve_ts(imports: list[str], importer: str, all_paths: set[str]) -> set[str]:
+def _core_segments(path: str) -> list[str]:
+    core = posixpath.splitext(path)[0]
+    if core.endswith("/index"):
+        core = core[: -len("/index")]
+    return [s for s in core.split("/") if s]
+
+
+def _resolve_ts(imports: list[str], importer: str, all_paths: Any,
+                warnings: list[str] | None = None) -> set[str]:
+    index = _as_index(all_paths)
     targets: set[str] = set()
     exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py"]
     base_dir = posixpath.dirname(importer)
@@ -177,18 +210,40 @@ def _resolve_ts(imports: list[str], importer: str, all_paths: set[str]) -> set[s
             for ext in exts:
                 cands.append(joined + ext)
                 cands.append(joined + "/index" + ext)
-        else:
-            stem = imp.lstrip("@/").split("/")[-1]
-            cands = [p for p in all_paths if posixpath.splitext(posixpath.basename(p))[0] == stem]
-        for c in cands:
-            if c in all_paths:
-                targets.add(c)
-                break
-        else:
-            for p in all_paths:
-                if p.endswith("/" + cands[0].lstrip("./")) if cands else False:
-                    targets.add(p)
+            for c in cands:
+                if c in index.paths:
+                    targets.add(c)
                     break
+            else:
+                for c in cands:
+                    hits = index.by_suffix.get(c.lstrip("./"))
+                    if hits:
+                        targets.add(hits[0])
+                        break
+        else:
+            # Bare/alias specifier (e.g. "@/b/client"): score candidates by
+            # longest matching suffix segments of the specifier path, never
+            # by unordered basename alone. Ties: sorted-first + warning.
+            imp_core = imp[2:] if imp.startswith("@/") else imp.lstrip("@/")
+            imp_segs = [s for s in imp_core.split("/") if s]
+            stem = imp_segs[-1] if imp_segs else ""
+            scored: list[tuple[int, str]] = []
+            for p in index.by_stem.get(stem, []):
+                cand_segs = _core_segments(p)
+                score = 0
+                while (score < len(imp_segs) and score < len(cand_segs)
+                       and imp_segs[-1 - score] == cand_segs[-1 - score]):
+                    score += 1
+                if score:
+                    scored.append((score, p))
+            if scored:
+                best = max(s for s, _p in scored)
+                tied = sorted(p for s, p in scored if s == best)
+                targets.add(tied[0])
+                if len(tied) > 1 and warnings is not None:
+                    warnings.append(
+                        f"ambiguous import '{imp}' in {importer}: tied "
+                        f"candidates {', '.join(tied)}; chose {tied[0]}")
     targets.discard(importer)
     return targets
 
@@ -224,6 +279,7 @@ def analyze_impact(
     symbols_by: dict[str, list[str]] = {}
     imports_by: dict[str, list[str]] = {}
     edges: dict[str, set[str]] = {p: set() for p in texts}  # importer -> importees
+    path_index = _PathIndex(texts.keys())
 
     for path in sorted(texts):
         text = texts[path]
@@ -236,12 +292,12 @@ def analyze_impact(
                 symbols, imports, rel = [], [], []
             symbols_by[path] = symbols
             imports_by[path] = imports
-            edges[path] = _resolve_py(imports, rel, path, set(texts))
+            edges[path] = _resolve_py(imports, rel, path, path_index)
         elif low.endswith(TS_EXTS):
             symbols, imports = _parse_ts(text)
             symbols_by[path] = symbols
             imports_by[path] = imports
-            edges[path] = _resolve_ts(imports, path, set(texts))
+            edges[path] = _resolve_ts(imports, path, path_index, warnings)
         else:
             unsupported.append(path)
             symbols_by[path] = []
@@ -273,7 +329,7 @@ def analyze_impact(
         complete=complete,
         indexed_files=len(texts),
         total_files=total,
-        truncated=False,
+        truncated=total > len(texts),
         omitted=missing_changed,
     )
 
@@ -285,22 +341,26 @@ def analyze_impact(
                 direct[importee].append(importer)
 
     transitive: dict[str, list[str]] = {}
+    transitive_full: dict[str, set[str]] = {}
     for path in texts:
+        # Full BFS for counting/risk; the stored list is capped for display.
         seen: list[str] = []
         queue = sorted(direct.get(path, []))
         qi = 0
         visited = set()
-        while qi < len(queue) and len(seen) < TRANSITIVE_CAP:
+        while qi < len(queue):
             cur = queue[qi]
             qi += 1
             if cur in visited or cur == path:
                 continue
             visited.add(cur)
-            seen.append(cur)
+            if len(seen) < TRANSITIVE_CAP:
+                seen.append(cur)
             for nxt in sorted(direct.get(cur, [])):
                 if nxt not in visited and nxt not in queue:
                     queue.append(nxt)
         transitive[path] = seen
+        transitive_full[path] = visited
 
     test_paths = sorted(p for p in texts if _is_test_path(p))
     files: list[FileImpact] = []
@@ -332,7 +392,7 @@ def analyze_impact(
         _k, fl = _classify(p)
         changed_flags |= fl
         changed_symbol_count += len(by_path[p].symbols)
-        transitive_total += len(transitive.get(p, [])) if complete else 0
+        transitive_total += len(transitive_full.get(p, set())) if complete else 0
         if _k not in ("test", "docs") and not by_path[p].matched_tests:
             missing_tests = True
 
@@ -365,7 +425,7 @@ def analyze_impact(
     all_matched_tests = sorted({t for p in changed_present for t in by_path[p].matched_tests})
     if complete:
         consumers = (", ".join(sorted({i for p in changed_present
-                                        for i in transitive.get(p, [])}))
+                                        for i in transitive_full.get(p, set())}))
                      or "none found in indexed files")
         contracts = ", ".join(changed_symbols) or "no public symbols found in indexed changed files"
         unverified = "none beyond indexed texts" if not warnings else "; ".join(warnings)
@@ -379,8 +439,8 @@ def analyze_impact(
     summary = {
         "what_changed": ", ".join(sorted(changed)) or "unknown: no changed paths provided",
         "why": "unknown: rationale not present in provided texts",
-        "affected": ", ".join(sorted({p for p in changed_present
-                                       for p in [p] + transitive.get(p, [])})) or "unknown",
+        "affected": ", ".join(sorted({q for p in changed_present
+                                       for q in [p] + sorted(transitive_full.get(p, set()))})) or "unknown",
         "consumers": consumers,
         "contracts": contracts,
         "regressions": "unknown: no execution evidence provided; regressions cannot be ruled out",

@@ -260,3 +260,135 @@ def test_select_specialists_high_risk_triggers_independent_verifier():
     assert "independent_verifier" in roles
     assert "security" in roles and "data" in roles
     assert select_specialists("high", set()) == ["primary_reviewer", "independent_verifier"]
+
+
+# -- CodeRabbit follow-ups: findings ------------------------------------------
+
+def test_normalize_confidence_huge_int_no_overflow():
+    assert normalize_confidence(10 ** 309) == 1.0
+    assert normalize_confidence(-(10 ** 309)) == 0.0
+    assert normalize_confidence("1e999") is None  # inf string stays unknown
+
+
+def test_root_cause_key_spanless_includes_line():
+    a = dict(file="app.py", category="bug", title="Null deref on config", start_line=10)
+    b = dict(a, start_line=99)
+    assert root_cause_key(a) != root_cause_key(b)
+    assert len(unify([a, b])) == 2
+
+
+def test_unify_stale_member_excluded_from_rep_and_conflict():
+    current = _finding(head_sha="bbb222", severity="major", verdict="confirmed")
+    stale = _finding(head_sha="oldsha", severity="critical", verdict="rejected", source="tool")
+    out = unify([stale, current], head_sha="bbb222")
+    assert len(out) == 1
+    assert not out[0].conflict  # stale member's verdict/severity ignored
+    assert out[0].validation_state != ValidationState.UNCERTAIN
+    assert out[0].finding.get("head_sha") == "bbb222"  # rep is current-head member
+    assert out[0].severity == "major"
+    assert set(out[0].sources) == {"llm", "tool"}  # stale source still listed
+
+
+def test_unify_duplicate_evidence_id_prefers_fresh():
+    fp = root_cause_key(_finding())
+    stale_ev = Evidence(evidence_id="dup", kind="check", source="ci",
+                        head_sha="oldsha", file="app.py", fingerprint=fp)
+    fresh_ev = Evidence(evidence_id="dup", kind="test_run", source="ci",
+                        head_sha="bbb222", file="app.py", fingerprint=fp)
+    out = unify([_finding()], [stale_ev, fresh_ev], head_sha="bbb222")
+    assert out[0].evidence_ids == ["dup"]  # once, the fresh record
+    assert out[0].validation_state == ValidationState.CONFIRMED
+    assert out[0].stale_evidence_ids == []
+
+
+def test_unify_unknown_head_never_confirms():
+    fp = root_cause_key(_finding())
+    ev = Evidence(evidence_id="evX", kind="test_run", source="ci",
+                  head_sha="whatever", file="app.py", fingerprint=fp)
+    out = unify([_finding(source="primary")], [ev])  # no head known anywhere
+    assert out[0].validation_state != ValidationState.CONFIRMED
+    assert out[0].validation_state == ValidationState.UNVERIFIED
+    ev2 = Evidence(evidence_id="evY", kind="llm", source="reviewer",
+                   head_sha="whatever", file="app.py", fingerprint=fp)
+    out2 = unify([_finding(source="primary")], [ev, ev2])
+    assert out2[0].validation_state == ValidationState.CORROBORATED
+
+
+def test_unify_outcome_blocks_confirmation():
+    fp = root_cause_key(_finding())
+    for outcome in ("not_executed", "not_run", "skipped", "unknown", "failed"):
+        ev = Evidence(evidence_id="evO", kind="test_run", source="ci",
+                      head_sha="bbb222", file="app.py", fingerprint=fp, outcome=outcome)
+        out = unify([_finding()], [ev], head_sha="bbb222")
+        assert out[0].validation_state != ValidationState.CONFIRMED, outcome
+    ev_ok = Evidence(evidence_id="evO", kind="test_run", source="ci",
+                     head_sha="bbb222", file="app.py", fingerprint=fp, outcome="passed")
+    assert unify([_finding()], [ev_ok], head_sha="bbb222")[0].validation_state == \
+        ValidationState.CONFIRMED
+
+
+def test_unify_resolved_remediation_not_restored_without_evidence():
+    out = unify([_finding(remediation_state="RESOLVED")])
+    assert out[0].remediation_state == RemediationState.OPEN
+    # A prior non-resolved member state is used instead of OPEN.
+    out2 = unify([_finding(severity="critical", remediation_state="RESOLVED"),
+                  _finding(remediation_state="PATCH_APPLIED")])
+    assert out2[0].remediation_state == RemediationState.PATCH_APPLIED
+
+
+# -- CodeRabbit follow-ups: impact --------------------------------------------
+
+def test_impact_truncated_flag():
+    report = analyze_impact(PY_TEXTS, changed_paths=["main.py"], total_files=99)
+    assert report.coverage.truncated is True
+    assert report.coverage.complete is False
+    ok = analyze_impact(PY_TEXTS, changed_paths=["main.py"])
+    assert ok.coverage.truncated is False
+
+
+def test_impact_transitive_cap_list_but_full_count_in_summary():
+    texts = {"base.py": "def f():\n    return 1\n"}
+    for i in range(25):
+        texts[f"mod{i:02d}.py"] = "from base import f\n\ndef g():\n    return f()\n"
+    report = analyze_impact(texts, changed_paths=["base.py"])
+    by_path = {f.path: f for f in report.files}
+    assert len(by_path["base.py"].importers_transitive) == 20  # stored list capped
+    # Summary (full fan-out) names all 25 importers.
+    for i in range(25):
+        assert f"mod{i:02d}.py" in report.summary["consumers"]
+
+
+def test_impact_relative_python_import_only_package():
+    texts = {
+        "api.py": "def top():\n    return 1\n",
+        "pkg/api.py": "def f():\n    return 2\n",
+        "pkg/mod.py": "from .api import f\n\ndef g():\n    return f()\n",
+        "pkg/mod2.py": "from . import api\n\ndef h():\n    return api.f()\n",
+    }
+    report = analyze_impact(texts, changed_paths=["pkg/api.py"])
+    by_path = {f.path: f for f in report.files}
+    assert set(by_path["pkg/api.py"].importers_direct) == {"pkg/mod.py", "pkg/mod2.py"}
+    assert by_path["api.py"].importers_direct == []  # no absolute-target leak
+
+
+def test_impact_ts_alias_longest_suffix_and_tie_warning():
+    texts = {
+        "src/b/client.ts": "export function client() { return 1; }\n",
+        "src/other/client.ts": "export function client() { return 2; }\n",
+        "src/main.ts": "import { client } from '@/b/client';\nclient();\n",
+    }
+    report = analyze_impact(texts, changed_paths=["src/b/client.ts"])
+    by_path = {f.path: f for f in report.files}
+    assert by_path["src/b/client.ts"].importers_direct == ["src/main.ts"]
+    assert by_path["src/other/client.ts"].importers_direct == []
+
+    tie_texts = {
+        "a/client.ts": "export function client() { return 1; }\n",
+        "b/client.ts": "export function client() { return 2; }\n",
+        "main.ts": "import { client } from '@/client';\nclient();\n",
+    }
+    tie = analyze_impact(tie_texts, changed_paths=["a/client.ts"])
+    tie_by = {f.path: f for f in tie.files}
+    assert tie_by["a/client.ts"].importers_direct == ["main.ts"]  # sorted-first
+    assert tie_by["b/client.ts"].importers_direct == []
+    assert any("ambiguous import" in w for w in tie.warnings)

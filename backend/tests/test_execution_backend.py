@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from sandboxes.execution import (
+    Capability,
     DisallowedCommandError,
     ExecutionResult,
     ExecutionStatus,
@@ -35,20 +36,50 @@ async def _make_backend(sha=None):
     return backend
 
 
+def _make_src_repo(tmp_path, name="srcrepo", files=None):
+    """Create a tiny local git repo; return (path, HEAD sha)."""
+    import subprocess
+
+    src = tmp_path / name
+    src.mkdir(parents=True)
+    for rel, content in (files or {"hello.txt": "old\n"}).items():
+        target = src / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=str(src), check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    git("add", ".")
+    git("commit", "-qm", "init")
+    return src, git("rev-parse", "HEAD")
+
+
 # ---------------------------------------------------------------------------
 # Real execution + gate
 # ---------------------------------------------------------------------------
 
-def test_real_python_print_succeeds_and_gate_passes():
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_real_python_print_succeeds_and_gate_passes(tmp_path):
     async def scenario():
-        backend = await _make_backend("a" * 40)
+        src, head_sha = _make_src_repo(tmp_path)
+        backend = LocalExecutionBackend()
+        await backend.create_workspace()
         try:
+            # Gate-true path requires a *materialised* checkout (local clone),
+            # not a marker ref — see test_checkout_marker_and_unsafe_ref.
+            await backend.checkout_snapshot(source=str(src))
             result = await backend.run_command(["python", "-c", "print('hello-exec')"], timeout_s=10)
             assert result.execution_status is ExecutionStatus.SUCCEEDED
             assert result.exit_code == 0
             assert result.provider == "local"
             assert result.workspace_id
-            assert result.code_sha_or_candidate_hash == "a" * 40
+            assert result.code_sha_or_candidate_hash == head_sha
             assert result.stdout_reference and Path(result.stdout_reference).is_file()
             assert "hello-exec" in Path(result.stdout_reference).read_text(encoding="utf-8")
             assert result.stderr_reference and Path(result.stderr_reference).is_file()
@@ -136,8 +167,19 @@ def test_path_traversal_read_rejected():
         backend = await _make_backend()
         try:
             (backend.workspace_path / "inside.txt").write_text("inside", encoding="utf-8")
+            sub = backend.workspace_path / "sub"
+            sub.mkdir()
+            (sub / "inner.txt").write_text("inner", encoding="utf-8")
             assert await backend.read_file("inside.txt") == "inside"
-            for bad in ("../secret.txt", "..\\secret.txt", "/etc/passwd", str(Path.home() / "secret.txt")):
+            assert await backend.read_file("sub/inner.txt") == "inner"  # legit relative subpath
+            for bad in (
+                "../secret.txt",
+                "..\\secret.txt",  # CI repro: backslash traversal on Linux
+                "sub\\..\\secret.txt",
+                "C:\\secret.txt",
+                "/etc/passwd",
+                str(Path.home() / "secret.txt"),
+            ):
                 with pytest.raises((PathTraversalError, ValueError)):
                     await backend.read_file(bad)
             with pytest.raises((PathTraversalError, ValueError)):
@@ -182,6 +224,23 @@ def test_review_only_result_never_satisfies_gate():
     }) is False
 
 
+def test_gate_rejects_bool_exit_code_and_missing_sha():
+    base = {
+        "provider": "local",
+        "execution_status": "succeeded",
+        "code_sha_or_candidate_hash": "a" * 40,
+    }
+    # False == 0 in Python, but a bool exit code is never real evidence.
+    assert execution_gate_satisfied({**base, "exit_code": False}) is False
+    assert execution_gate_satisfied({**base, "exit_code": True}) is False
+    assert execution_gate_satisfied({**base, "exit_code": 0}) is True
+    # Evidence must bind to a materialised revision.
+    assert execution_gate_satisfied({**base, "exit_code": 0, "code_sha_or_candidate_hash": ""}) is False
+    assert execution_gate_satisfied({
+        "provider": "local", "execution_status": "succeeded", "exit_code": 0,
+    }) is False
+
+
 def test_unavailable_backend_returns_unavailable_never_success():
     async def scenario():
         backend = UnavailableExecutionBackend()
@@ -223,6 +282,11 @@ def test_capabilities_advertised():
     assert local.capabilities.supports_network is False
     assert local.capabilities.supports_gpu is False
     assert local.supports("gpu") is False
+    # Capability enum members are accepted directly, not only strings.
+    assert local.supports(Capability.GPU) is False
+    assert local.supports(Capability.SNAPSHOT) is True
+    assert local.supports(Capability.PERSISTENT_WORKSPACE) is True
+    assert local.capabilities.supports(Capability.NETWORK) is False
     assert UnavailableExecutionBackend().capabilities.supports_persistent_workspace is False
 
 
@@ -247,10 +311,18 @@ def test_checkout_marker_and_unsafe_ref(tmp_path):
         backend = await _make_backend()
         try:
             revision = await backend.checkout_snapshot("b" * 40)
-            assert revision == "b" * 40
+            # Marker-only: nothing materialised, so no sha is attributed.
+            assert revision == ""
+            assert backend.code_sha_or_candidate_hash == ""
+            assert backend._requested_ref == "b" * 40
             marker = backend.workspace_path / ".execution_checkout.json"
             assert marker.is_file()
             assert "b" * 40 in marker.read_text(encoding="utf-8")
+            # A succeeding run on a marker checkout still fails the gate.
+            result = await backend.run_command(["python", "-c", "print('marker-run')"], timeout_s=10)
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            assert result.code_sha_or_candidate_hash == ""
+            assert execution_gate_satisfied(result) is False
             with pytest.raises(ValueError):
                 await backend.checkout_snapshot("; rm -rf /")
             with pytest.raises(ValueError):
@@ -317,9 +389,112 @@ def test_snapshot_restore_roundtrip():
             (workspace / "a.txt").write_text("one", encoding="utf-8")
             ref = await backend.snapshot_workspace()
             assert ref
+            first_snapshot_dir = backend._snapshot_path
             (workspace / "a.txt").write_text("two", encoding="utf-8")
             assert await backend.restore_workspace(ref) == ref
             assert (workspace / "a.txt").read_text(encoding="utf-8") == "one"
+            # A newer snapshot supersedes (and removes) the previous copy.
+            ref2 = await backend.snapshot_workspace()
+            assert ref2 == ref  # same content -> same copy hash
+            assert backend._snapshot_path != first_snapshot_dir
+            assert not first_snapshot_dir.exists()
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_clone_failure_into_existing_dest_raises_and_records_no_sha(tmp_path):
+    async def scenario():
+        src, _head = _make_src_repo(tmp_path)
+        backend = LocalExecutionBackend()
+        await backend.create_workspace()
+        try:
+            workspace = backend.workspace_path
+            (workspace / "seed.txt").write_text("seed", encoding="utf-8")  # forces dest=checkout/
+            stale = workspace / "checkout"
+            stale.mkdir()
+            (stale / ".git").mkdir()
+            (stale / ".git" / "HEAD").write_text("ref: refs/heads/stale\n", encoding="utf-8")
+            (stale / "stale.txt").write_text("stale", encoding="utf-8")
+            with pytest.raises(RuntimeError):
+                await backend.checkout_snapshot(source=str(src))
+            # Clone exit code was checked before any HEAD read: the stale
+            # .git in dest must not be trusted/recorded.
+            assert backend.code_sha_or_candidate_hash == ""
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_checkout_failure_does_not_record_ref_and_success_does(tmp_path):
+    async def scenario():
+        src, head_sha = _make_src_repo(tmp_path)
+        backend = LocalExecutionBackend()
+        await backend.create_workspace()
+        try:
+            with pytest.raises(RuntimeError):
+                await backend.checkout_snapshot("no-such-branch-xyz", source=str(src))
+            assert backend.code_sha_or_candidate_hash == ""
+            assert backend._requested_ref == "no-such-branch-xyz"
+            # Cleanup not needed: a fresh backend materialises the HEAD ref.
+            backend2 = await _make_backend()
+            try:
+                await backend2.checkout_snapshot(head_sha, source=str(src))
+                assert backend2.code_sha_or_candidate_hash == head_sha
+            finally:
+                await backend2.destroy_workspace()
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_default_cwd_is_checkout_root(tmp_path):
+    async def scenario():
+        src, _head = _make_src_repo(tmp_path)
+        backend = LocalExecutionBackend()
+        await backend.create_workspace()
+        try:
+            # Non-empty workspace -> clone lands in workspace/checkout.
+            (backend.workspace_path / "seed.txt").write_text("seed", encoding="utf-8")
+            await backend.checkout_snapshot(source=str(src))
+            assert await backend.read_file("checkout/hello.txt") == "old\n"
+            result = await backend.run_command(
+                ["python", "-c", "import os; print(os.getcwd())"], timeout_s=10
+            )
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            assert result.working_directory.endswith("checkout")
+            assert "checkout" in Path(result.stdout_reference).read_text(encoding="utf-8")
+            assert execution_gate_satisfied(result) is True
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_restore_restores_snapshot_code_sha(tmp_path):
+    async def scenario():
+        src_a, sha_a = _make_src_repo(tmp_path, "repo-a", {"hello.txt": "A\n"})
+        src_b, sha_b = _make_src_repo(tmp_path, "repo-b", {"hello.txt": "B\n"})
+        backend = LocalExecutionBackend()
+        await backend.create_workspace()
+        try:
+            await backend.checkout_snapshot(source=str(src_a))
+            assert backend.code_sha_or_candidate_hash == sha_a
+            ref = await backend.snapshot_workspace()
+            await backend.checkout_snapshot(source=str(src_b))  # lands in checkout/
+            assert backend.code_sha_or_candidate_hash == sha_b
+            await backend.restore_workspace(ref)
+            assert backend.code_sha_or_candidate_hash == sha_a
+            result = await backend.run_command(["python", "-c", "print('after-restore')"], timeout_s=10)
+            assert result.code_sha_or_candidate_hash == sha_a
+            assert execution_gate_satisfied(result) is True
         finally:
             await backend.destroy_workspace()
 

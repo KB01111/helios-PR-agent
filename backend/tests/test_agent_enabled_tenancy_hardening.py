@@ -237,22 +237,57 @@ def test_cross_tenant_agent_not_visible_or_mutable(authed_client):
 
 
 def test_installation_sync_scoped_to_tenant(authed_client):
+    store.rset_json("agent:a-rev", {"id": "a-rev", "tenant_id": "org_a", "agent_kind": "code",
+                                    "target_repos": ["a/x"], "enabled": True})
     store.rset_json("agent:b-rev", {"id": "b-rev", "tenant_id": "org_b", "agent_kind": "code",
                                     "target_repos": ["b/x"], "enabled": True})
-    result = events.sync_installed_repos_to_agents(added=["a/x"], tenant_id="org_a")
-    assert result["agent_created"] is True  # nosec B101
-    created = store.rget_json("agent:default-reviewer-org_a")
-    assert created is not None and created["tenant_id"] == "org_a"  # nosec B101
-    assert created["target_repos"] == ["a/x"]  # nosec B101
+    # Tenant-scoped sync only considers repos already in tenant A's targets:
+    # tenant B's repo (and any not-yet-targeted repo) must not be attached
+    # to tenant A's reviewer, and no default reviewer is created for A.
+    result = events.sync_installed_repos_to_agents(added=["a/x", "b/x", "a/y"], tenant_id="org_a")
+    assert result["agent_created"] is False and result["newly_enabled"] == []  # nosec B101
+    assert store.rget_json("agent:a-rev")["target_repos"] == ["a/x"]  # nosec B101
     # Tenant B's reviewer is untouched (not reviewers[0] across all tenants).
-    assert store.rget_json("agent:b-rev")["target_repos"] == ["b/x"]  # nosec B101
-
-    # A second scoped sync attaches to tenant A's reviewer, still not B's.
-    events.sync_installed_repos_to_agents(added=["a/y"], tenant_id="org_a")
-    assert store.rget_json("agent:default-reviewer-org_a")["target_repos"] == ["a/x", "a/y"]  # nosec B101
     assert store.rget_json("agent:b-rev")["target_repos"] == ["b/x"]  # nosec B101
 
     a = _tenant("org_a", "admin", "user_a")
     b = _tenant("org_b", "admin", "user_b")
-    assert any(x["id"] == "default-reviewer-org_a" for x in authed_client.get("/agents", headers=a).json())  # nosec B101
-    assert not any(x["id"] == "default-reviewer-org_a" for x in authed_client.get("/agents", headers=b).json())  # nosec B101
+    assert any(x["id"] == "a-rev" for x in authed_client.get("/agents", headers=a).json())  # nosec B101
+    assert not any(x["id"] == "a-rev" for x in authed_client.get("/agents", headers=b).json())  # nosec B101
+
+
+def test_tenant_sync_with_no_tenant_agents_adds_nothing():
+    import hashlib
+
+    result = events.sync_installed_repos_to_agents(added=["c/x"], tenant_id="org_c")
+    assert result["agent_created"] is False and result["newly_enabled"] == []  # nosec B101
+    hashed = "default-reviewer-" + hashlib.sha256(b"org_c").hexdigest()[:12]
+    assert store.rget_json(f"agent:{hashed}") is None  # nosec B101
+    assert not store.rkeys("agent:*")  # nosec B101
+
+
+def test_tenant_default_reviewer_id_uses_hash_suffix_without_collision():
+    import hashlib
+
+    ids = {}
+    for tenant, repo, design_id in (("org_a", "a/x", "design-a"), (".org_a", "dot/x", "design-dot")):
+        store.rset_json(
+            f"agent:{design_id}",
+            {"id": design_id, "tenant_id": tenant, "agent_kind": "design",
+             "target_repos": [repo], "enabled": True},
+        )
+        result = events.sync_installed_repos_to_agents(added=[repo], tenant_id=tenant)
+        expected = "default-reviewer-" + hashlib.sha256(tenant.encode()).hexdigest()[:12]
+        ids[tenant] = expected
+        assert result["agent_created"] is True  # nosec B101
+        created = store.rget_json(f"agent:{expected}")
+        assert created is not None and created["tenant_id"] == tenant  # nosec B101
+        assert created["target_repos"] == [repo]  # nosec B101
+    assert ids["org_a"] != ids[".org_a"]  # nosec B101
+
+
+def test_default_tenant_sync_still_attaches_installed_repos():
+    result = events.sync_installed_repos_to_agents(added=["d/x"])
+    assert result["agent_created"] is True and result["newly_enabled"] == ["d/x"]  # nosec B101
+    created = store.rget_json("agent:default-reviewer")
+    assert created is not None and created["target_repos"] == ["d/x"]  # nosec B101

@@ -2546,3 +2546,92 @@ def test_call_llm_redacts_credentials_before_dispatch():
     assert aws_key not in sent
     assert "[REDACTED]" in sent
     assert "return x + 1" in sent
+
+
+def test_huge_int_confidence_and_effort_do_not_overflow():
+    from review.pipeline import _coerce_finding, _normalize_walkthrough
+
+    base = {"file": "a.py", "start_line": 1, "end_line": 1, "title": "T"}
+    coerced = _coerce_finding({**base, "confidence": 10**400})
+    assert coerced is not None and coerced.confidence == 0.0
+
+    walkthrough = _normalize_walkthrough(
+        {"summary": "s", "effort": 10**400}, parse_unified_diff(SAMPLE_DIFF)
+    )
+    assert walkthrough is not None and 1 <= walkthrough["effort"] <= 5
+
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    raw = [
+        {
+            "file": "backend/auth.py", "start_line": 13, "end_line": 13,
+            "severity": "major", "category": "bug",
+            "title": "Huge confidence finding", "body": "Overflow-safe.",
+            "confidence": 10**400,
+        },
+        {
+            "file": "backend/auth.py", "start_line": 15, "end_line": 15,
+            "severity": "major", "category": "security",
+            "title": "Known confidence finding", "body": "Explicit confidence.",
+            "confidence": 0.9,
+        },
+    ]
+    stats: dict[str, int] = {}
+    kept = verify_and_filter_findings(raw, parsed, profile="assertive", stats=stats)
+    assert [f["title"] for f in kept] == ["Known confidence finding"]
+    assert stats["dropped_low_confidence"] == 1
+
+
+def test_call_llm_redacts_multipart_list_content_but_not_images():
+    captured: list[Any] = []
+
+    async def fake_llm(messages, json_mode):
+        captured.append(messages)
+        return "{}"
+
+    aws_key = "AKIA1234567890ABCDEF"
+    image_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAABBBB"}}
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f'password = "supersecretvalue123" key {aws_key}'},
+                image_part,
+                f"string part {aws_key}",
+                {"type": "text", "content": {"text": f"nested {aws_key}"}},
+            ],
+        }
+    ]
+    out = asyncio.run(call_llm(messages, repo="o/r", pr_number=1, llm_call=fake_llm))
+    assert out == "{}"
+    sent = captured[0][-1]["content"]
+    assert aws_key not in json.dumps(sent)
+    assert "supersecretvalue123" not in json.dumps(sent)
+    assert "[REDACTED]" in sent[0]["text"]
+    assert sent[1] == image_part  # image part untouched
+    assert "[REDACTED]" in sent[2]
+    assert "[REDACTED]" in sent[3]["content"]["text"]
+
+
+def test_finding_with_redacted_suggestion_patch_is_dropped():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    raw = [
+        {
+            "file": "backend/auth.py", "start_line": 13, "end_line": 13,
+            "severity": "major", "category": "security",
+            "title": "Redacted patch finding", "body": "Placeholder patch.",
+            "suggestion_patch": 'password = "[REDACTED]"',
+            "confidence": 0.9,
+        },
+        {
+            "file": "backend/auth.py", "start_line": 15, "end_line": 15,
+            "severity": "major", "category": "security",
+            "title": "Clean patch finding", "body": "Real patch.",
+            "suggestion_patch": "    return token == expected  # verified",
+            "confidence": 0.9,
+        },
+    ]
+    stats: dict[str, int] = {}
+    kept = verify_and_filter_findings(raw, parsed, profile="assertive", stats=stats)
+    assert [f["title"] for f in kept] == ["Clean patch finding"]
+    assert kept[0]["suggestion_patch"] == "    return token == expected  # verified"
+    assert stats["dropped_low_confidence"] == 1

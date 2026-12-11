@@ -477,3 +477,62 @@ def test_redact_text_redacts_credentials_and_preserves_normal_code():
     assert "return token == expected" in out
     assert redaction.redact_text("") == ""
     assert redaction.redact_text(None) == ""  # type: ignore[arg-type]
+
+
+def test_redact_text_quoted_credential_keys():
+    import redaction
+
+    # JSON / dict / YAML forms: quoted key, single or double quotes, spaces
+    # around the colon — only the inner value is replaced, structure kept.
+    cases = [
+        ('{"password": "my-secret-pass-123"}', "my-secret-pass-123", '"password": "[REDACTED]"'),
+        ("{'api_key': 'api-secret-value-123'}", "api-secret-value-123", "'api_key': '[REDACTED]'"),
+        ('"token" : "tok-secret-value-123"', "tok-secret-value-123", '"token" : "[REDACTED]"'),
+        ("password: plain-secret-12345\n", "plain-secret-12345", "password: [REDACTED]"),
+    ]
+    for text, secret, expected in cases:
+        out = redaction.redact_text(text)
+        assert secret not in out, text
+        assert expected in out, (text, out)
+
+    # Env lookups, function calls and == comparisons are left unchanged.
+    for unchanged in (
+        "pwd = get_password()\n",
+        "password = get_password()\n",
+        'if password == "x":\n    pass\n',
+        'token = os.environ["API_TOKEN"]\n',
+        "return token == expected\n",
+    ):
+        assert redaction.redact_text(unchanged) == unchanged
+
+
+def test_autofix_rejects_edits_containing_redacted_placeholder():
+    from autofix import service as autofix_service
+
+    assert autofix_service._contains_redacted_marker('x = "[REDACTED]"')
+    assert not autofix_service._contains_redacted_marker("x = 1")
+
+    content = "x = 1\ny = 2\n"
+    updated, count = autofix_service.apply_text_edits(
+        content,
+        [
+            {"old_text": "x = 1", "new_text": 'x = "[REDACTED]"'},
+            {"old_text": "y = 2", "new_text": "y = 3"},
+            {"old_text": 'password = "[REDACTED]"', "new_text": "password = 'changed'"},
+        ],
+    )
+    # Only the clean edit applies; placeholder edits are skipped.
+    assert count == 1
+    assert updated == "x = 1\ny = 3\n"
+
+    # Line-suggestion path rejects placeholder patches too.
+    assert autofix_service.apply_line_suggestion(content, 1, 1, 'x = "[REDACTED]"') is None
+
+    # Numbered-context helper omits placeholder lines (keeping the number).
+    numbered = autofix_service._omit_redacted_lines(
+        '1: x = 1\n2: password = "[REDACTED]"\nplain [REDACTED] line'
+    )
+    assert "[REDACTED" not in numbered
+    assert "1: x = 1" in numbered
+    assert "2: [redacted line omitted]" in numbered
+    assert "[redacted line omitted]" in numbered

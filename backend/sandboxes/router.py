@@ -48,7 +48,14 @@ def _provider_configured(provider: str) -> bool:
     if provider == "vercel_sandbox":
         return bool((os.environ.get("VERCEL_TOKEN") or os.environ.get("VERCEL_API_TOKEN") or "").strip())
     if provider == "codesandbox":
-        return bool((os.environ.get("CODESANDBOX_API_TOKEN") or os.environ.get("CODESANDBOX_TOKEN") or "").strip())
+        return bool(
+            (
+                os.environ.get("CODESANDBOX_API_TOKEN")
+                or os.environ.get("CODESANDBOX_TOKEN")
+                or os.environ.get("CSB_API_KEY")
+                or ""
+            ).strip()
+        )
     if provider == "upstash_box":
         return bool((os.environ.get("UPSTASH_BOX_API_KEY") or "").strip())
     return provider == "review_only"

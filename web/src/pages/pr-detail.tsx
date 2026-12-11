@@ -179,6 +179,7 @@ export default function PrDetailPage() {
   const reloadDetail = async () => {
     await q.reload();
     void fixesQ.reload();
+    void workflowQ.reload();
   };
 
   const startReview = async (forceFull: boolean) => {

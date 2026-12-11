@@ -6,9 +6,11 @@ hardcoded password/token assignments) with ``[REDACTED]``.
 
 Wiring: ``review.pipeline.call_llm`` applies this to every message content
 just before dispatch — the single choke point for the review pipeline's
-LLM calls (Pass A / Pass B / pre-merge checks). It does NOT cover call
-sites that POST to an LLM directly (e.g. ``autofix.service._generate_llm_edits``)
-or non-LLM external sinks; those are unwired as of this change.
+LLM calls (Pass A / Pass B / pre-merge checks), including multipart list
+content. ``autofix.service._generate_llm_edits`` redacts each prompt part
+(file context with redacted lines omitted, findings, instruction, memories)
+before dispatch. Other call sites that POST to an LLM directly or non-LLM
+external sinks remain unwired.
 
 Patterns are intentionally local regexes (mirroring the secret rules in
 ``review/scanner.py``) so this module stays dependency-free and importable
@@ -38,8 +40,26 @@ _API_KEY_PREFIX_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}")
 # Hardcoded assignment: keep `key = "` shape, replace only the literal value.
+# The key may be quoted (JSON / dict / YAML forms such as ``"password": "..."``
+# or ``{'api_key': '...'}``) and the separator is a single ``:`` or ``=`` —
+# ``==`` comparisons (and ``:=``/``>=`` etc., whose first character is followed
+# by ``=``/another operator char) are never treated as assignments. Values may
+# be double-quoted, single-quoted (inner content replaced, quotes preserved) or
+# an unquoted token; unquoted values that are function calls or attribute/item
+# lookups (``get_password()``, ``os.environ[...]``, ``settings.X``) are left
+# alone because the token is followed by ``(``, ``.`` or ``[``.
 _ASSIGNMENT_RE = re.compile(
-    r"""(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|db[_-]?password|password|passwd|token)(\s*[:=]\s*)(["'])[^"'\n]{8,}?(["'])"""
+    r"""(?ix)
+    (?P<prefix>(?<![A-Za-z0-9_])["']?
+        (?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token
+        |client[_-]?secret|db[_-]?password|password|passwd|token)
+        ["']?\s*[:=](?!=)(?![<>])\s*)
+    (?:
+        "(?P<dval>[^"\n]{8,}?)"
+        |'(?P<sval>[^'\n]{8,}?)'
+        |(?P<uval>(?![A-Za-z0-9_]+\s*\()[A-Za-z0-9][A-Za-z0-9_+\-/=]{7,})(?![\w.(\[])
+    )
+    """
 )
 
 
@@ -57,8 +77,14 @@ def redact_text(text: str | None) -> str:
     out = _GITHUB_TOKEN_RE.sub(REDACTED, out)
     out = _API_KEY_PREFIX_RE.sub(REDACTED, out)
     out = _BEARER_RE.sub(f"Bearer {REDACTED}", out)
-    out = _ASSIGNMENT_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}{m.group(4)}",
-        out,
-    )
+
+    def _redact_assignment(m: re.Match[str]) -> str:
+        prefix = m.group("prefix")
+        if m.group("dval") is not None:
+            return f'{prefix}"{REDACTED}"'
+        if m.group("sval") is not None:
+            return f"{prefix}'{REDACTED}'"
+        return f"{prefix}{REDACTED}"
+
+    out = _ASSIGNMENT_RE.sub(_redact_assignment, out)
     return out

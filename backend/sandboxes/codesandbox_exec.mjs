@@ -15,6 +15,48 @@ let client = null;
 let sandboxId = "";
 let paused = false;
 let destroyed = false;
+let checkoutDest = "";
+
+const CONNECT_TIMEOUT_MS = 60000;
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${ms}ms`);
+      err.code = "connect_timeout";
+      reject(err);
+    }, ms);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function isAbsolutePath(p) {
+  return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+// Default cwd is the checkout dir (remembered after a successful checkout):
+// explicit relative cwd is joined under it, absolute cwd is used as-is.
+function cwdPrefix(cwd) {
+  let target = "";
+  const raw = cwd ? String(cwd) : "";
+  if (raw) {
+    if (isAbsolutePath(raw)) {
+      target = raw;
+    } else if (checkoutDest) {
+      const rel = raw === "." ? "" : raw.replace(/^\.\//, "");
+      target = rel ? `${checkoutDest.replace(/\/+$/, "")}/${rel}` : checkoutDest;
+    } else {
+      target = raw;
+    }
+  } else if (checkoutDest) {
+    target = checkoutDest;
+  }
+  return target ? `cd ${shellQuote(target)} || exit 99; ` : "";
+}
 
 function scrub(text) {
   let out = String(text ?? "");
@@ -219,12 +261,29 @@ async function handle(req) {
     switch (action) {
       case "create": {
         await loadSdk();
-        const opts = {};
+        const opts = { privacy: "private" };
         if (req.title) opts.title = String(req.title);
         if (req.tags) opts.tags = req.tags;
         const sandbox = await sdk.sandboxes.create(opts);
         sandboxId = sandboxIdOf(sandbox);
-        client = await connectClient(sandbox, req.gitAccessToken ? String(req.gitAccessToken) : "");
+        checkoutDest = "";
+        try {
+          client = await withTimeout(
+            connectClient(sandbox, req.gitAccessToken ? String(req.gitAccessToken) : ""),
+            CONNECT_TIMEOUT_MS,
+            "connect"
+          );
+        } catch (err) {
+          // Preserve the recoverable sandbox id so Python can store it for
+          // destroy/retry even when connect fails or times out.
+          const message = err && err.message ? String(err.message) : String(err ?? "error");
+          const isTimeout = err && err.code === "connect_timeout";
+          return {
+            ok: false,
+            error: scrub(isTimeout ? `connect_timeout: ${message}` : `connect_failed: ${message}`),
+            id: sandboxId,
+          };
+        }
         if (client && typeof client.keepActiveWhileConnected === "function") {
           try {
             await client.keepActiveWhileConnected(true);
@@ -243,13 +302,14 @@ async function handle(req) {
       }
       case "run": {
         if (!client) return { ok: false, error: "not_connected" };
-        const cwdPrefix = req.cwd ? `cd ${shellQuote(req.cwd)} 2>/dev/null || true; ` : "";
-        const full = `${cwdPrefix}${String(req.command || "")}${EXIT_SUFFIX}`;
+        const full = `${cwdPrefix(req.cwd || "")}${String(req.command || "")}${EXIT_SUFFIX}`;
         return await runWrapped(full);
       }
       case "read_file": {
         if (!client) return { ok: false, error: "not_connected" };
-        const full = `base64 -w0 -- ${shellQuote(req.path || "")}${EXIT_SUFFIX}`;
+        // Relative paths resolve inside the checkout dir (see cwdPrefix).
+        const readPrefix = isAbsolutePath(String(req.path || "")) ? "" : cwdPrefix("");
+        const full = `${readPrefix}base64 -w0 -- ${shellQuote(req.path || "")}${EXIT_SUFFIX}`;
         const res = await runWrapped(full);
         if (!res.ok) return res;
         if (res.exit_code !== 0) {
@@ -266,8 +326,7 @@ async function handle(req) {
       }
       case "apply_patch": {
         if (!client) return { ok: false, error: "not_connected" };
-        const cwdPrefix = req.cwd ? `cd ${shellQuote(req.cwd)} 2>/dev/null || true; ` : "";
-        const full = `${cwdPrefix}printf %s ${shellQuote(req.patch_b64 || "")} | base64 -d | git apply -${EXIT_SUFFIX}`;
+        const full = `${cwdPrefix(req.cwd || "")}printf %s ${shellQuote(req.patch_b64 || "")} | base64 -d | git apply -${EXIT_SUFFIX}`;
         return await runWrapped(full);
       }
       case "checkout": {
@@ -277,9 +336,13 @@ async function handle(req) {
         const full =
           `git clone --depth 50 ${shellQuote(req.repo_url || "")} ${shellQuote(dest)}` +
           ` && cd ${shellQuote(dest)}` +
-          ` && (git checkout ${shellQuote(ref)} || git fetch --depth 50 origin ${shellQuote(ref)} && git checkout FETCH_HEAD)` +
+          ` && (git checkout ${shellQuote(ref)} || { git fetch --depth 50 origin ${shellQuote(ref)} && git checkout FETCH_HEAD; })` +
           EXIT_SUFFIX;
-        return await runWrapped(full);
+        const checkoutRes = await runWrapped(full);
+        if (checkoutRes.ok && checkoutRes.exit_code === 0) {
+          checkoutDest = dest;
+        }
+        return checkoutRes;
       }
       case "pause": {
         if (!client) return { ok: false, error: "not_connected" };
