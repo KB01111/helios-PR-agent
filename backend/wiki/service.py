@@ -31,6 +31,7 @@ try:  # cwd=backend
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         llm_chat_request,
         llm_key_for,
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         llm_chat_request,
         llm_key_for,
@@ -368,7 +370,7 @@ async def _synthesize_llm_overview(
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
     try:
         async with client_cm as http:
-            resp = await http.post(llm_url, headers=req_headers, json={"model": send_model, "messages": messages})
+            resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}))
             text = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
             if (
                 llm_provider == "openrouter"
@@ -762,7 +764,7 @@ async def ask_wiki(
         client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
         try:
             async with client_cm as http:
-                resp = await http.post(llm_url, headers=req_headers, json={"model": send_model, "messages": messages})
+                resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}))
                 if resp.status_code == 200:
                     answer_text = _extract_choice_content(resp.json()).strip()
                     used_llm = bool(answer_text)

@@ -89,6 +89,9 @@ try:
     from sandboxes.providers_review import (
         LLM_PROVIDERS,
         ReviewOnlyProvider,
+        _sanitize_error_snippet,
+        adapt_llm_payload,
+        llm_chat_request,
         llm_key_for,
         normalize_openrouter_model,
         resolve_llm_provider,
@@ -97,6 +100,9 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         LLM_PROVIDERS,
         ReviewOnlyProvider,
+        _sanitize_error_snippet,
+        adapt_llm_payload,
+        llm_chat_request,
         llm_key_for,
         normalize_openrouter_model,
         resolve_llm_provider,
@@ -1967,7 +1973,7 @@ def pr_activity(
 
 class ConfigTestBody(BaseModel):
     provider: str = Field(
-        description="One of: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go"
+        description="One of: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go, opencode_zen"
     )
 
 
@@ -2018,6 +2024,9 @@ def config_status(request: Request) -> dict[str, Any]:
         },
         "opencode_go": {
             "configured": _configured(llm_key_for("opencode_go")[0], min_len=8),
+        },
+        "opencode_zen": {
+            "configured": _configured(llm_key_for("opencode_zen")[0], min_len=8),
         },
         "doctor": doctor.diagnose(),
         "llm_provider": _get_llm_provider(),
@@ -2326,6 +2335,60 @@ async def _test_opencode_go() -> dict[str, Any]:
     return await _test_openai_compatible("opencode_go", "https://opencode.ai/inference/go/v1/models")
 
 
+async def _test_opencode_zen() -> dict[str, Any]:
+    """Zen's model list is public, so validate the key with a tiny real completion."""
+    import httpx
+
+    provider = "opencode_zen"
+    label = LLM_PROVIDERS[provider]["label"]
+    envs = " or ".join(LLM_PROVIDERS[provider]["key_envs"])
+    key, _ = llm_key_for(provider)
+    if not _configured(key, min_len=8):
+        return {
+            "provider": provider, "ok": False, "configured": False,
+            "details": f"{envs} missing — paste your OpenCode API key on the Settings page",
+        }
+    model = _get_llm_model() if _get_llm_provider() == provider else LLM_PROVIDERS[provider]["default_model"]
+    url, extra_headers, send_model = llm_chat_request(provider, model, "config/test", 0)
+    payload = adapt_llm_payload(
+        url,
+        {
+            "model": send_model,
+            "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+            "max_tokens": 64,
+        },
+    )
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", **extra_headers},
+                json=payload,
+            )
+    except Exception as exc:
+        return {
+            "provider": provider, "ok": False, "configured": True,
+            "details": f"{label} API unreachable ({type(exc).__name__})",
+        }
+    if resp.status_code == 200:
+        return {
+            "provider": provider, "ok": True, "configured": True,
+            "details": f"{label} key valid — {send_model} responded",
+        }
+    if resp.status_code in (401, 403):
+        return {
+            "provider": provider, "ok": False, "configured": True,
+            "details": f"{label} key rejected (HTTP {resp.status_code})",
+        }
+    snippet = _sanitize_error_snippet(resp, key, max_chars=120)
+    hint = " (free quota used up — try again later)" if resp.status_code == 429 else ""
+    return {
+        "provider": provider, "ok": False, "configured": True,
+        "details": f"{label} model {send_model} returned HTTP {resp.status_code}{hint}"
+        + (f": {snippet}" if snippet else ""),
+    }
+
+
 class SettingsBody(BaseModel):
     values: dict[str, str | None] = Field(
         description="Setting name -> new value. null or an empty string removes the stored value."
@@ -2496,9 +2559,11 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
         return await _test_commandcode()
     if provider == "opencode_go":
         return await _test_opencode_go()
+    if provider == "opencode_zen":
+        return await _test_opencode_zen()
     raise HTTPException(
         status_code=400,
-        detail="unknown provider (use: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go)",
+        detail="unknown provider (use: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go, opencode_zen)",
     )
 
 

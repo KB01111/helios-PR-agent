@@ -39,6 +39,7 @@ try:  # cwd=backend
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         llm_chat_request,
         llm_key_for,
         resolve_llm_provider,
@@ -55,6 +56,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         llm_chat_request,
         llm_key_for,
         resolve_llm_provider,
@@ -345,10 +347,10 @@ async def _generate_llm_edits(
                 "messages": messages,
                 "response_format": {"type": "json_object"},
             }
-            resp = await http.post(llm_url, headers=req_headers, json=payload)
+            resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, payload))
             if resp.status_code in (400, 422):
                 payload.pop("response_format", None)
-                resp = await http.post(llm_url, headers=req_headers, json=payload)
+                resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, payload))
             raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
             if (
                 llm_provider == "openrouter"

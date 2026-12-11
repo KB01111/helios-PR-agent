@@ -292,6 +292,7 @@ applies it immediately, so there is no redeploy or restart.
 | OpenRouter | `OPENROUTER_API_KEY` | `GET openrouter.ai/api/v1/auth/key` |
 | Command Code | `COMMANDCODE_API_KEY` (`CMD_API_KEY` is accepted) | `GET api.commandcode.ai/provider/v1/models` |
 | OpenCode Go | `OPENCODE_GO_API_KEY` (`OPENCODE_API_KEY` is accepted) | `GET opencode.ai/inference/go/v1/models` |
+| OpenCode Zen | `OPENCODE_ZEN_API_KEY` (`OPENCODE_API_KEY` / `OPENCODE_GO_API_KEY` are accepted) | tiny live completion against the selected model |
 
 ### LLM provider routing
 
@@ -573,6 +574,7 @@ defaults.
 | `OPENROUTER_API_KEY` | OpenRouter reviews | — |
 | `COMMANDCODE_API_KEY` (or `CMD_API_KEY`) | Command Code reviews | — |
 | `OPENCODE_GO_API_KEY` (or `OPENCODE_API_KEY`) | OpenCode Go reviews | — |
+| `OPENCODE_ZEN_API_KEY` (or `OPENCODE_API_KEY`) | OpenCode Zen reviews, e.g. free `muse-ember-1.1-free` (called via the Responses API) | — |
 | `REDIS_URL` **or** `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | shared state (agents, runs, quota). `REDIS_URL` wins when both are set; FastAPI Cloud injects it from the Redis Cloud integration | unset = in-memory fallback |
 | `UPSTASH_BOX_API_KEY` | interactive (warm-box) runs | — |
 | `VERCEL_TOKEN` (or `VERCEL_API_TOKEN`), `VERCEL_TEAM_ID` | ephemeral sandbox runs | — |

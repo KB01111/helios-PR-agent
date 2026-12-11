@@ -255,6 +255,7 @@ export interface ConfigStatus {
   openrouter: { configured: boolean };
   commandcode: { configured: boolean };
   opencode_go: { configured: boolean };
+  opencode_zen?: { configured: boolean };
   llm_provider: string;
   model: string;
   auth_required: boolean;

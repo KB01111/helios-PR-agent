@@ -53,6 +53,7 @@ SECRET_KEYS: frozenset[str] = frozenset(
         "OPENROUTER_API_KEY",
         "COMMANDCODE_API_KEY",
         "OPENCODE_GO_API_KEY",
+        "OPENCODE_ZEN_API_KEY",
         "GITHUB_TOKEN",
         "GITHUB_WEBHOOK_SECRET",
         "GITHUB_APP_PRIVATE_KEY",

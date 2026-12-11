@@ -58,12 +58,25 @@ const PROVIDERS = [
     key: "OPENCODE_GO_API_KEY",
     presets: [{ id: "openai/kimi-k3", label: "Kimi K3 (default)" }],
   },
+  {
+    id: "opencode_zen",
+    label: "OpenCode Zen",
+    key: "OPENCODE_ZEN_API_KEY",
+    presets: [
+      { id: "muse-ember-1.1-free", label: "Muse Ember 1.1 Free (default)" },
+      { id: "deepseek-v4.1-flash-free", label: "DeepSeek V4.1 Flash Free" },
+      { id: "mimo-v2.6-flash-free", label: "MiMo V2.6 Flash Free" },
+    ],
+  },
 ];
+
+const EMBER_MODEL = "muse-ember-1.1-free";
 
 const SECRET_LABELS: Record<string, string> = {
   OPENROUTER_API_KEY: "OpenRouter API key",
   COMMANDCODE_API_KEY: "Command Code API key",
   OPENCODE_GO_API_KEY: "OpenCode Go API key",
+  OPENCODE_ZEN_API_KEY: "OpenCode Zen API key",
   GITHUB_TOKEN: "GitHub personal access token (fallback)",
   GITHUB_WEBHOOK_SECRET: "Repository webhook secret",
   GITHUB_APP_PRIVATE_KEY: "GitHub App private key (PEM)",
@@ -78,6 +91,7 @@ const TESTS: { id: string; label: string; group: string }[] = [
   { id: "openrouter", label: "OpenRouter", group: "LLM" },
   { id: "commandcode", label: "Command Code", group: "LLM" },
   { id: "opencode_go", label: "OpenCode Go", group: "LLM" },
+  { id: "opencode_zen", label: "OpenCode Zen", group: "LLM" },
   { id: "vercel", label: "Vercel Sandbox", group: "Runtime" },
   { id: "upstash_box", label: "Upstash Box", group: "Runtime" },
 ];
@@ -94,6 +108,7 @@ export default function SettingsPage() {
   const [appId, setAppId] = useState("");
   const [appSlug, setAppSlug] = useState("");
   const [secret, setSecret] = useState({ key: "OPENROUTER_API_KEY", value: "" });
+  const [zenKey, setZenKey] = useState("");
   const [hookBase, setHookBase] = useState("");
   const [tests, setTests] = useState<Record<string, { ok?: boolean; detail?: string }>>({});
   const secretInputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
@@ -131,6 +146,19 @@ export default function SettingsPage() {
     }
   };
 
+  // One click: store the key (if one was typed), switch provider + model, then verify live.
+  const activateEmber = async () => {
+    const values: Record<string, string | null> = { LLM_PROVIDER: "opencode_zen", LLM_MODEL: EMBER_MODEL };
+    if (zenKey.trim()) values.OPENCODE_ZEN_API_KEY = zenKey.trim();
+    const out = await run("ember", () => api.saveSettings(values), "Muse Ember 1.1 Free is now the review model");
+    if (!out) return;
+    q.setData(out);
+    setZenKey("");
+    setProvider("opencode_zen");
+    setModel(EMBER_MODEL);
+    await testOne("opencode_zen");
+  };
+
   const testAll = async () => {
     await run("test:all", async () => {
       const results = await Promise.allSettled(TESTS.map(async ({ id }) => ({ id, out: await api.testProvider(id) })));
@@ -153,6 +181,9 @@ export default function SettingsPage() {
   const providerKeySet = !!s.secrets[providerMeta.key]?.set;
   const secretEntries = Object.entries(s.secrets);
   const secretsConfiguredCount = secretEntries.filter(([, v]) => v.set).length;
+  const zenKeySet = !!s.secrets.OPENCODE_ZEN_API_KEY?.set;
+  const emberActive = s.values.LLM_PROVIDER === "opencode_zen" && s.values.LLM_MODEL === EMBER_MODEL;
+  const emberTest = tests.opencode_zen;
   const testedValues = Object.values(tests);
   const passedTests = testedValues.filter((t) => t.ok).length;
 
@@ -199,6 +230,80 @@ export default function SettingsPage() {
           ))}
         </div>
       )}
+
+      {/* Quick setup: OpenCode Zen - Muse Ember 1.1 Free */}
+      <SectionCard
+        icon={<Sparkle />}
+        title="Quick setup · Muse Ember 1.1 Free"
+        description="Meta's free reasoning model via OpenCode Zen (1M context, free for a limited time). Paste your key once and switch over in one click."
+        badge={
+          emberActive ? (
+            <StatusPill tone="success">Active review model</StatusPill>
+          ) : (
+            <StatusPill tone="neutral">Not active</StatusPill>
+          )
+        }
+      >
+        <form
+          className="grid gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void activateEmber();
+          }}
+        >
+          <ol className="grid gap-3 text-sm text-muted-foreground sm:grid-cols-3">
+            <li className="flex gap-2.5">
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">1</span>
+              <span>
+                Create a free key at{" "}
+                <a className="font-medium text-primary underline-offset-2 hover:underline" href="https://opencode.ai/auth" target="_blank" rel="noreferrer">
+                  opencode.ai/auth <ArrowSquareOut className="inline size-3" />
+                </a>
+                . Your existing OpenCode key works too.
+              </span>
+            </li>
+            <li className="flex gap-2.5">
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">2</span>
+              <span>Paste it below. It is stored encrypted and never shown again.</span>
+            </li>
+            <li className="flex gap-2.5">
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">3</span>
+              <span>Press <strong className="font-semibold text-foreground">Activate &amp; test</strong>. We switch the model and run a live check.</span>
+            </li>
+          </ol>
+
+          <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
+            <Field
+              label="OpenCode API key"
+              hint={zenKeySet ? "A key is already saved. Leave blank to keep it, or paste a new one to replace it." : "Required once. Starts with oc_… or sk-…"}
+            >
+              <Input
+                type="password"
+                value={zenKey}
+                onChange={(e) => setZenKey(e.target.value)}
+                placeholder={zenKeySet ? "•••••••• (saved)" : "Paste your OpenCode API key…"}
+                autoComplete="off"
+                className="font-mono text-xs"
+              />
+            </Field>
+            <Button type="submit" busy={busy === "ember" || busy === "test:opencode_zen"} disabled={!zenKeySet && !zenKey.trim()}>
+              <Sparkle /> {emberActive ? "Re-test Ember" : "Activate & test"}
+            </Button>
+          </div>
+
+          {emberTest && (
+            <div
+              className={cn(
+                "flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs",
+                emberTest.ok ? "border-success/30 bg-success/10 text-success" : "border-warning/30 bg-warning/10 text-warning",
+              )}
+            >
+              {emberTest.ok ? <CheckCircle className="mt-0.5 size-4 shrink-0" /> : <Warning className="mt-0.5 size-4 shrink-0" />}
+              <span>{emberTest.detail}</span>
+            </div>
+          )}
+        </form>
+      </SectionCard>
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* 1. AI Review Model */}

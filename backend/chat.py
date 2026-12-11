@@ -35,6 +35,7 @@ try:  # cwd=backend
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _sanitize_error_snippet,
         _split_files,
         llm_chat_request,
@@ -55,6 +56,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _sanitize_error_snippet,
         _split_files,
         llm_chat_request,
@@ -548,7 +550,7 @@ async def _answer_question(
             resp = await http.post(
                 llm_url,
                 headers=req_headers,
-                json={"model": send_model, "messages": messages},
+                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}),
             )
             if resp.status_code == 200:
                 answer = _extract_choice_content(resp.json())

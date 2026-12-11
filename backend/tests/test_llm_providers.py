@@ -11,7 +11,7 @@ from sandboxes import providers_review as pr
 KEY_ENVS = (
     "LLM_PROVIDER", "LLM_MODEL", "OPENROUTER_API_KEY", "COMMANDCODE_API_KEY",
     "CMD_API_KEY", "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "GITHUB_TOKEN",
-    "BACKEND_API_TOKEN", "REVIEW_ENGINE_MODE",
+    "BACKEND_API_TOKEN", "REVIEW_ENGINE_MODE", "OPENCODE_ZEN_API_KEY", "OPENCODE_ZEN_API",
 )
 FAKE_KEY = "test-key-1234567890"
 DIFF = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -0,0 +1 @@\n+print(1)\n"
@@ -70,6 +70,13 @@ def _install_fake_httpx(monkeypatch, calls, *, llm_status=200):
             calls.append({"method": "POST", "url": url, "headers": headers or {}, "json": json})
             if url.endswith("/chat/completions"):
                 return _Resp(llm_status, data={"choices": [{"message": {"content": structured_reply}}]})
+            if url.endswith("/responses"):
+                return _Resp(llm_status, data={
+                    "output": [
+                        {"type": "reasoning", "summary": []},
+                        {"type": "message", "content": [{"type": "output_text", "text": structured_reply}]},
+                    ],
+                })
             return _Resp(201, data={})
 
     import httpx
@@ -94,7 +101,7 @@ def _review(pr_number=7):
 
 
 def _llm_post(calls):
-    return next(c for c in calls if c["method"] == "POST" and c["url"].endswith("/chat/completions"))
+    return next(c for c in calls if c["method"] == "POST" and c["url"].endswith(("/chat/completions", "/responses")))
 
 
 # --- provider resolution (no network) ---------------------------------------
@@ -293,7 +300,7 @@ def test_missing_key_error_names_env_var_not_value(monkeypatch):
     assert any("OPENCODE_GO_API_KEY missing" in line for line in result["logs"])  # nosec B101
 
 
-@pytest.mark.parametrize("provider", ["openrouter", "commandcode", "opencode_go"])
+@pytest.mark.parametrize("provider", ["openrouter", "commandcode", "opencode_go", "opencode_zen"])
 @pytest.mark.parametrize("model", [pr.DEFAULT_LLM_MODEL, "openrouter/custom", "openai/custom"])
 def test_review_saved_model_fallback(monkeypatch, provider, model):
     calls = []
@@ -308,6 +315,101 @@ def test_review_saved_model_fallback(monkeypatch, provider, model):
             expected = pr.LLM_PROVIDERS[provider]["default_model"]
         expected = expected.removeprefix("openai/")
     assert _llm_post(calls)["json"]["model"] == expected  # nosec B101
+
+
+# --- OpenCode Zen (Muse Ember 1.1 Free, Responses API) -----------------------
+
+
+def test_zen_ember_routes_to_responses_endpoint_with_session_header():
+    url, headers, model = pr.llm_chat_request("opencode_zen", "muse-ember-1.1-free", "owner/repo", 7)
+    assert url == "https://opencode.ai/inference/openai/v1/responses"  # nosec B101
+    assert model == "muse-ember-1.1-free"  # nosec B101
+    assert headers["x-opencode-session"] == pr.opencode_session_id("owner/repo", 7)  # nosec B101
+    # Prefixed ids from other tools are accepted.
+    assert pr.llm_chat_request("opencode_zen", "opencode/muse-ember-1.1-free", "o/r", 1)[2] == "muse-ember-1.1-free"  # nosec B101
+    # Chat-completions models stay on /chat/completions; the env override wins.
+    chat_url = pr.llm_chat_request("opencode_zen", "deepseek-v4.1-flash-free", "o/r", 1)[0]
+    assert chat_url.endswith("/chat/completions")  # nosec B101
+
+
+def test_zen_api_override(monkeypatch):
+    monkeypatch.setenv("OPENCODE_ZEN_API", "chat")
+    assert pr.llm_chat_request("opencode_zen", "muse-ember-1.1-free", "o/r", 1)[0].endswith("/chat/completions")  # nosec B101
+    monkeypatch.setenv("OPENCODE_ZEN_API", "responses")
+    assert pr.llm_chat_request("opencode_zen", "deepseek-v4.1-flash-free", "o/r", 1)[0].endswith("/responses")  # nosec B101
+
+
+def test_adapt_payload_translates_chat_to_responses_only_for_responses_urls():
+    chat = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+        "max_tokens": 99,
+    }
+    assert pr.adapt_llm_payload("https://x/v1/chat/completions", chat) is chat  # nosec B101
+    out = pr.adapt_llm_payload("https://x/v1/responses", chat)
+    assert out == {  # nosec B101
+        "model": "m",
+        "input": [{"role": "user", "content": "hi"}],
+        "text": {"format": {"type": "json_object"}},
+        "max_output_tokens": 99,
+    }
+
+
+def test_extract_content_handles_responses_and_chat_bodies():
+    assert pr._extract_choice_content({"output_text": " hi "}) == "hi"  # nosec B101
+    body = {"output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "message", "content": [{"type": "output_text", "text": "a"}, {"type": "output_text", "text": "b"}]},
+    ]}
+    assert pr._extract_choice_content(body) == "ab"  # nosec B101
+    assert pr._extract_choice_content({"choices": [{"message": {"content": "c"}}]}) == "c"  # nosec B101
+
+
+def test_review_with_zen_ember_posts_to_responses_and_completes(monkeypatch):
+    calls = []
+    _install_fake_httpx(monkeypatch, calls)
+    monkeypatch.setenv("LLM_PROVIDER", "opencode_zen")
+    monkeypatch.setenv("OPENCODE_ZEN_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "muse-ember-1.1-free")
+    result = _review()
+    post = next(c for c in calls if c["method"] == "POST" and c["url"].endswith("/responses"))
+    assert post["url"] == "https://opencode.ai/inference/openai/v1/responses"  # nosec B101
+    assert post["json"]["model"] == "muse-ember-1.1-free"  # nosec B101
+    assert "messages" not in post["json"] and post["json"]["input"]  # nosec B101
+    assert post["headers"]["Authorization"] == f"Bearer {FAKE_KEY}"  # nosec B101
+    assert result["status"] == "completed"  # nosec B101
+
+
+def test_zen_key_falls_back_to_shared_opencode_keys(monkeypatch):
+    monkeypatch.setenv("OPENCODE_API_KEY", "shared-key")
+    assert pr.llm_key_for("opencode_zen") == ("shared-key", "OPENCODE_API_KEY")  # nosec B101
+    monkeypatch.setenv("OPENCODE_ZEN_API_KEY", "zen-key")
+    assert pr.llm_key_for("opencode_zen") == ("zen-key", "OPENCODE_ZEN_API_KEY")  # nosec B101
+
+
+def test_config_test_zen_runs_live_responses_call(monkeypatch):
+    calls = []
+    _install_fake_httpx(monkeypatch, calls)
+    monkeypatch.setenv("OPENCODE_ZEN_API_KEY", FAKE_KEY)
+    body = TestClient(main.app).post("/config/test", json={"provider": "opencode_zen"}).json()
+    assert body["ok"] is True and body["configured"] is True  # nosec B101
+    assert "muse-ember-1.1-free" in body["details"] and FAKE_KEY not in str(body)  # nosec B101
+    assert calls[0]["url"] == "https://opencode.ai/inference/openai/v1/responses"  # nosec B101
+    assert calls[0]["json"]["max_output_tokens"] == 64  # nosec B101
+
+
+def test_config_test_zen_rejected_key_and_missing_key(monkeypatch):
+    calls = []
+    _install_fake_httpx(monkeypatch, calls, llm_status=401)
+    monkeypatch.setenv("OPENCODE_ZEN_API_KEY", FAKE_KEY)
+    client = TestClient(main.app)
+    bad = client.post("/config/test", json={"provider": "opencode_zen"}).json()
+    assert bad["ok"] is False and "rejected" in bad["details"] and FAKE_KEY not in str(bad)  # nosec B101
+    monkeypatch.delenv("OPENCODE_ZEN_API_KEY")
+    _forbid_network(monkeypatch)
+    missing = client.post("/config/test", json={"provider": "opencode_zen"}).json()
+    assert missing["configured"] is False and "OPENCODE_ZEN_API_KEY" in missing["details"]  # nosec B101
 
 
 def test_openrouter_vendor_prefix_is_stripped_while_routers_stay():

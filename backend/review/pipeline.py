@@ -25,6 +25,7 @@ try:  # cwd=backend / PYTHONPATH=backend
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         _sanitize_error_snippet,
         llm_chat_request,
@@ -40,6 +41,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         _sanitize_error_snippet,
         llm_chat_request,
@@ -340,7 +342,7 @@ async def call_llm(
             started = time.monotonic()
             try:
                 async with asyncio.timeout(deadline):
-                    response = await http_client.post(llm_url, headers=req_headers, json=payload)
+                    response = await http_client.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, payload))
                 break
             except (TimeoutError, httpx.TimeoutException) as exc:
                 if logs is not None:
@@ -358,7 +360,7 @@ async def call_llm(
                 except (ValueError, AttributeError):
                     pass
             counts = " ".join(
-                f"{key}={usage[key]}" for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                f"{key}={usage[key]}" for key in ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens")
                 if isinstance(usage, dict) and isinstance(usage.get(key), int)
             )
             logs.append(

@@ -54,7 +54,20 @@ LLM_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_base": "https://opencode.ai/inference/go/openai/v1",
         "default_model": "openai/kimi-k3",
     },
+    # OpenCode Zen: pay-as-you-go gateway that also serves limited-time free
+    # models such as Meta's Muse Ember 1.1 (not part of the OpenCode Go plan).
+    "opencode_zen": {
+        "label": "OpenCode Zen",
+        "key_envs": ("OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"),
+        "api_base": "https://opencode.ai/inference/openai/v1",
+        "default_model": "muse-ember-1.1-free",
+    },
 }
+
+# Zen models that are only reachable through the OpenAI Responses API
+# (``/responses``) rather than ``/chat/completions``. Override per deployment
+# with ``OPENCODE_ZEN_API=responses|chat``.
+_ZEN_RESPONSES_MODEL_PREFIXES = ("muse-ember", "gpt-")
 
 DEFAULT_DIFF_BUDGET = 60000
 # Hidden marker so a new push updates the previous review instead of stacking
@@ -262,6 +275,12 @@ def llm_chat_request(provider: str, model: str, repo: str, pr_number: int) -> tu
         return f"{base}/chat/completions", {}, normalize_openrouter_model(model)
     send_model = model[len("openai/"):] if model.startswith("openai/") else model
     headers: dict[str, str] = {}
+    if provider == "opencode_zen":
+        if send_model.startswith("opencode/"):
+            send_model = send_model[len("opencode/"):]
+        headers[OPENCODE_SESSION_HEADER] = opencode_session_id(repo, pr_number)
+        endpoint = "responses" if zen_uses_responses_api(send_model) else "chat/completions"
+        return f"{base}/{endpoint}", headers, send_model
     if provider == "opencode_go":
         headers[OPENCODE_SESSION_HEADER] = opencode_session_id(repo, pr_number)
         if send_model == "deepseek-v4.1-flash-free":
@@ -348,9 +367,56 @@ def _build_guidance(agent_config: dict, diff: str) -> str:
     return "\n\n".join(sections)
 
 
+def zen_uses_responses_api(model: str) -> bool:
+    """True when this OpenCode Zen model must be called via ``/responses``."""
+    forced = os.environ.get("OPENCODE_ZEN_API", "").strip().lower()
+    if forced in ("responses", "response"):
+        return True
+    if forced in ("chat", "chat_completions", "chat-completions"):
+        return False
+    return (model or "").strip().lower().startswith(_ZEN_RESPONSES_MODEL_PREFIXES)
+
+
+def adapt_llm_payload(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate a chat-completions payload for an OpenAI Responses endpoint.
+
+    Pass-through for every other URL, so call sites can wrap unconditionally.
+    """
+    if not url.rstrip("/").endswith("/responses"):
+        return payload
+    out = {k: v for k, v in payload.items() if k not in ("messages", "response_format", "max_tokens")}
+    out["input"] = payload.get("messages") or []
+    if "max_tokens" in payload:
+        out["max_output_tokens"] = payload["max_tokens"]
+    fmt = payload.get("response_format")
+    if isinstance(fmt, dict) and fmt.get("type"):
+        out["text"] = {"format": {"type": fmt["type"]}}
+    return out
+
+
+def _extract_responses_content(data: dict[str, Any]) -> str:
+    text = data.get("output_text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    parts: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+            continue
+        for block in content or []:
+            if isinstance(block, dict) and block.get("type") in ("output_text", "text"):
+                parts.append(str(block.get("text") or ""))
+    return "".join(parts).strip()
+
+
 def _extract_choice_content(data: Any) -> str:
     if not isinstance(data, dict):
         return ""
+    if "choices" not in data and ("output" in data or "output_text" in data):
+        return _extract_responses_content(data)
     choices = data.get("choices") or [{}]
     first = choices[0] if choices and isinstance(choices[0], dict) else {}
     msg = first.get("message") if isinstance(first.get("message"), dict) else {}
@@ -536,7 +602,7 @@ class ReviewOnlyProvider:
                 resp = await client.post(
                     llm_url,
                     headers=req_headers,
-                    json={"model": send_model, "messages": messages},
+                    json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}),
                 )
                 if resp.status_code == 200:
                     review = _extract_choice_content(resp.json())
