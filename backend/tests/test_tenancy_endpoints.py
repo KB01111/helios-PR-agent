@@ -120,6 +120,10 @@ def test_pr_detail_walkthrough_and_tenant_repo_gate(client):
         },
     )
     a = _tenant("org_a", "admin", "user_a")
+    # Deny-by-default: a tenant with no agents has enabled nothing yet.
+    assert client.get("/repos/acme/x/pulls/7/detail", headers=a).status_code == 403
+    created_a = client.post("/agents", headers=a, json={"name": "A agent", "target_repos": ["acme/x"]})
+    assert created_a.status_code == 200, created_a.text
     detail = client.get("/repos/acme/x/pulls/7/detail", headers=a)
     assert detail.status_code == 200, detail.text
     body = detail.json()

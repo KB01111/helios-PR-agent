@@ -22,6 +22,17 @@ def test_default_is_byo_not_hosted_not_public():
     assert github_app.hosted_slug() == ""
 
 
+def test_install_url_prefers_hosted_slug_over_byo_slug(monkeypatch):
+    monkeypatch.setenv("HOSTED_GITHUB_APP_SLUG", "shared-cloud-app")
+    monkeypatch.setenv("GITHUB_APP_SLUG", "my-byo-app")
+    assert github_app.install_url() == "https://github.com/apps/shared-cloud-app/installations/new"
+
+
+def test_install_url_uses_byo_slug_when_not_hosted(monkeypatch):
+    monkeypatch.setenv("GITHUB_APP_SLUG", "my-byo-app")
+    assert github_app.install_url() == "https://github.com/apps/my-byo-app/installations/new"
+
+
 def test_hosted_slug_env_enables_hosted_mode(monkeypatch):
     monkeypatch.setenv("HOSTED_GITHUB_APP_SLUG", "pr-agent-cloud")
     assert github_app.HOSTED_SLUG_ENV == "HOSTED_GITHUB_APP_SLUG"
@@ -70,7 +81,8 @@ def test_health_unconfigured_hosted_fields_no_network(monkeypatch):
     assert out["mode"] == "hosted"
     assert out["public"] is True
     assert out["hosted_slug"] == "pr-agent-cloud"
-    assert out["install_url"] is None
+    # The install link is valid even before backend credentials are wired.
+    assert out["install_url"] == "https://github.com/apps/pr-agent-cloud/installations/new"
 
 
 def test_check_app_info_records_public(monkeypatch):

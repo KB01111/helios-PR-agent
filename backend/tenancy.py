@@ -340,22 +340,24 @@ def owns_agent(ctx: TenantContext, cfg: Any) -> bool:
 def tenant_repo_union(agents_for_tenant: Iterable[Any]) -> set[str] | None:
     """Union of ``target_repos`` (lowercased) across ``agents_for_tenant``.
 
-    ``None`` means unrestricted: any agent targets ``"*"``, or the union is
-    empty (no agent restricts repos).
+    ``None`` means unrestricted: some agent covers every repo (targets ``"*"``
+    or has an empty target list, which matches all repos). An **empty set**
+    means deny-all: the tenant has no agents yet, so it has enabled nothing.
     """
+    agents = [cfg for cfg in (agents_for_tenant or []) if isinstance(cfg, dict)]
+    if not agents:
+        return set()
     union: set[str] = set()
-    for cfg in agents_for_tenant or []:
-        if not isinstance(cfg, dict):
-            continue
-        for repo in cfg.get("target_repos") or []:
-            if not isinstance(repo, str):
-                continue
-            clean = repo.strip().lower()
-            if clean == "*":
-                return None
-            if clean:
-                union.add(clean)
-    return union or None
+    for cfg in agents:
+        targets = [
+            repo.strip().lower()
+            for repo in (cfg.get("target_repos") or [])
+            if isinstance(repo, str) and repo.strip()
+        ]
+        if not targets or "*" in targets:
+            return None
+        union.update(targets)
+    return union
 
 
 def repo_allowed(ctx: TenantContext, repo: Any, agents: Iterable[Any]) -> bool:

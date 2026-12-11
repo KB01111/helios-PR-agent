@@ -422,7 +422,8 @@ async def health(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
             "configured": False, "ok": False,
             "problems": ["GitHub App credentials are not set on the backend"],
             "mode": app_mode(), "public": is_public(),
-            "hosted_slug": hosted_slug() or None, "install_url": None,
+            "hosted_slug": hosted_slug() or None,
+            "install_url": install_url() if is_hosted() else None,
         }
     own = client is None
     client = client or httpx.AsyncClient(timeout=15.0)
@@ -487,8 +488,13 @@ _MAX_REPO_PAGES = 10  # 1000 repos per installation is plenty for a personal App
 
 
 def install_url() -> str | None:
-    """Where a user picks more repositories for the App (``None`` until the slug is known)."""
-    slug = app_slug()
+    """Where a user picks more repositories for the App (``None`` until the slug is known).
+
+    In hosted mode the shared App's slug wins: installs must go to the public
+    App every org shares, never to a BYO App slug that may also be configured.
+    """
+    slug = hosted_slug() if is_hosted() else ""
+    slug = slug or app_slug()
     return f"https://github.com/apps/{slug}/installations/new" if slug else None
 
 
