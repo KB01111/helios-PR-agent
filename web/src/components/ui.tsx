@@ -18,6 +18,22 @@ const BTN: Record<BtnVariant, string> = {
     "bg-destructive text-white shadow-[inset_0_1px_0_0_rgba(255,255,255,0.18),0_1px_2px_0_rgba(0,0,0,0.18)] hover:bg-destructive/92 active:scale-[0.99]",
 };
 
+/** Button styling shared by <Button> and button-styled anchors (single interactive element). */
+export function buttonClasses(variant: BtnVariant = "primary", size: "xs" | "sm" | "md" | "lg" = "md", className?: string): string {
+  return cn(
+    "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
+    size === "xs"
+      ? "h-7 px-2 text-xs [&_svg]:size-3.5"
+      : size === "sm"
+        ? "h-8 px-2.5 text-xs [&_svg]:size-3.5"
+        : size === "lg"
+          ? "h-10 px-4 text-sm [&_svg]:size-4"
+          : "h-9 px-3.5 text-sm [&_svg]:size-4",
+    BTN[variant],
+    className,
+  );
+}
+
 export function Button({
   variant = "primary",
   size = "md",
@@ -28,22 +44,7 @@ export function Button({
   ...p
 }: ComponentProps<"button"> & { variant?: BtnVariant; size?: "xs" | "sm" | "md" | "lg"; busy?: boolean }) {
   return (
-    <button
-      {...p}
-      disabled={disabled || busy}
-      className={cn(
-        "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
-        size === "xs"
-          ? "h-7 px-2 text-xs [&_svg]:size-3.5"
-          : size === "sm"
-            ? "h-8 px-2.5 text-xs [&_svg]:size-3.5"
-            : size === "lg"
-              ? "h-10 px-4 text-sm [&_svg]:size-4"
-              : "h-9 px-3.5 text-sm [&_svg]:size-4",
-        BTN[variant],
-        className,
-      )}
-    >
+    <button {...p} disabled={disabled || busy} className={buttonClasses(variant, size, className)}>
       {busy && <CircleNotch className="animate-spin" />}
       {children}
     </button>

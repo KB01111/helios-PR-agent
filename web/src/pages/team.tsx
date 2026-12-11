@@ -26,7 +26,7 @@ export default function TeamPage() {
   const members: MemberEntry[] = membersQ.data?.items ?? membersQ.data?.members ?? [];
   const audit: AuditEntry[] = auditQ.data?.items ?? auditQ.data?.entries ?? auditQ.data?.audit ?? [];
   const role = me?.role || (membership?.role ?? "") || "";
-  const readOnly = role === "viewer" || role === "member";
+  const readOnly = role === "viewer";
   const memberCount = me?.membersCount ?? (members.length || undefined);
 
   if ((meQ.loading && !meQ.data) || (membersQ.loading && !membersQ.data && !membersQ.error)) {
@@ -52,7 +52,7 @@ export default function TeamPage() {
       )}
       {readOnly && (
         <div className="rounded-xl border border-info/35 bg-info/10 px-4 py-3 text-xs text-info">
-          You have a read-only role ({role}). Changes to members and organization settings are managed by an organization admin in Clerk.
+          You have a viewer (read-only) role ({role}): you can browse reviews, runs, and memory, but write actions are declined. Members can also review, fix, and edit memory; organization settings remain admin-only and are managed in Clerk.
         </div>
       )}
 

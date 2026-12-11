@@ -17,6 +17,7 @@ import { PageTitle } from "@/components/page";
 import {
   Badge,
   Button,
+  buttonClasses,
   Card,
   CodeChip,
   CopyButton,
@@ -209,10 +210,8 @@ export default function PrDetailPage() {
                 Full re-review
               </Button>
               {pr?.url && (
-                <a href={pr.url} target="_blank" rel="noreferrer">
-                  <Button size="sm">
-                    Open on GitHub <ArrowSquareOut />
-                  </Button>
+                <a href={pr.url} target="_blank" rel="noreferrer" className={buttonClasses("primary", "sm")}>
+                  Open on GitHub <ArrowSquareOut />
                 </a>
               )}
             </>

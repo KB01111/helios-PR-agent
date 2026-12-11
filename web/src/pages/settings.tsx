@@ -18,6 +18,7 @@ import { PageTitle } from "@/components/page";
 import {
   Badge,
   Button,
+  buttonClasses,
   CodeChip,
   ErrorBox,
   Field,
@@ -311,7 +312,7 @@ export default function SettingsPage() {
                 });
               }}
             >
-              <Field label="Default sandbox provider" hint="Auto picks the first configured provider (Box → Vercel → CodeSandbox).">
+              <Field label="Default sandbox provider" hint="Auto preserves each agent's runtime-mode routing (ephemeral → Vercel Sandbox, interactive → Upstash Box). Choosing a provider overrides the ephemeral choice.">
                 <div className="flex gap-2">
                   <Select value={sandboxProvider} onChange={(e) => setSandboxProviderDraft(e.target.value)} className="flex-1">
                     <option value="auto">Auto</option>
@@ -545,10 +546,9 @@ export default function SettingsPage() {
                   href={app.data.install_url ?? (app.data.hosted_slug ? `https://github.com/apps/${app.data.hosted_slug}/installations/new` : "#")}
                   target="_blank"
                   rel="noreferrer"
+                  className={buttonClasses("outline", "sm")}
                 >
-                  <Button size="sm" variant="outline">
-                    Install app <ArrowSquareOut />
-                  </Button>
+                  Install app <ArrowSquareOut />
                 </a>
               </div>
             )}
