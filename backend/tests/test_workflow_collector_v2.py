@@ -369,3 +369,41 @@ def test_hanging_fetcher_is_bounded_by_deadline(monkeypatch):
     assert result.providers["coderabbit"] == collector.ProviderState.TIMED_OUT  # nosec B101
     assert result.complete is False  # nosec B101
     assert result.incomplete_sources == ["coderabbit"]  # nosec B101
+
+
+def test_huge_line_number_digits_do_not_abort_normalize():
+    # Thousands of digits in a body mention / raw line fields must not raise
+    # (int() digit-limit ValueError, non-finite OverflowError).
+    huge = "9" * 5000
+    raw = {
+        "user": {"login": "coderabbitai[bot]"},
+        "body": f"see src/a.py:{huge} for details",
+        "path": "src/a.py",
+        "line": huge,
+    }
+    finding = collector.normalize_review(raw)  # nosec B101
+    assert finding.line_range is None  # nosec B101
+    raw_inf = dict(raw, line=float("inf"), body="plain body without mentions")
+    assert collector.normalize_review(raw_inf).line_range is None  # nosec B101
+
+
+def test_finding_key_changes_when_body_edited_with_stable_supplied_evidence():
+    base = {"user": {"login": "somebot[bot]"}, "evidence": ["stable-supplied-evidence"],
+            "body": "original body text here"}
+    edited = dict(base, body="edited body text, quite different here")
+    f1 = collector.normalize_review(base)
+    f2 = collector.normalize_review(edited)
+    assert collector._finding_key(f1) != collector._finding_key(f2)  # nosec B101
+    # Re-poll of the identical review still dedupes to the same key.
+    assert collector._finding_key(collector.normalize_review(base)) == collector._finding_key(f1)  # nosec B101
+
+
+def test_normalize_preserves_body_when_supplied_evidence_exceeds_cap():
+    raw = {
+        "user": {"login": "somebot[bot]"},
+        "evidence": [f"supplied-evidence-{i}" for i in range(15)],
+        "body": "the actual review body text",
+    }
+    finding = collector.normalize_review(raw)
+    assert "the actual review body text" in finding.evidence  # nosec B101
+    assert len(finding.evidence) <= 10  # nosec B101

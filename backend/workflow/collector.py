@@ -151,11 +151,32 @@ _SUMMARY_OPEN_RE = re.compile(r"<summary[^>]*>([^\n<]+)", re.I)
 _CHECKBOX_RE = re.compile(r"(?m)^[ \t]*[-*+][ \t]+\[[ \t]\][ \t]*(.+?)[ \t]*$")
 _FILE_MENTION_RE = re.compile(
     r"\b((?:\.{0,2}/)?[A-Za-z0-9_][A-Za-z0-9_.\-/]*\.[A-Za-z]{1,10}"
-    r"(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?))\b"
+    r"(?::\d{1,7}(?:-\d{1,7})?|#L\d{1,7}(?:-L\d{1,7})?))\b"
 )
 _FILE_MENTION_PARSE_RE = re.compile(
-    r"^(.*?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)$"
+    r"^(.*?)(?::(\d{1,7})(?:-(\d{1,7}))?|#L(\d{1,7})(?:-L(\d{1,7}))?)$"
 )
+
+
+def _safe_line_no(value: Any) -> int | None:
+    """Parse a line number defensively: absurd digit counts / non-finite
+    floats must never abort collection of every other finding in the poll."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if 1 <= parsed <= 9_999_999 else None
+
+
+def _capped_evidence(evidence: list[str], body: str | None) -> list[str]:
+    """Cap evidence at 10 entries, but never let the cap drop the body itself
+    (supplied evidence comes first in the list and could crowd it out)."""
+    capped = list(evidence[:10])
+    if body and body not in capped:
+        capped = capped[:9] + [body]
+    return capped
 
 
 def _clean_metadata_value(value: str) -> str:
@@ -253,12 +274,9 @@ def _author_login(raw: dict[str, Any]) -> str | None:
 
 
 def _line_range(raw: dict[str, Any]) -> dict[str, int] | None:
-    start = raw.get("start_line") or raw.get("line") or raw.get("orig_line")
-    end = raw.get("end_line") or raw.get("line") or raw.get("orig_line")
-    try:
-        return {"start": int(start), "end": int(end)} if start is not None and end is not None else None
-    except (TypeError, ValueError):
-        return None
+    start = _safe_line_no(raw.get("start_line") or raw.get("line") or raw.get("orig_line"))
+    end = _safe_line_no(raw.get("end_line") or raw.get("line") or raw.get("orig_line"))
+    return {"start": start, "end": end} if start is not None and end is not None else None
 
 
 def normalize_review(raw: dict[str, Any]) -> ExternalFinding:
@@ -329,15 +347,20 @@ def normalize_review(raw: dict[str, Any]) -> ExternalFinding:
                 if line_range is None:
                     start = parsed.group(2) or parsed.group(4)
                     end = parsed.group(3) or parsed.group(5) or start
-                    if start:
-                        line_range = {"start": int(start), "end": int(end)}
+                    start_no = _safe_line_no(start)
+                    end_no = _safe_line_no(end)
+                    if start_no is not None and end_no is not None:
+                        line_range = {"start": start_no, "end": end_no}
                 break
             # File unset: take file + line from the same mention.
             file_value = mention_file
             start = parsed.group(2) or parsed.group(4)
             end = parsed.group(3) or parsed.group(5) or start
             if line_range is None and start:
-                line_range = {"start": int(start), "end": int(end)}
+                start_no = _safe_line_no(start)
+                end_no = _safe_line_no(end)
+                if start_no is not None and end_no is not None:
+                    line_range = {"start": start_no, "end": end_no}
             break
 
     action_text = sanitize_external_text(raw.get("action"))
@@ -360,7 +383,7 @@ def normalize_review(raw: dict[str, Any]) -> ExternalFinding:
         root_cause=sanitize_external_text(raw.get("root_cause")),
         failure_scenario=sanitize_external_text(raw.get("failure_scenario")),
         suggested_fix=sanitize_external_text(raw.get("suggested_fix") or raw.get("suggestion")),
-        evidence=evidence[:10],
+        evidence=_capped_evidence(evidence, body),
         action=action,
     )
 
@@ -454,11 +477,12 @@ def _coerce_state(value: Any) -> ProviderState:
 
 
 def _finding_key(f: ExternalFinding) -> tuple[Any, ...]:
-    body = f.evidence[0] if f.evidence else ""
-    # Finding 2: hash the FULL sanitized body (not first 200 chars) plus
-    # shipping fields, so edits past 200 chars / metadata-only changes
-    # (severity, observed commit) are not discarded as duplicates.
-    body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    # Hash the FULL joined evidence (supplied evidence + body + markers), not
+    # just evidence[0]: supplied evidence is listed before the body, so an
+    # edited body with stable supplied evidence (and no external ID) must
+    # still produce a different key or the edit is skipped on later polls.
+    joined = "\x1f".join(f.evidence or [])
+    body_hash = hashlib.sha256(joined.encode("utf-8")).hexdigest()
     return (
         f.provider,
         f.external_review_id,
@@ -467,7 +491,7 @@ def _finding_key(f: ExternalFinding) -> tuple[Any, ...]:
         f.source_url,
         f.file,
         str(f.line_range),
-        len(body),
+        len(joined),
         body_hash,
         f.severity,
         f.observed_head_sha,
