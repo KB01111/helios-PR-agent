@@ -43,14 +43,14 @@ def test_manifest_built_generation_must_be_nonnegative_int(bad):
     # Rejected event must not consume the idempotency marker.
     stored, created = ledger.append_event(
         REPO, 7, "bbb222", _evt("e1", "manifest_built", {"generation": 2}))
-    assert created and stored.seq == 1
+    assert created and stored.seq == 1  # nosec B101
 
 
 def test_manifest_built_valid_generation_accepted():
     ledger = Ledger(InMemoryLedgerBackend())
     _stored, created = ledger.append_event(
         REPO, 7, "bbb222", _evt("e1", "manifest_built", {"generation": 0}))
-    assert created
+    assert created  # nosec B101
 
 
 # Finding 8 ---------------------------------------------------------------
@@ -65,12 +65,12 @@ def test_range_reads_return_detached_copies():
     rows[0]["payload"]["nested"]["x"] = 999
     rows[0]["payload"]["injected"] = True
     fresh = backend.lrange_json(key)
-    assert fresh[0]["payload"]["nested"]["x"] == 1
-    assert "injected" not in fresh[0]["payload"]
+    assert fresh[0]["payload"]["nested"]["x"] == 1  # nosec B101
+    assert "injected" not in fresh[0]["payload"]  # nosec B101
     # Mutating Ledger.events results must not corrupt stored events either.
     evs = ledger.events(REPO, 7, "bbb222")
     evs[0].payload["nested"]["x"] = 555
-    assert ledger.events(REPO, 7, "bbb222")[0].payload["nested"]["x"] == 1
+    assert ledger.events(REPO, 7, "bbb222")[0].payload["nested"]["x"] == 1  # nosec B101
 
 
 # Finding 9 ---------------------------------------------------------------
@@ -84,10 +84,10 @@ def test_seq_unique_under_concurrent_appends():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(append, range(20)))
-    assert all(created for _ev, created in results)
+    assert all(created for _ev, created in results)  # nosec B101
     seqs = sorted(ev.seq for ev, _created in results)
-    assert seqs == list(range(1, 21))
-    assert len(ledger.events(REPO, 7, "bbb222")) == 20
+    assert seqs == list(range(1, 21))  # nosec B101
+    assert len(ledger.events(REPO, 7, "bbb222")) == 20  # nosec B101
 
 
 # Finding 10 --------------------------------------------------------------
@@ -100,8 +100,8 @@ def test_projector_seeds_generation_and_hash_after_trim():
     # Simulate trimming: only note events remain in the capped list.
     ledger.append_event(REPO, 7, "bbb222", _evt("n1", "note", {"text": "hi"}))
     state = Projector(backend).project(REPO, 7, "bbb222")
-    assert state.generation == 4
-    assert state.manifest_hash == manifest.context_hash
+    assert state.generation == 4  # nosec B101
+    assert state.manifest_hash == manifest.context_hash  # nosec B101
 
 
 def test_manifest_built_event_wins_over_seed():
@@ -112,8 +112,8 @@ def test_manifest_built_event_wins_over_seed():
                         _evt("e1", "manifest_built",
                              {"generation": 9, "manifest_hash": "abc"}))
     state = Projector(backend).project(REPO, 7, "bbb222")
-    assert state.generation == 9
-    assert state.manifest_hash == "abc"
+    assert state.generation == 9  # nosec B101
+    assert state.manifest_hash == "abc"  # nosec B101
 
 
 # Finding 11 --------------------------------------------------------------
@@ -129,4 +129,4 @@ def test_persist_manifest_rejects_hash_mismatch():
 # Finding 12 --------------------------------------------------------------
 
 def test_dedupe_marker_ttl_equals_list_ttl():
-    assert LEDGER_TTL_S == MANIFEST_TTL_S
+    assert LEDGER_TTL_S == MANIFEST_TTL_S  # nosec B101

@@ -197,8 +197,8 @@ def test_auto_uses_codesandbox_with_only_csb_api_key(monkeypatch, providers):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CSB_API_KEY", "csb-only-token")
-    assert _provider_configured("codesandbox") is True
-    assert _provider_configured("vercel_sandbox") is False
+    assert _provider_configured("codesandbox") is True  # nosec B101
+    assert _provider_configured("vercel_sandbox") is False  # nosec B101
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["codesandbox"]
-    assert result["provider"] == "codesandbox"
+    assert providers == ["codesandbox"]  # nosec B101
+    assert result["provider"] == "codesandbox"  # nosec B101

@@ -439,14 +439,14 @@ def test_deterministic_scan_secret_rules_run_with_empty_tools():
     # the full rule set is still tool-gated.
     secret_only = publisher._deterministic_tool_findings(parsed, configured_tools=[])
     secret_titles = {h.title for h in secret_only}
-    assert "Possible hardcoded AWS access key ID" in secret_titles
-    assert all(h.source == "tool" for h in secret_only)
-    assert "Unsafe yaml.load() without SafeLoader" not in secret_titles
+    assert "Possible hardcoded AWS access key ID" in secret_titles  # nosec B101
+    assert all(h.source == "tool" for h in secret_only)  # nosec B101
+    assert "Unsafe yaml.load() without SafeLoader" not in secret_titles  # nosec B101
 
     full = publisher._deterministic_tool_findings(parsed, configured_tools=["security"])
     full_titles = {h.title for h in full}
-    assert "Possible hardcoded AWS access key ID" in full_titles
-    assert "Unsafe yaml.load() without SafeLoader" in full_titles
+    assert "Possible hardcoded AWS access key ID" in full_titles  # nosec B101
+    assert "Unsafe yaml.load() without SafeLoader" in full_titles  # nosec B101
 
 
 def test_redact_text_redacts_credentials_and_preserves_normal_code():
@@ -469,14 +469,14 @@ def test_redact_text_redacts_credentials_and_preserves_normal_code():
     out = redaction.redact_text(text)
     for secret in (aws_key, gh_token, "super-secret-value-123456", "hunter2-hunter2",
                    "abcdef0123456789.token-value", "Ab3dEf7h" * 4, "MIIsecretmaterial"):
-        assert secret not in out
-    assert "[REDACTED]" in out
+        assert secret not in out  # nosec B101
+    assert "[REDACTED]" in out  # nosec B101
     # Normal code is unchanged.
-    assert "def add(a, b):\n    return a + b\n" in out
-    assert "token = os.environ['API_TOKEN']" in out
-    assert "return token == expected" in out
-    assert redaction.redact_text("") == ""
-    assert redaction.redact_text(None) == ""  # type: ignore[arg-type]
+    assert "def add(a, b):\n    return a + b\n" in out  # nosec B101
+    assert "token = os.environ['API_TOKEN']" in out  # nosec B101
+    assert "return token == expected" in out  # nosec B101
+    assert redaction.redact_text("") == ""  # nosec B101
+    assert redaction.redact_text(None) == ""  # type: ignore[arg-type]  # nosec B101
 
 
 def test_redact_text_quoted_credential_keys():
@@ -492,8 +492,8 @@ def test_redact_text_quoted_credential_keys():
     ]
     for text, secret, expected in cases:
         out = redaction.redact_text(text)
-        assert secret not in out, text
-        assert expected in out, (text, out)
+        assert secret not in out, text  # nosec B101
+        assert expected in out, (text, out)  # nosec B101
 
     # Env lookups, function calls and == comparisons are left unchanged.
     for unchanged in (
@@ -503,14 +503,14 @@ def test_redact_text_quoted_credential_keys():
         'token = os.environ["API_TOKEN"]\n',
         "return token == expected\n",
     ):
-        assert redaction.redact_text(unchanged) == unchanged
+        assert redaction.redact_text(unchanged) == unchanged  # nosec B101
 
 
 def test_autofix_rejects_edits_containing_redacted_placeholder():
     from autofix import service as autofix_service
 
-    assert autofix_service._contains_redacted_marker('x = "[REDACTED]"')
-    assert not autofix_service._contains_redacted_marker("x = 1")
+    assert autofix_service._contains_redacted_marker('x = "[REDACTED]"')  # nosec B101
+    assert not autofix_service._contains_redacted_marker("x = 1")  # nosec B101
 
     content = "x = 1\ny = 2\n"
     updated, count = autofix_service.apply_text_edits(
@@ -522,17 +522,17 @@ def test_autofix_rejects_edits_containing_redacted_placeholder():
         ],
     )
     # Only the clean edit applies; placeholder edits are skipped.
-    assert count == 1
-    assert updated == "x = 1\ny = 3\n"
+    assert count == 1  # nosec B101
+    assert updated == "x = 1\ny = 3\n"  # nosec B101
 
     # Line-suggestion path rejects placeholder patches too.
-    assert autofix_service.apply_line_suggestion(content, 1, 1, 'x = "[REDACTED]"') is None
+    assert autofix_service.apply_line_suggestion(content, 1, 1, 'x = "[REDACTED]"') is None  # nosec B101
 
     # Numbered-context helper omits placeholder lines (keeping the number).
     numbered = autofix_service._omit_redacted_lines(
         '1: x = 1\n2: password = "[REDACTED]"\nplain [REDACTED] line'
     )
-    assert "[REDACTED" not in numbered
-    assert "1: x = 1" in numbered
-    assert "2: [redacted line omitted]" in numbered
-    assert "[redacted line omitted]" in numbered
+    assert "[REDACTED" not in numbered  # nosec B101
+    assert "1: x = 1" in numbered  # nosec B101
+    assert "2: [redacted line omitted]" in numbered  # nosec B101
+    assert "[redacted line omitted]" in numbered  # nosec B101

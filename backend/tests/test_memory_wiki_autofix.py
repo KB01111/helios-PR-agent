@@ -434,33 +434,33 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
     #    real GitHub token, not the prefix, as the Bearer credential.
     async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(is_fork=False))) as http:
         prefix_res = await autofix.run_pr_fix(
-            repo, pr_num, fingerprints=[fp[:12]], mode="preview", token="ghs_test", client=http
+            repo, pr_num, fingerprints=[fp[:12]], mode="preview", token="ghs_test", client=http  # nosec B106
         )
-    assert prefix_res["status"] == "preview"
+    assert prefix_res["status"] == "preview"  # nosec B101
 
     # Every request so far (exact-fingerprint fork/preview runs above, the
     # all-critical stacked run, and this prefix run) used the real token.
-    assert seen_auth_headers, "expected captured Authorization headers"
-    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers
+    assert seen_auth_headers, "expected captured Authorization headers"  # nosec B101
+    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers  # nosec B101
 
     # 5. Push mode: a pushed patch is applied != resolved, so the finding
     #    must stay open (fix metadata recorded) until the next review
     #    verifies it.
     async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(is_fork=False))) as http:
         push_res = await autofix.run_pr_fix(
-            repo, pr_num, fingerprints=[fp], mode="push", token="ghs_test", client=http
+            repo, pr_num, fingerprints=[fp], mode="push", token="ghs_test", client=http  # nosec B106
         )
-    assert push_res["status"] == "completed"
+    assert push_res["status"] == "completed"  # nosec B101
     f_pushed = store.rget_json(dm.finding_key(repo, pr_num, fp))
-    assert f_pushed is not None
-    assert f_pushed["state"] == "open"  # patch applied != resolved
-    assert "resolved_at" not in f_pushed
-    assert f_pushed["fix_commit_sha"] == "newcommitsha99"
-    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers
+    assert f_pushed is not None  # nosec B101
+    assert f_pushed["state"] == "open"  # patch applied != resolved  # nosec B101
+    assert "resolved_at" not in f_pushed  # nosec B101
+    assert f_pushed["fix_commit_sha"] == "newcommitsha99"  # nosec B101
+    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers  # nosec B101
 
     # Fix runs are persisted and listable
     runs = autofix.list_fix_runs(repo, pr_num)
-    assert len(runs) == 5
+    assert len(runs) == 5  # nosec B101
 
 
 def test_chat_parse_fix_command():

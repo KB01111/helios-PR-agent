@@ -123,37 +123,37 @@ def _seed_workflow_state(pr_number: int = 7, *, with_readiness: bool = True) -> 
 
 def test_workflow_endpoint_404_when_nothing_stored(client):
     resp = client.get("/repos/acme/x/pulls/7/workflow", headers=_auth())
-    assert resp.status_code == 404, resp.text
-    assert "workflow state not available" in resp.text
+    assert resp.status_code == 404, resp.text  # nosec B101
+    assert "workflow state not available" in resp.text  # nosec B101
 
 
 def test_workflow_endpoint_seeded_state(client):
     _seed_workflow_state(7)
     resp = client.get("/repos/acme/x/pulls/7/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 200, resp.text  # nosec B101
     body = resp.json()
-    assert body["stage"] == "NEW"
-    assert body["head_sha"] == HEAD
-    assert body["generation"] == 1
+    assert body["stage"] == "NEW"  # nosec B101
+    assert body["head_sha"] == HEAD  # nosec B101
+    assert body["generation"] == 1  # nosec B101
     # Coverage comes from the seeded manifest (incomplete case).
-    assert body["coverage_complete"] is False
-    assert body["coverage_gaps"] == ["seeded gap: src/x.py not indexed"]
+    assert body["coverage_complete"] is False  # nosec B101
+    assert body["coverage_gaps"] == ["seeded gap: src/x.py not indexed"]  # nosec B101
     # Gate present (stored readiness exists) and honestly NOT MERGE_READY.
-    assert body["gate"] is not None
-    assert body["gate"]["status"] == "VERIFICATION_INCOMPLETE"
-    assert body["gate"]["status"] != "MERGE_READY"
+    assert body["gate"] is not None  # nosec B101
+    assert body["gate"]["status"] == "VERIFICATION_INCOMPLETE"  # nosec B101
+    assert body["gate"]["status"] != "MERGE_READY"  # nosec B101
     # Timeline contains the manifest_built ledger event.
     kinds = [e["kind"] for e in body["events"]]
-    assert "manifest_built" in kinds
+    assert "manifest_built" in kinds  # nosec B101
     built = next(e for e in body["events"] if e["kind"] == "manifest_built")
-    assert built["summary"] == "workflow shadow manifest built"
+    assert built["summary"] == "workflow shadow manifest built"  # nosec B101
     # External provider observed in activity.
-    assert body["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]
+    assert body["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]  # nosec B101
     # Unified finding from the stored finding.
-    assert body["unified_findings"] and body["unified_findings"][0]["title"] == "Bad thing"
-    assert body["unified_findings"][0]["evidence_count"] == 0
+    assert body["unified_findings"] and body["unified_findings"][0]["title"] == "Bad thing"  # nosec B101
+    assert body["unified_findings"][0]["evidence_count"] == 0  # nosec B101
     # Budget from the task record.
-    assert body["budget"] == {"mode": "BALANCED", "remaining": None}
+    assert body["budget"] == {"mode": "BALANCED", "remaining": None}  # nosec B101
 
 
 def _pr_webhook_payload(action: str, number: int, sha: str) -> dict:
@@ -180,10 +180,10 @@ def test_webhook_shadow_creates_manifest_and_task(monkeypatch):
         headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "wf-shadow-1"},
     )
     # Response unchanged by the shadow hook (existing webhook contract).
-    assert resp.status_code == 202, resp.text
-    assert store.rget(manifest_key(REPO, 9, sha)) is not None
-    assert store.rget(f"wfhead:{REPO}:9") is not None
-    assert store.rkeys("wf-task:*")
+    assert resp.status_code == 202, resp.text  # nosec B101
+    assert store.rget(manifest_key(REPO, 9, sha)) is not None  # nosec B101
+    assert store.rget(f"wfhead:{REPO}:9") is not None  # nosec B101
+    assert store.rkeys("wf-task:*")  # nosec B101
 
 
 def test_webhook_shadow_disabled_by_env(monkeypatch):
@@ -195,24 +195,24 @@ def test_webhook_shadow_disabled_by_env(monkeypatch):
         json=_pr_webhook_payload("opened", 10, sha),
         headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "wf-shadow-2"},
     )
-    assert resp.status_code == 202, resp.text
-    assert store.rget(manifest_key(REPO, 10, sha)) is None
-    assert store.rget(f"wfhead:{REPO}:10") is None
-    assert not [k for k in store.rkeys("wf-task:*") if f":{REPO}:10:" in k]
-    assert not store.rkeys("wfmanifest:*")
+    assert resp.status_code == 202, resp.text  # nosec B101
+    assert store.rget(manifest_key(REPO, 10, sha)) is None  # nosec B101
+    assert store.rget(f"wfhead:{REPO}:10") is None  # nosec B101
+    assert not [k for k in store.rkeys("wf-task:*") if f":{REPO}:10:" in k]  # nosec B101
+    assert not store.rkeys("wfmanifest:*")  # nosec B101
 
 
 def test_workflow_endpoint_cross_tenant_denied(client):
     _seed_workflow_state(7)
     a = _tenant("org_a", "admin", "user_a")
     created = client.post("/agents", headers=a, json={"name": "A agent", "target_repos": ["acme/x"]})
-    assert created.status_code == 200, created.text
-    assert client.get("/repos/acme/x/pulls/7/workflow", headers=a).status_code == 200
+    assert created.status_code == 200, created.text  # nosec B101
+    assert client.get("/repos/acme/x/pulls/7/workflow", headers=a).status_code == 200  # nosec B101
 
     b = _tenant("org_b", "admin", "user_b")
     created_b = client.post("/agents", headers=b, json={"name": "B agent", "target_repos": ["other/y"]})
-    assert created_b.status_code == 200, created_b.text
-    assert client.get("/repos/acme/x/pulls/7/workflow", headers=b).status_code == 403
+    assert created_b.status_code == 200, created_b.text  # nosec B101
+    assert client.get("/repos/acme/x/pulls/7/workflow", headers=b).status_code == 403  # nosec B101
 
 
 def test_workflow_endpoint_stale_report_head_prefers_task_head_and_null_gate(client):
@@ -223,20 +223,20 @@ def test_workflow_endpoint_stale_report_head_prefers_task_head_and_null_gate(cli
          "items": [], "policy_version": "v1", "computed_at": "2026-01-01T00:00:00+00:00"},
     )
     resp = client.get("/repos/acme/x/pulls/31/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 200, resp.text  # nosec B101
     body = resp.json()
-    assert body["head_sha"] == HEAD  # task/pointer head wins over stale report head
-    assert body["gate"] is None  # report is for a different head
-    assert "manifest_built" in [e["kind"] for e in body["events"]]
+    assert body["head_sha"] == HEAD  # task/pointer head wins over stale report head  # nosec B101
+    assert body["gate"] is None  # report is for a different head  # nosec B101
+    assert "manifest_built" in [e["kind"] for e in body["events"]]  # nosec B101
 
 
 def test_workflow_endpoint_gate_signals_unknown_when_not_exposed(client):
     _seed_workflow_state(32)
     resp = client.get("/repos/acme/x/pulls/32/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 200, resp.text  # nosec B101
     gate = resp.json()["gate"]
-    assert gate is not None
-    assert "readiness_signals_unknown" in gate["incomplete"]
+    assert gate is not None  # nosec B101
+    assert "readiness_signals_unknown" in gate["incomplete"]  # nosec B101
 
 
 def test_workflow_endpoint_503_when_storage_read_fails(client, monkeypatch):
@@ -245,8 +245,8 @@ def test_workflow_endpoint_503_when_storage_read_fails(client, monkeypatch):
 
     monkeypatch.setattr(main.merge_mod, "get_stored_readiness", boom)
     resp = client.get("/repos/acme/x/pulls/88/workflow", headers=_auth())
-    assert resp.status_code == 503, resp.text
-    assert "storage unavailable" in resp.text
+    assert resp.status_code == 503, resp.text  # nosec B101
+    assert "storage unavailable" in resp.text  # nosec B101
 
 
 def _seeded_with_activity(pr_number: int) -> None:
@@ -263,8 +263,8 @@ def test_workflow_endpoint_external_providers_human_user_excluded(client):
         dirty=False,
     )
     resp = client.get("/repos/acme/x/pulls/33/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["external_providers"] == []
+    assert resp.status_code == 200, resp.text  # nosec B101
+    assert resp.json()["external_providers"] == []  # nosec B101
 
 
 def test_workflow_endpoint_external_providers_own_app_excluded(client, monkeypatch):
@@ -277,8 +277,8 @@ def test_workflow_endpoint_external_providers_own_app_excluded(client, monkeypat
         dirty=False,
     )
     resp = client.get("/repos/acme/x/pulls/34/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["external_providers"] == []
+    assert resp.status_code == 200, resp.text  # nosec B101
+    assert resp.json()["external_providers"] == []  # nosec B101
 
 
 def test_workflow_endpoint_external_providers_review_comment_only_in_progress(client):
@@ -290,8 +290,8 @@ def test_workflow_endpoint_external_providers_review_comment_only_in_progress(cl
         dirty=False,
     )
     resp = client.get("/repos/acme/x/pulls/35/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "IN_PROGRESS"}]
+    assert resp.status_code == 200, resp.text  # nosec B101
+    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "IN_PROGRESS"}]  # nosec B101
 
     # An older full review from the same provider upgrades it to COMPLETED.
     _seeded_with_activity(36)
@@ -308,8 +308,8 @@ def test_workflow_endpoint_external_providers_review_comment_only_in_progress(cl
         dirty=False,
     )
     resp = client.get("/repos/acme/x/pulls/36/workflow", headers=_auth())
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]
+    assert resp.status_code == 200, resp.text  # nosec B101
+    assert resp.json()["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]  # nosec B101
 
 
 def test_shadow_hook_return_to_previous_sha_never_stamps_superseded(monkeypatch):

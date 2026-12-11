@@ -1811,9 +1811,9 @@ def test_bot_activity_never_counts_as_threads_or_approvals():
          "state": "approved", "commit_id": SHA},
     ]
     unresolved, resolved = _threads_from_activity(activity)
-    assert (unresolved, resolved) == (1, 0)  # human comment only
+    assert (unresolved, resolved) == (1, 0)  # human comment only  # nosec B101
     approvals, changes, head_approvals = _reviews_from_activity(activity, head_sha=SHA)
-    assert (approvals, changes, head_approvals) == (1, 0, 1)  # human only
+    assert (approvals, changes, head_approvals) == (1, 0, 1)  # human only  # nosec B101
 
 
 
