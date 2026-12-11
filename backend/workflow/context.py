@@ -14,7 +14,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -419,7 +418,7 @@ def _backend_lock(backend: Any, key: str):
             elif fn is not None and hasattr(fn, "__enter__"):
                 return fn
     except Exception:
-        pass
+        return nullcontext()
     return nullcontext()
 
 
@@ -530,7 +529,7 @@ class Ledger:
             if isinstance(row, dict):
                 try:
                     events.append(LedgerEvent(**row))
-                except Exception:
+                except Exception:  # nosec B112 - skip malformed retained row
                     continue
         return events
 

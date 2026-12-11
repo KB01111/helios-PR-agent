@@ -23,7 +23,7 @@ import store
 
 REPO = "o/r"
 SHA = "c" * 40
-TOKEN = "test-token-phase0-hardening"
+TOKEN = "test-token-phase0-hardening"  # nosec B105 - fake test credential, not a real secret
 
 
 @pytest.fixture()

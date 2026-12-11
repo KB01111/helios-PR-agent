@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
@@ -692,17 +692,17 @@ class LocalExecutionBackend:
             try:
                 proc.kill()
             except ProcessLookupError:  # pragma: no cover - already dead
-                pass
+                pass  # nosec B110 - process already gone, nothing to clean
             try:
                 await asyncio.wait_for(asyncio.shield(proc.communicate()), timeout=5.0)
             except Exception:  # pragma: no cover - stuck child / second cancel
-                pass
+                pass  # nosec B110 - cancellation outcome already decided; reap is best-effort
             raise
         except asyncio.TimeoutError:
             try:
                 proc.kill()
             except ProcessLookupError:  # pragma: no cover - already dead
-                pass
+                pass  # nosec B110 - process already gone, nothing to clean
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
             except Exception:  # pragma: no cover - stuck child

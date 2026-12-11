@@ -38,7 +38,7 @@ try:  # package layout (backend.sandboxes.* / sandboxes.*)
         environment_fingerprint,
     )
     from .providers_codesandbox import codesandbox_token
-    from .safety import UnsafeSandboxInput, safe_git_ref, safe_repo
+    from .safety import safe_git_ref, safe_repo
 except ImportError:  # pragma: no cover - direct module load from repo root
     from backend.sandboxes.execution import (  # type: ignore[no-redef]
         ExecutionCapabilities,
@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - direct module load from repo root
         environment_fingerprint,
     )
     from backend.sandboxes.providers_codesandbox import codesandbox_token  # type: ignore[no-redef]
-    from backend.sandboxes.safety import UnsafeSandboxInput, safe_git_ref, safe_repo  # type: ignore[no-redef]
+    from backend.sandboxes.safety import safe_git_ref, safe_repo  # type: ignore[no-redef]
 
 log = logging.getLogger(__name__)
 
@@ -212,8 +212,8 @@ class CodeSandboxCloudBackend:
                 text = raw.decode("utf-8", "replace").strip()
                 if text:
                     log.debug("codesandbox helper: %s", self._scrub(text))
-        except Exception:  # pragma: no cover - pipe torn down
-            pass
+        except Exception as exc:  # pragma: no cover - pipe torn down
+            log.debug("codesandbox stderr drain ended: %s", exc)
 
     async def _spawn(self) -> asyncio.subprocess.Process:
         if self._proc is not None and self._proc.returncode is None:
@@ -265,19 +265,19 @@ class CodeSandboxCloudBackend:
                 if proc.stdin is not None:
                     try:
                         proc.stdin.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("codesandbox helper stdin close failed: %s", exc)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
                     try:
                         proc.kill()
-                    except ProcessLookupError:  # pragma: no cover
-                        pass
+                    except ProcessLookupError:  # pragma: no cover - already dead
+                        pass  # nosec B110 - process already gone, nothing to clean
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:  # pragma: no cover
-                        pass
+                    except Exception as exc:  # pragma: no cover
+                        log.debug("codesandbox helper wait after kill failed: %s", exc)
         finally:
             if self._stderr_task is not None:
                 self._stderr_task.cancel()
@@ -288,7 +288,8 @@ class CodeSandboxCloudBackend:
         async with self._get_lock():
             try:
                 proc = await self._spawn()
-                assert proc.stdin is not None and proc.stdout is not None
+                if proc.stdin is None or proc.stdout is None:
+                    raise RuntimeError("codesandbox helper pipes unavailable")
                 proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
                 await proc.stdin.drain()
                 try:

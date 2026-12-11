@@ -16,7 +16,7 @@ import store
 from workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest, manifest_key
 from workflow.taskmaster import StoreTaskBackend, TaskMaster
 
-TOKEN = "test-token-for-workflow-endpoint"
+TOKEN = "test-token-for-workflow-endpoint"  # nosec B105 - fake test credential, not a real secret
 REPO = "acme/x"
 HEAD = "a" * 40
 BASE = "b" * 40

@@ -2,8 +2,6 @@
 finding unification/confidence/resolution gates, impact + coverage, specialists."""
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from workflow.context import (

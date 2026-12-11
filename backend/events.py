@@ -87,11 +87,14 @@ def _str(obj: Any, *path: str) -> str:
     return cur if isinstance(cur, str) else ""
 
 
+_BOT_LOGIN_SUFFIX = "[bot]"
+
+
 def _author_is_bot(user: Any) -> bool:
     """True when a GitHub ``user`` object denotes a bot (type or [bot] login)."""
     if not isinstance(user, dict):
         return False
-    return user.get("type") == "Bot" or str(user.get("login") or "").lower().endswith("[bot]")
+    return user.get("type") == "Bot" or str(user.get("login") or "").lower().endswith(_BOT_LOGIN_SUFFIX)
 
 
 def _int(obj: Any, *path: str) -> int:
@@ -136,7 +139,7 @@ def _activity_entry_is_bot(entry: Any) -> bool:
             login = str(val.get("login") or "")
         elif isinstance(val, str):
             login = val
-        if login.lower().endswith("[bot]"):
+        if login.lower().endswith(_BOT_LOGIN_SUFFIX):
             return True
     return False
 
@@ -660,7 +663,7 @@ async def _actor_has_write_permission(repo: str, actor: str) -> bool:
     or the permission lookup fails.
     """
     clean_actor = str(actor or "").strip()
-    if not clean_actor or clean_actor.lower().endswith("[bot]") or not dm.valid_repo(repo):
+    if not clean_actor or clean_actor.lower().endswith(_BOT_LOGIN_SUFFIX) or not dm.valid_repo(repo):
         return False
     try:
         token, _ = await github_app.token_for_repo(repo)

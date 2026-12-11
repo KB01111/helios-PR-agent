@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,8 @@ from enum import Enum
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
+
+_log = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -370,8 +373,9 @@ class TaskMaster:
                 return
             if rec.generation >= int(pointer.get("generation") or 1):
                 self._write_pointer(repo, pr_number, rec.task_id, rec.head_sha, rec.generation)
-        except Exception:
-            pass  # repair is best-effort; never break ensure_task
+        except Exception as exc:
+            # Repair is best-effort; never break ensure_task.
+            _log.debug("taskmaster pointer repair skipped: %s", exc)
 
     def current_task(self, repo: str, pr_number: int) -> TaskRecord | None:
         """Task record the head pointer currently names, or None."""
@@ -568,8 +572,8 @@ class TaskMaster:
         finally:
             try:
                 entered.__exit__(None, None, None)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("taskmaster supersede lock release failed: %s", exc)
 
     def _supersede_on_new_head_inner(
         self, repo: str, pr_number: int, new_head: str, manifest_hash: str | None
@@ -657,7 +661,7 @@ class TaskMaster:
                 continue
             try:
                 rec = TaskRecord.model_validate_json(raw)
-            except Exception:
+            except Exception:  # nosec B112 - skip malformed stored record
                 continue
             if rec.stage not in TERMINAL_STAGES:
                 out.append(rec)

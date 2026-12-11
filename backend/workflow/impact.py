@@ -11,6 +11,7 @@ import ast
 import posixpath
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from .context import IndexCoverage
 
@@ -253,7 +254,7 @@ def _test_matches(path: str, test_path: str, texts: dict[str, str],
     stem = posixpath.splitext(posixpath.basename(path))[0]
     tp = test_path.lower()
     tsp = posixpath.splitext(posixpath.basename(tp))[0]
-    if tsp in (f"test_{stem}", f"{stem}_test") or f".test." in tp and stem in tp or ".spec." in tp and stem in tp:
+    if tsp in (f"test_{stem}", f"{stem}_test") or ".test." in tp and stem in tp or ".spec." in tp and stem in tp:
         return True
     if test_path in transitive.get(path, []):
         return True

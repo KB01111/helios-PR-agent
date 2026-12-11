@@ -18,7 +18,7 @@ from sandboxes.execution import ExecutionStatus, execution_gate_satisfied
 from sandboxes.providers_codesandbox import CodeSandboxProvider
 from sandboxes.providers_codesandbox_cloud import CodeSandboxCloudBackend, is_configured
 
-TOKEN = "test-token-not-real"
+TOKEN = "test-token-not-real"  # nosec B105 - fake test credential, not a real secret
 SHA = "a" * 40
 
 FAKE_HELPER = r"""

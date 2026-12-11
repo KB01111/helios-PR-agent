@@ -1709,8 +1709,8 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             _stored_at = store.rget(_order_key) or ""
             if _stored_at and _event_at < _stored_at:
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state read failed: %s", exc)
     if existing_head and existing_head != head_sha:
         taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha)
 
@@ -1737,8 +1737,8 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
                         break
                     if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
                         return rec
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("workflow shadow: current-task resolution failed: %s", exc)
         try:
             raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
             if not raw:
@@ -1798,8 +1798,8 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
     if _event_at:
         try:
             store.rset(_order_key, _event_at)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state write failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------

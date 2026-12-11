@@ -661,7 +661,8 @@ async def collect(
     else:  # pragma: no cover - guard against a fetcher/clock that never advances
         decided_by = "timeout"
 
-    assert decided_by is not None
+    if decided_by is None:  # pragma: no cover - loop always decides
+        decided_by = "timeout"
     if decided_by == "timeout":
         for name, state in list(providers.items()):
             if state in (ProviderState.EXPECTED, ProviderState.IN_PROGRESS):
