@@ -38,7 +38,7 @@ async def _make_backend(sha=None):
 
 def _make_src_repo(tmp_path, name="srcrepo", files=None):
     """Create a tiny local git repo; return (path, HEAD sha)."""
-    import subprocess
+    import subprocess  # nosec B404 - test-only git scaffolding on a local temp repo
 
     src = tmp_path / name
     src.mkdir(parents=True)
@@ -48,7 +48,7 @@ def _make_src_repo(tmp_path, name="srcrepo", files=None):
         target.write_text(content, encoding="utf-8")
 
     def git(*args):
-        return subprocess.run(
+        return subprocess.run(  # nosec B603,B607 - fixed "git" argv on a local temp repo
             ["git", *args], cwd=str(src), check=True, capture_output=True, text=True
         ).stdout.strip()
 
@@ -353,9 +353,9 @@ def test_local_clone_and_apply_patch_run_real_git(tmp_path):
         (src / "hello.txt").write_text("old\n", encoding="utf-8")
 
         def git(*args):
-            import subprocess
+            import subprocess  # nosec B404 - test-only git scaffolding on a local temp repo
 
-            subprocess.run(["git", *args], cwd=str(src), check=True, capture_output=True)
+            subprocess.run(["git", *args], cwd=str(src), check=True, capture_output=True)  # nosec B603,B607 - fixed "git" argv on a local temp repo
 
         git("init", "-q")
         git("config", "user.email", "t@example.com")

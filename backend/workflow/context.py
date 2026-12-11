@@ -259,6 +259,10 @@ class InMemoryLedgerBackend:
         with self._lock:
             return self._kv.get(key)
 
+    def delete(self, key: str) -> bool:
+        with self._lock:
+            return self._kv.pop(key, None) is not None
+
     # aliases matching store.py names
     def rset(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         if nx:
@@ -349,6 +353,12 @@ class StoreAdapter:
     def get(self, key: str) -> str | None:
         return self._store.rget(key)
 
+    def delete(self, key: str) -> bool:
+        fn = getattr(self._store, "rdelete", None) or getattr(self._store, "delete", None)
+        if callable(fn):
+            return bool(fn(key))
+        return False
+
     def rlpush_json_capped(self, key: str, obj: object, cap: int, ex: int | None = None) -> int:
         # store has no RPUSH variant; rlpush is newest-first (the ledger
         # detects the rl* name and reverses on read to restore order).
@@ -373,6 +383,18 @@ def _backend_nx_set(backend: Any, key: str, val: str, ttl: int | None) -> bool:
         except TypeError:
             return bool(backend.set(key, val, nx=True))
     raise TypeError("backend provides no nx_set/rset/set")
+
+
+def _backend_delete(backend: Any, key: str) -> bool:
+    """Best-effort key release (used to un-burn an NX marker whose push failed)."""
+    for name in ("delete", "rdelete", "rdel"):
+        fn = getattr(backend, name, None)
+        if callable(fn):
+            try:
+                return bool(fn(key))
+            except TypeError:
+                continue
+    return False
 
 
 def _backend_get(backend: Any, key: str) -> str | None:
@@ -548,8 +570,17 @@ class Ledger:
             stored = event.model_copy(deep=True)
             if stored.seq is None:
                 stored.seq = len(self.events(repo, pr_number, head_sha)) + 1
-            _backend_push(self.backend, state_key(repo, pr_number, head_sha),
-                          stored.model_dump(mode="json"), self.cap, ex=LEDGER_TTL_S)
+            try:
+                _backend_push(self.backend, state_key(repo, pr_number, head_sha),
+                              stored.model_dump(mode="json"), self.cap, ex=LEDGER_TTL_S)
+            except Exception:
+                # The NX marker is already consumed; release it best-effort so
+                # a retry of the same event_id is not silently discarded.
+                try:
+                    _backend_delete(self.backend, key)
+                except Exception:
+                    pass  # nosec B110 - marker release is best-effort; original error propagates
+                raise
             return stored, True
 
     # -- manifest persistence ---------------------------------------------

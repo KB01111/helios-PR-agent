@@ -93,6 +93,7 @@ const RULES: [Method, string][] = [
   ["GET", "/tenancy/members"],
   ["GET", "/tenancy/audit"],
   ["GET", `${PR}/readiness`],
+  ["GET", `${PR}/workflow`],
   ["POST", `${PR}/readiness/recompute`],
   ["GET", `${PR}/findings`],
   ["POST", `${PR}/findings/${FP}/state`],

@@ -229,7 +229,7 @@ def test_github_config_test_fails_when_a_configured_app_is_rejected(monkeypatch)
     import asyncio
 
     async def pat():  # webhook secret set, no PAT: the PAT half reports ok
-        return {"provider": "github", "ok": True, "configured": True, "details": "secret only", "token_valid": None}
+        return {"provider": "github", "ok": True, "configured": True, "details": "secret only", "token_valid": None}  # nosec B105 - dict key named token_valid, value is None
 
     async def app_rejected():
         return {"configured": True, "ok": False, "details": "App JWT rejected (HTTP 401)"}
@@ -268,4 +268,4 @@ def test_comment_partial_runs_fail_before_delivery_release(monkeypatch, cleanup_
     monkeypatch.setattr(events, "release_delivery", lambda delivery: calls.append(delivery))
     with pytest.raises(RuntimeError, match="partial creation"):
         asyncio.run(main._handle_issue_comment_trigger({}, {}, "delivery", BackgroundTasks()))
-    assert calls == ["first", "second", "delivery"]
+    assert calls == ["first", "second", "delivery"]  # nosec B101

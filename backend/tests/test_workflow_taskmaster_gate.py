@@ -10,7 +10,7 @@ import hashlib
 import inspect
 import math
 import os
-import subprocess
+import subprocess  # nosec B404 - standalone-import subprocess test below
 import sys
 from pathlib import Path
 
@@ -613,7 +613,7 @@ def test_standalone_import_isolation_subprocess(tmp_path):
         "print('ok')\n"
     )
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    out = subprocess.run(
+    out = subprocess.run(  # nosec B603 - sys.executable with fixed -c snippet in a temp cwd
         [sys.executable, "-c", code,
          str(wf_dir / "taskmaster.py"), str(wf_dir / "gate.py"), str(wf_dir / "verification.py")],
         cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=60,

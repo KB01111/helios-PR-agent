@@ -459,7 +459,7 @@ def test_deterministic_scan_secrets_not_starved_by_full_scan_cap():
             f"@@ -0,0 +1,12 @@\n{lines}"
         )
 
-    secret_file = (
+    secret_file = (  # nosec B105 - fake AWS key inside a synthetic diff fixture
         "diff --git a/d.py b/d.py\n--- a/d.py\n+++ b/d.py\n"
         '@@ -0,0 +1,1 @@\n+AWS_KEY = "AKIA1234567890ABCDEF"\n'
     )

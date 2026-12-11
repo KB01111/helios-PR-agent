@@ -219,6 +219,7 @@ describe("isAllowedRoute tenancy/detail routes", () => {
     ["GET", "/tenancy/members"],
     ["GET", "/tenancy/audit"],
     ["GET", "/repos/octo/api/pulls/12/detail"],
+    ["GET", "/repos/octo/api/pulls/12/workflow"],
   ])("allows %s %s", (m, p) => expect(isAllowedRoute(m, p)).toBe(true));
 });
 
@@ -242,6 +243,7 @@ describe("isAllowedRoute", () => {
     ["GET", "/repos/octo/../x/config"],
     ["GET", "/repos/octo%2Fx/y/config"],
     ["POST", "/decisions/sweep"],
+    ["POST", "/repos/octo/api/pulls/12/workflow"],
     ["GET", "/agents/a/b"],
   ])("blocks %s %s", (m, p) => expect(isAllowedRoute(m, p)).toBe(false));
 });

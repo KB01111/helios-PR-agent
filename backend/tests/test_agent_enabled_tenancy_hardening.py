@@ -31,6 +31,9 @@ def client(monkeypatch):
     monkeypatch.delenv("BACKEND_API_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
     monkeypatch.setattr(main, "GITHUB_WEBHOOK_SECRET", "")
+    # _get_api_token falls back to the import-time cached token; delenv alone
+    # would leave auth enabled if BACKEND_API_TOKEN was set at import.
+    monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
     return TestClient(main.app)
 
 

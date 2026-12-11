@@ -130,3 +130,30 @@ def test_persist_manifest_rejects_hash_mismatch():
 
 def test_dedupe_marker_ttl_equals_list_ttl():
     assert LEDGER_TTL_S == MANIFEST_TTL_S  # nosec B101
+
+
+def test_append_event_push_failure_releases_nx_marker_for_retry():
+    # If the list push fails after the NX marker is written, the marker must
+    # be released so a retry of the same event_id is not silently discarded.
+    backend = InMemoryLedgerBackend()
+    ledger = Ledger(backend)
+    event = LedgerEvent(event_id="evt-retry", kind="note", idempotency_key="evt-retry", payload={"x": 1})
+
+    original_push = backend.rpush_json_capped
+
+    def failing_push(*args, **kwargs):
+        raise RuntimeError("push boom")
+
+    backend.rpush_json_capped = failing_push  # type: ignore[method-assign]
+    try:
+        try:
+            ledger.append_event(REPO, 3, "bbb222", event)
+            raise AssertionError("append_event should have raised")  # nosec B101
+        except RuntimeError:
+            pass
+    finally:
+        backend.rpush_json_capped = original_push  # type: ignore[method-assign]
+
+    stored, created = ledger.append_event(REPO, 3, "bbb222", event)
+    assert created is True  # nosec B101
+    assert [e.event_id for e in ledger.events(REPO, 3, "bbb222")] == ["evt-retry"]  # nosec B101
