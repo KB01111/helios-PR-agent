@@ -62,6 +62,7 @@ SECRET_KEYS: frozenset[str] = frozenset(
         "UPSTASH_BOX_API_KEY",
         "VERCEL_TOKEN",
         "CODESANDBOX_API_TOKEN",
+        "CSB_API_KEY",
     }
 )
 ALL_KEYS: frozenset[str] = PLAIN_KEYS | SECRET_KEYS

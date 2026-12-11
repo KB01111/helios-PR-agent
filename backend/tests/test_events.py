@@ -160,6 +160,41 @@ def test_activity_log_is_capped():
     assert len(rows) == dm.ACTIVITY_CAP and rows[0]["i"] == dm.ACTIVITY_CAP + 4  # nosec B101
 
 
+def test_bot_flood_does_not_evict_human_activity():
+    from merge.signals import _threads_from_activity
+
+    events.record_pr_activity(
+        REPO, 77,
+        {"kind": "review_comment", "action": "created", "comment_id": 101, "in_reply_to": None,
+         "author": "alice", "author_type": "User", "is_bot": False},
+    )
+    for i in range(2 * dm.ACTIVITY_CAP):
+        events.record_pr_activity(
+            REPO, 77,
+            {"kind": "review_comment", "action": "created", "comment_id": 1000 + i, "in_reply_to": None,
+             "author": "spam-bot[bot]", "author_type": "Bot", "is_bot": True},
+        )
+    rows = events.pr_activity(REPO, 77, limit=500)
+    assert len(rows) == dm.ACTIVITY_CAP  # nosec B101
+    human = [r for r in rows if r.get("comment_id") == 101 and r.get("author") == "alice"]
+    assert len(human) == 1  # nosec B101
+    unresolved, _resolved = _threads_from_activity(rows)
+    assert unresolved == 1  # nosec B101
+
+
+def test_review_comment_activity_carries_commit_id(client):
+    payload = {
+        **pr_payload("created", number=7),
+        "comment": {
+            "id": 501, "body": "nit", "commit_id": SHA, "path": "a.py",
+            "user": {"login": "amy", "type": "User"}, "author_association": "MEMBER",
+        },
+    }
+    assert send(client, "pull_request_review_comment", payload, "rc-commit-1").json()["recorded"] == 1  # nosec B101
+    entries = [a for a in events.pr_activity(REPO, 7) if a.get("kind") == "review_comment"]
+    assert entries and entries[0]["commit_id"] == SHA  # nosec B101
+
+
 def test_webhooks_signed_with_either_the_repo_or_the_app_secret_are_accepted(monkeypatch):
     import hashlib
     import hmac
@@ -194,7 +229,7 @@ def test_github_config_test_fails_when_a_configured_app_is_rejected(monkeypatch)
     import asyncio
 
     async def pat():  # webhook secret set, no PAT: the PAT half reports ok
-        return {"provider": "github", "ok": True, "configured": True, "details": "secret only", "token_valid": None}
+        return {"provider": "github", "ok": True, "configured": True, "details": "secret only", "token_valid": None}  # nosec B105 - dict key named token_valid, value is None
 
     async def app_rejected():
         return {"configured": True, "ok": False, "details": "App JWT rejected (HTTP 401)"}
@@ -233,4 +268,4 @@ def test_comment_partial_runs_fail_before_delivery_release(monkeypatch, cleanup_
     monkeypatch.setattr(events, "release_delivery", lambda delivery: calls.append(delivery))
     with pytest.raises(RuntimeError, match="partial creation"):
         asyncio.run(main._handle_issue_comment_trigger({}, {}, "delivery", BackgroundTasks()))
-    assert calls == ["first", "second", "delivery"]
+    assert calls == ["first", "second", "delivery"]  # nosec B101

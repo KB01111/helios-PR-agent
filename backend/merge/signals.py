@@ -230,7 +230,7 @@ def _tally_reviews(
         login = str(user.get("login") or rev.get("author") or "").strip().lower()
         if not login:
             continue
-        if str(user.get("type") or "") == "Bot" or login.endswith("[bot]"):
+        if str(user.get("type") or "") == "Bot" or login.endswith(_BOT_LOGIN_SUFFIX):
             continue
         state = str(rev.get("state") or "").strip().upper()
         if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -247,6 +247,21 @@ def _tally_reviews(
     return approvals, changes_requested, head_approvals
 
 
+_BOT_LOGIN_SUFFIX = "[bot]"
+
+
+def _entry_author_is_bot(entry: dict[str, Any]) -> bool:
+    """Bot-stamped activity must never count as human review evidence:
+    external bot comments/reviews are collected for context, but they do
+    not create unresolved-thread blockers or human approvals."""
+    if entry.get("is_bot") is True:
+        return True
+    if str(entry.get("author_type") or "") == "Bot":
+        return True
+    author = str(entry.get("author") or entry.get("author_login") or entry.get("login") or "")
+    return author.lower().endswith(_BOT_LOGIN_SUFFIX)
+
+
 def _threads_from_activity(activity: list[dict[str, Any]]) -> tuple[int, int]:
     """Derive ``(unresolved_threads, resolved_threads)`` from newest-first PR activity."""
     thread_states: dict[str, str] = {}
@@ -255,6 +270,8 @@ def _threads_from_activity(activity: list[dict[str, Any]]) -> tuple[int, int]:
             continue
         kind = str(entry.get("kind") or "")
         action = str(entry.get("action") or "").lower()
+        if _entry_author_is_bot(entry):
+            continue
         if kind == "review_comment":
             cid = _safe_int(entry.get("comment_id"), 0)
             in_reply_to = entry.get("in_reply_to")
@@ -287,7 +304,7 @@ def _reviews_from_activity(
     """Fallback review tally from PR activity when GitHub reviews API is unavailable."""
     rows: list[dict[str, Any]] = []
     for entry in reversed(activity):
-        if isinstance(entry, dict) and entry.get("kind") == "review":
+        if isinstance(entry, dict) and entry.get("kind") == "review" and not _entry_author_is_bot(entry):
             rows.append({
                 "author": entry.get("author"),
                 "state": entry.get("state"),

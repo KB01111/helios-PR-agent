@@ -249,6 +249,7 @@ def _valid_agent_id(value: str) -> bool:
 # Agents stored before they existed read back with these defaults.
 AGENT_V2_DEFAULTS: dict[str, Any] = {
     "schema_version": 2,
+    "enabled": True,
     "tenant_id": "default",
     "profile": "chill",
     "memory_enabled": True,
@@ -265,6 +266,7 @@ AGENT_V2_DEFAULTS: dict[str, Any] = {
 
 
 class AgentConfig(BaseModel):
+    enabled: bool = True
     id: str = Field(default="", description="Unique id; auto-generated if empty")
     name: str = Field(default="Untitled agent")
     system_prompt: str = Field(default="")
@@ -635,7 +637,15 @@ def _comment_trigger_target(
 ) -> tuple[str, int, dict[str, Any], dict[str, Any]] | None:
     if not (res.get("recorded") and res.get("action") == "created") or res.get("duplicate"):
         return None
+    # Bot comments are collected as activity by events.route (skipped="bot")
+    # but must never trigger privileged runs/chat commands.
+    sender = payload.get("sender") if isinstance(payload.get("sender"), dict) else {}
+    if res.get("skipped") == "bot" or str(sender.get("type") or "") == "Bot":
+        return None
     comment = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
+    comment_user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    if str(comment_user.get("type") or "") == "Bot":
+        return None
     assoc = str(comment.get("author_association") or "").upper()
     if assoc not in _COMMENT_ASSOC_ALLOWED:
         return None
@@ -1210,6 +1220,8 @@ async def _handle_chat_mention(
     event: str, payload: dict[str, Any], res: dict[str, Any], delivery: str, tasks: BackgroundTasks
 ) -> dict[str, Any]:
     """Route `@pr-agent` / `@<app-slug>` mentions on issue or review comments to `chat.handle_pr_mention`."""
+    if res.get("skipped") == "bot":
+        return res
     if not (res.get("recorded") and res.get("action") == "created") or res.get("duplicate"):
         return res
     repository = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
@@ -1635,6 +1647,162 @@ async def _reap_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Workflow shadow wiring (additive/advisory; see /pulls/{n}/workflow below)
+# ---------------------------------------------------------------------------
+
+
+def _workflow_enabled() -> bool:
+    """HELIOS_WORKFLOW_ENABLED per-call check: default on, "0"/"false" disables."""
+    return os.getenv("HELIOS_WORKFLOW_ENABLED", "").strip().lower() not in ("0", "false")
+
+
+def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: str, payload: dict[str, Any]) -> None:
+    """Best-effort shadow manifest+task for one PR head. Never raises to caller
+    semantics: any failure is logged by the caller and must not change webhook
+    response/dispatch. Idempotent (NX ledger event + ensure_task)."""
+    if not _workflow_enabled() or not head_sha:
+        return
+    try:  # cwd=backend layout
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+    changed_files = payload.get("files") if isinstance(payload, dict) else None
+    manifest = build_manifest(
+        repo=repo,
+        pr_number=int(pr_number),
+        base_sha=base_sha or "",
+        head_sha=head_sha,
+        changed_files=changed_files if isinstance(changed_files, list) else [],
+        coverage_gaps=["shadow manifest: changed files not enumerated at webhook ingress"],
+    )
+    ledger = Ledger(StoreAdapter(store))
+    # Never overwrite a stored manifest for this head with a possibly
+    # emptier shadow rebuild (webhook redeliveries carry less context).
+    try:
+        existing_manifest = ledger.load_manifest(repo, int(pr_number), head_sha)
+    except Exception:
+        existing_manifest = None
+    if existing_manifest is None:
+        ledger.persist_manifest(manifest)
+    else:
+        manifest = existing_manifest
+    taskmaster = TaskMaster(StoreTaskBackend(store))
+    pointer_raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+    existing_head = None
+    if pointer_raw:
+        try:
+            pointer = json.loads(pointer_raw)
+        except (TypeError, ValueError):
+            pointer = None
+        if isinstance(pointer, dict):
+            existing_head = str(pointer.get("head_sha") or "") or None
+    # Out-of-order redelivery guard: a payload whose PR updated_at predates
+    # the last processed event must never supersede the current head (a
+    # genuine A->B->A force-push carries a NEWER updated_at and proceeds).
+    _pr_payload = payload.get("pull_request") if isinstance(payload, dict) else None
+    _event_at = str(_pr_payload.get("updated_at") or "") if isinstance(_pr_payload, dict) else ""
+    _order_key = f"wfhead-event:{repo.lower()}:{int(pr_number)}"
+    if _event_at:
+        try:
+            _stored_at = store.rget(_order_key) or ""
+            if _stored_at and _event_at < _stored_at:
+                return
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state read failed: %s", exc)
+    if existing_head and existing_head != head_sha:
+        taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha)
+
+    def _stage_value(rec: Any) -> str:
+        stage = getattr(rec, "stage", None)
+        return str(getattr(stage, "value", stage) or "")
+
+    def _current_task_for_head() -> Any:
+        """Pointer task when it already targets this head, else None.
+
+        ``ensure_task`` may replay a SUPERSEDED record (return-to-previous-SHA:
+        A->B->A), which must never be treated as the current task. A parallel
+        TaskMaster ``current_task`` (when present) is tried defensively.
+        """
+        try:
+            current_fn = getattr(taskmaster, "current_task", None)
+            if callable(current_fn):
+                for args in ((repo, int(pr_number), head_sha), (repo, int(pr_number))):
+                    try:
+                        rec = current_fn(*args)
+                    except TypeError:
+                        continue
+                    except Exception:
+                        break
+                    if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                        return rec
+        except Exception as exc:
+            log.debug("workflow shadow: current-task resolution failed: %s", exc)
+        try:
+            raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+            if not raw:
+                return None
+            ptr = json.loads(raw)
+            if not isinstance(ptr, dict):
+                return None
+            ptr_task_id = str(ptr.get("task_id") or "")
+            if not ptr_task_id:
+                return None
+            rec = None
+            get_task = getattr(taskmaster, "get_task", None)
+            if callable(get_task):
+                rec = get_task(ptr_task_id)
+            if rec is None:
+                load = getattr(taskmaster, "_load", None)
+                if callable(load):
+                    rec = load(ptr_task_id)
+            if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                return rec
+        except Exception:
+            return None
+        return None
+
+    task = _current_task_for_head()
+    if task is None:
+        task, _created = taskmaster.ensure_task(
+            repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash
+        )
+        if task is not None and _stage_value(task) == "SUPERSEDED":
+            # Replayed superseded record (A->B->A without a replacement):
+            # never stamp a manifest_built payload from it as current.
+            resolved = _current_task_for_head()
+            if resolved is not None and _stage_value(resolved) != "SUPERSEDED":
+                task = resolved
+            else:
+                return
+    elif _stage_value(task) == "SUPERSEDED":
+        return
+    # Shadow only: stage stays NEW (no transitions are claimed here).
+    ledger.append_event(
+        repo,
+        int(pr_number),
+        head_sha,
+        LedgerEvent(
+            event_id=f"manifest:{head_sha}",
+            kind="manifest_built",
+            idempotency_key=f"manifest:{head_sha}",
+            payload={
+                "stage": "NEW",
+                "manifest_hash": manifest.context_hash,
+                "generation": int(getattr(task, "generation", 1) or 1),
+                "summary": "workflow shadow manifest built",
+            },
+        ),
+    )
+    if _event_at:
+        try:
+            store.rset(_order_key, _event_at)
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state write failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
 # Webhooks
 # ---------------------------------------------------------------------------
 
@@ -1808,6 +1976,15 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     _owner, _name = repo.split("/", 1)
     if _owner in (".", "..") or _name in (".", ".."):
         raise HTTPException(status_code=400, detail="invalid repository name")
+
+    # Workflow shadow hook: placed before agent matching / decision-flow gate
+    # so the (idempotent) shadow manifest+task is built for every valid PR
+    # event, including ones that match no agent or are handled by the gate.
+    # Guarded: failures are logged and never change the webhook response.
+    try:
+        await asyncio.to_thread(_workflow_shadow_hook, repo, pr_number, sha, base_sha, payload)
+    except Exception as exc:
+        log.warning("webhook: workflow shadow hook failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
     # Load agent configs first: don't consume the debounce window for events
     # that match no agent (and scope it to the action/label).
@@ -2738,7 +2915,14 @@ async def github_app_auto_configure(
             for r in installed
             if not r.get("archived") and r.get("full_name")
         ]
-        sync_out = await asyncio.to_thread(events.sync_installed_repos_to_agents, non_archived, [])
+        _ctx = _tenant_ctx(request)
+        sync_out = await asyncio.to_thread(
+            events.sync_installed_repos_to_agents,
+            non_archived,
+            [],
+            # Legacy/default callers keep the historical unscoped sync.
+            tenant_id=None if _ctx.legacy or _ctx.tenant_id == "default" else _ctx.tenant_id,
+        )
 
     if webhook_fixed:
         health = await github_app.health()
@@ -3241,6 +3425,335 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
         "activity_stale": events.is_dirty(repo, pr_num),
         "pre_merge_checks": checks_rec.get("checks") or [],
         "linked_issues": checks_rec.get("linked_issues") or [],
+    }
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/workflow")
+def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    """Designer-contract workflow view (read-only, advisory/shadow).
+
+    Mirrors the readiness handler's auth/tenant pattern. GET never mutates:
+    the TaskMaster record is read via the wfhead pointer, the ledger and
+    manifest are only read, and findings/gate are derived views. When no
+    task, no ledger events and no stored readiness exist this is a 404
+    (the web client maps that to "unavailable"), exactly the missing-state
+    case; optional sections are wrapped individually so one broken section
+    degrades to its empty/null contract value instead of a 500.
+    """
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+
+    storage_read_failed = False
+
+    # --- stored readiness (same source as the readiness endpoint) ---
+    report: dict[str, Any] | None = None
+    try:
+        stored = merge_mod.get_stored_readiness(repo, pr_num)
+        report = stored if isinstance(stored, dict) else None
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: stored readiness read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+    report_head = str(report.get("head_sha") or "").strip() or None if report else None
+
+    # --- TaskMaster record via wfhead pointer -> task_id -> record (read-only) ---
+    task = None
+    pointer_head: str | None = None
+    try:
+        try:
+            from workflow.taskmaster import StoreTaskBackend, TaskMaster
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+        taskmaster = TaskMaster(StoreTaskBackend(store))
+        pointer: dict[str, Any] | None = None
+        for candidate_repo in dict.fromkeys([repo, repo.lower()]):
+            raw_pointer = store.rget(f"wfhead:{candidate_repo}:{pr_num}")
+            if not raw_pointer:
+                continue
+            try:
+                parsed_pointer = json.loads(raw_pointer)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed_pointer, dict):
+                pointer = parsed_pointer
+                break
+        task_id = str(pointer.get("task_id") or "") if pointer else ""
+        pointer_head = str(pointer.get("head_sha") or "").strip() or None if pointer else None
+        if task_id:
+            task = taskmaster.get_task(task_id)
+        if task is None and report_head:
+            task = taskmaster.get_task(taskmaster.task_id_for(repo, pr_num, report_head))
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: task read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- ledger events + manifest (per head; task/pointer head first, then
+    # report head — a stale report must not shadow the current head) ---
+    raw_events: list[Any] = []
+    projected = None
+    manifest_obj = None
+    coverage_complete: bool | None = None
+    coverage_gaps: list[str] = []
+    task_head = str(task.head_sha) if task else None
+    head_candidates = [
+        h for h in dict.fromkeys(
+            [task_head, pointer_head, report_head]
+        ) if h
+    ]
+    try:
+        try:
+            from workflow.context import Ledger, StoreAdapter, manifest_key
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.context import Ledger, StoreAdapter, manifest_key  # type: ignore[no-redef]
+        ledger = Ledger(StoreAdapter(store))
+        for candidate_head in head_candidates:
+            try:
+                candidate_events = ledger.events(repo, pr_num, candidate_head)
+            except Exception:
+                candidate_events = []
+            if candidate_events and not raw_events:
+                raw_events = candidate_events
+                try:
+                    projected = ledger.project(repo, pr_num, candidate_head)
+                except Exception:
+                    projected = None
+            if manifest_obj is None:
+                try:
+                    manifest_obj = ledger.load_manifest(repo, pr_num, candidate_head)
+                except Exception:
+                    manifest_obj = None
+            if raw_events and manifest_obj is not None:
+                break
+        if manifest_obj is not None:
+            manifest_gaps = [str(x) for x in (getattr(manifest_obj, "coverage_gaps", None) or [])]
+            coverage_obj = getattr(manifest_obj, "coverage", None)
+            if coverage_obj is not None:
+                coverage_complete = bool(getattr(coverage_obj, "complete", False))
+                manifest_gaps += [str(x) for x in (getattr(coverage_obj, "omitted", None) or [])]
+            else:
+                # ContextManifest may not carry an IndexCoverage object; a raw
+                # stored "coverage" block (seeded outside the model) wins,
+                # otherwise the recorded gaps are the only honest signal.
+                raw_coverage = None
+                try:
+                    raw_manifest = store.rget_json(
+                        manifest_key(repo, pr_num, str(getattr(manifest_obj, "head_sha", "") or ""))
+                    )
+                    if isinstance(raw_manifest, dict) and isinstance(raw_manifest.get("coverage"), dict):
+                        raw_coverage = raw_manifest["coverage"]
+                except Exception:
+                    raw_coverage = None
+                if isinstance(raw_coverage, dict):
+                    coverage_complete = bool(raw_coverage.get("complete"))
+                    manifest_gaps += [str(x) for x in (raw_coverage.get("omitted") or [])]
+                else:
+                    coverage_complete = not manifest_gaps
+            coverage_gaps = manifest_gaps
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: ledger/manifest read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    events_out: list[dict[str, Any]] = []
+    for ev in raw_events:
+        payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
+        events_out.append({
+            "kind": str(getattr(ev, "kind", "") or ""),
+            "at": getattr(ev, "at", None),
+            "summary": str(payload.get("summary") or payload.get("reason") or ""),
+        })
+
+    # Single-head snapshot: task/pointer head wins over a stale report head.
+    head_sha = (
+        task_head
+        or pointer_head
+        or report_head
+        or (str(projected.head_sha) if projected is not None else None)
+        or (head_candidates[0] if head_candidates else None)
+    )
+
+    # --- external providers observed in PR activity ---
+    external_providers: list[dict[str, Any]] = []
+    try:
+        try:
+            from workflow.collector import detect_provider
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.collector import detect_provider  # type: ignore[no-redef]
+        own_slugs = {
+            s.lower()
+            for s in {
+                (os.getenv("GITHUB_APP_SLUG") or "").strip(),
+                (github_app.app_slug() or "").strip(),
+                (github_app.hosted_slug() or "").strip()
+                if hasattr(github_app, "hosted_slug")
+                else "",
+            }
+            if s
+        }
+        provider_states: dict[str, str] = {}
+        for entry in events.pr_activity(repo, pr_num, limit=100) or []:
+            if not isinstance(entry, dict):
+                continue
+            kind = str(entry.get("kind") or "")
+            if kind not in ("review", "review_comment"):
+                continue
+            login = ""
+            for key in ("author", "sender", "user", "author_login", "login"):
+                val = entry.get(key)
+                if isinstance(val, dict) and val.get("login"):
+                    login = str(val["login"])
+                    break
+                if isinstance(val, str) and val:
+                    login = val
+                    break
+            login_low = login.lower()
+            # Own Helios App is never external evidence.
+            if "pr-agent" in login_low or any(
+                login_low in (slug, f"{slug}[bot]") for slug in own_slugs
+            ):
+                continue
+            # A human author (type "User", or is_bot explicitly False with a
+            # non-Bot type) stays human even if the login matches a provider.
+            author_type = str(entry.get("author_type") or "")
+            if author_type == "User":
+                continue
+            if entry.get("is_bot") is False and author_type and author_type != "Bot":
+                continue
+            entry_commit = str(entry.get("commit_id") or "")
+            if entry_commit and head_sha and entry_commit.lower() != str(head_sha).lower():
+                continue  # review of an older head is not current-head evidence
+            provider = detect_provider(login)
+            if provider == "human":
+                continue
+            state = "COMPLETED" if kind == "review" else "IN_PROGRESS"
+            if provider not in provider_states:
+                provider_states[provider] = state
+            elif state == "COMPLETED":
+                provider_states[provider] = "COMPLETED"
+        external_providers = [
+            {"provider": p, "state": s} for p, s in provider_states.items()
+        ]
+    except Exception as exc:
+        log.warning("workflow: external provider scan failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- gate (only when a stored readiness report exists) ---
+    # Honest mapping from ReadinessReport (repo/pr_number/head_sha/score/band/
+    # items/policy_version/computed_at; items are {kind: blocker|should_fix|
+    # nice_to_have, code, text, url, done} -- there is no incomplete/signals
+    # field on the model, and no safety fields): open blocker items become
+    # open_blockers (severity "blocker"); incomplete flags are taken from the
+    # stored dict only if actually exposed, else always a single
+    # "readiness_signals_unknown" (a verified head does not prove the
+    # persisted report exposed its incomplete signals); safety is derived
+    # from item codes /
+    # explicit flags only, else False. collection_complete is False until an
+    # external provider is observed (honest shadow semantics: the gate is
+    # advisory, so this shows WAITING_FOR_REVIEW rather than MERGE_READY).
+    # manifest_complete mirrors manifest coverage (absent manifest = False).
+    gate_out: dict[str, Any] | None = None
+    # Gate only for the chosen (task/pointer) head: a stale report for an
+    # older head must not produce a current-head gate verdict.
+    if report is not None and report_head and head_sha and report_head == head_sha:
+        try:
+            try:
+                from workflow.gate import evaluate_gate
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow.gate import evaluate_gate  # type: ignore[no-redef]
+            open_blockers: list[dict[str, str]] = []
+            safety_flagged = report.get("safety_flagged") is True
+            for item in report.get("items") or []:
+                if not isinstance(item, dict) or item.get("done"):
+                    continue
+                code = str(item.get("code") or "").strip()
+                if "safety" in code.lower():
+                    safety_flagged = True
+                if str(item.get("kind") or "") == "blocker":
+                    open_blockers.append({
+                        "code": code or str(item.get("text") or "blocker"),
+                        "text": str(item.get("text") or code or "blocker"),
+                        "severity": "blocker",
+                        "kind": "blocker",
+                    })
+            exposed_incomplete = report.get("incomplete_signals", report.get("incomplete"))
+            if isinstance(exposed_incomplete, list):
+                incomplete_signals = [str(x) for x in exposed_incomplete if str(x).strip()]
+            else:
+                incomplete_signals = ["readiness_signals_unknown"]
+            decision = evaluate_gate(
+                head_sha=report_head or head_sha or "",
+                current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
+                open_blockers=open_blockers,
+                safety_flagged=safety_flagged,
+                safety_approved=report.get("safety_approved") is True,
+                incomplete_signals=incomplete_signals,
+                manifest_complete=bool(coverage_complete) if coverage_complete is not None else False,
+                collection_complete=bool(external_providers),
+                verification_level=None,
+            )
+            gate_out = {
+                "status": str(getattr(decision.status, "value", decision.status)),
+                "blockers": [{"code": b.code, "text": b.text} for b in decision.blockers],
+                "incomplete": list(decision.incomplete),
+            }
+        except Exception as exc:
+            log.warning("workflow: gate evaluation failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- unified findings (same stored-findings helper as readiness) ---
+    unified_findings: list[dict[str, Any]] = []
+    try:
+        stored_findings = review_mod.list_pr_findings(repo, pr_num)
+        try:
+            from workflow.findings import unify
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.findings import unify  # type: ignore[no-redef]
+        for finding in unify(stored_findings or [], head_sha=head_sha)[:50]:
+            unified_findings.append({
+                "title": str(getattr(finding, "title", "") or ""),
+                "file": str(getattr(finding, "file", "") or ""),
+                "severity": str(getattr(finding, "severity", "") or ""),
+                "validation_state": str(getattr(getattr(finding, "validation_state", ""), "value", getattr(finding, "validation_state", ""))),
+                "remediation_state": str(getattr(getattr(finding, "remediation_state", ""), "value", getattr(finding, "remediation_state", ""))),
+                "evidence_count": len(getattr(finding, "evidence_ids", []) or []),
+            })
+    except Exception as exc:
+        log.warning("workflow: unified findings failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+        unified_findings = []
+
+    if task is None and not raw_events and report is None:
+        if storage_read_failed:
+            raise HTTPException(status_code=503, detail="storage unavailable")
+        raise HTTPException(status_code=404, detail="workflow state not available")
+
+    risk_band = None
+    for source in (report, task, manifest_obj):
+        if source is None:
+            continue
+        val = source.get("risk_band") if isinstance(source, dict) else getattr(source, "risk_band", None)
+        if val:
+            risk_band = str(val)
+            break
+
+    return {
+        "stage": (
+            str(getattr(getattr(task, "stage", None), "value", getattr(task, "stage", ""))) if task
+            else (str(projected.stage) if projected is not None else None)
+        ) or None,
+        "head_sha": head_sha,
+        "generation": (
+            int(task.generation) if task
+            else (int(projected.generation) if projected is not None else None)
+        ),
+        "risk_band": risk_band,
+        "coverage_complete": coverage_complete,
+        "coverage_gaps": coverage_gaps,
+        "external_providers": external_providers,
+        "unified_findings": unified_findings,
+        "gate": gate_out,
+        "events": events_out,
+        "budget": (
+            {"mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None), "remaining": None}
+            if task else None
+        ),
     }
 
 

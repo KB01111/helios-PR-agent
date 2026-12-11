@@ -415,3 +415,154 @@ def test_installation_webhooks_do_not_auto_add_repos_but_clean_up_removed(monkey
     assert r2.status_code == 202
     agents_after = tc.get("/agents").json()
     assert agents_after[0]["target_repos"] == ["acme/api"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase-0: mandatory secret scan (tools=[]) & credential redaction
+# ---------------------------------------------------------------------------
+
+
+def test_deterministic_scan_secret_rules_run_with_empty_tools():
+    diff_text = """diff --git a/app/service.py b/app/service.py
+--- a/app/service.py
++++ b/app/service.py
+@@ -1,3 +1,6 @@
++import yaml
++def load_cfg(raw):
++    AWS_KEY = "AKIA1234567890ABCDEF"
++    cfg = yaml.load(raw)
++    return cfg
+"""
+    parsed = parse_unified_diff(diff_text)
+
+    # API/UI-created agents default to tools=[]: secret rules are mandatory,
+    # the full rule set is still tool-gated.
+    secret_only = publisher._deterministic_tool_findings(parsed, configured_tools=[])
+    secret_titles = {h.title for h in secret_only}
+    assert "Possible hardcoded AWS access key ID" in secret_titles  # nosec B101
+    assert all(h.source == "tool" for h in secret_only)  # nosec B101
+    assert "Unsafe yaml.load() without SafeLoader" not in secret_titles  # nosec B101
+
+    full = publisher._deterministic_tool_findings(parsed, configured_tools=["security"])
+    full_titles = {h.title for h in full}
+    assert "Possible hardcoded AWS access key ID" in full_titles  # nosec B101
+    assert "Unsafe yaml.load() without SafeLoader" in full_titles  # nosec B101
+
+
+def test_deterministic_scan_secrets_not_starved_by_full_scan_cap():
+    # With a scan tool configured, enough earlier non-secret hits must not
+    # fill the 25-hit cap and hide a secret in a later file.
+    def _yaml_file(name: str) -> str:
+        lines = "".join("+" + f"    cfg{i} = yaml.load(raw{i})\n" for i in range(12))
+        return (
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            f"@@ -0,0 +1,12 @@\n{lines}"
+        )
+
+    secret_file = (  # nosec B105 - fake AWS key inside a synthetic diff fixture
+        "diff --git a/d.py b/d.py\n--- a/d.py\n+++ b/d.py\n"
+        '@@ -0,0 +1,1 @@\n+AWS_KEY = "AKIA1234567890ABCDEF"\n'
+    )
+    diff_text = "".join(_yaml_file(n) for n in ("a.py", "b.py", "c.py")) + secret_file
+    parsed = parse_unified_diff(diff_text)
+    full = publisher._deterministic_tool_findings(parsed, configured_tools=["security"])
+    titles = {h.title for h in full}
+    assert "Possible hardcoded AWS access key ID" in titles  # nosec B101
+    assert len(full) <= 25  # nosec B101
+
+
+def test_redact_text_redacts_credentials_and_preserves_normal_code():
+    import redaction
+
+    aws_key = "AKIA1234567890ABCDEF"
+    gh_token = "ghp_" + "A1b2" * 10
+    text = (
+        f'AWS_KEY = "{aws_key}"\n'
+        f'GITHUB_TOKEN = "{gh_token}"\n'
+        'api_key = "super-secret-value-123456"\n'
+        'password: "hunter2-hunter2"\n'
+        "Authorization: Bearer abcdef0123456789.token-value\n"
+        "OpenAI key sk-" + "Ab3dEf7h" * 4 + " end\n"
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIsecretmaterial\n-----END RSA PRIVATE KEY-----\n"
+        "def add(a, b):\n    return a + b\n"
+        "token = os.environ['API_TOKEN']\n"
+        "expected = get_secret(); return token == expected\n"
+    )
+    out = redaction.redact_text(text)
+    for secret in (aws_key, gh_token, "super-secret-value-123456", "hunter2-hunter2",
+                   "abcdef0123456789.token-value", "Ab3dEf7h" * 4, "MIIsecretmaterial"):
+        assert secret not in out  # nosec B101
+    assert "[REDACTED]" in out  # nosec B101
+    # Normal code is unchanged.
+    assert "def add(a, b):\n    return a + b\n" in out  # nosec B101
+    assert "token = os.environ['API_TOKEN']" in out  # nosec B101
+    assert "return token == expected" in out  # nosec B101
+    assert redaction.redact_text("") == ""  # nosec B101
+    assert redaction.redact_text(None) == ""  # type: ignore[arg-type]  # nosec B101
+
+
+def test_redact_text_quoted_credential_keys():
+    import redaction
+
+    # JSON / dict / YAML forms: quoted key, single or double quotes, spaces
+    # around the colon — only the inner value is replaced, structure kept.
+    cases = [
+        ('{"password": "my-secret-pass-123"}', "my-secret-pass-123", '"password": "[REDACTED]"'),
+        ("{'api_key': 'api-secret-value-123'}", "api-secret-value-123", "'api_key': '[REDACTED]'"),
+        ('"token" : "tok-secret-value-123"', "tok-secret-value-123", '"token" : "[REDACTED]"'),
+        ("password: plain-secret-12345\n", "plain-secret-12345", "password: [REDACTED]"),
+        # Short values assigned to credential keys are still secrets.
+        ('password = "x9!"\n', "x9!", 'password = "[REDACTED]"'),
+        ('{"token": "ab12"}', "ab12", '"token": "[REDACTED]"'),
+        ("password: a1b2\n", "a1b2", "password: [REDACTED]"),
+    ]
+    for text, secret, expected in cases:
+        out = redaction.redact_text(text)
+        assert secret not in out, text  # nosec B101
+        assert expected in out, (text, out)  # nosec B101
+
+    # Env lookups, function calls and == comparisons are left unchanged.
+    for unchanged in (
+        "pwd = get_password()\n",
+        "password = get_password()\n",
+        'if password == "x":\n    pass\n',
+        'token = os.environ["API_TOKEN"]\n',
+        "return token == expected\n",
+        # Keys merely containing a credential word are not credentials.
+        'token_type: "bearer"\n',
+        'password_hint: "enter-a-long-hint-here"\n',
+        'mode = "fast"\n',
+    ):
+        assert redaction.redact_text(unchanged) == unchanged  # nosec B101
+
+
+def test_autofix_rejects_edits_containing_redacted_placeholder():
+    from autofix import service as autofix_service
+
+    assert autofix_service._contains_redacted_marker('x = "[REDACTED]"')  # nosec B101
+    assert not autofix_service._contains_redacted_marker("x = 1")  # nosec B101
+
+    content = "x = 1\ny = 2\n"
+    updated, count = autofix_service.apply_text_edits(
+        content,
+        [
+            {"old_text": "x = 1", "new_text": 'x = "[REDACTED]"'},
+            {"old_text": "y = 2", "new_text": "y = 3"},
+            {"old_text": 'password = "[REDACTED]"', "new_text": "password = 'changed'"},
+        ],
+    )
+    # Only the clean edit applies; placeholder edits are skipped.
+    assert count == 1  # nosec B101
+    assert updated == "x = 1\ny = 3\n"  # nosec B101
+
+    # Line-suggestion path rejects placeholder patches too.
+    assert autofix_service.apply_line_suggestion(content, 1, 1, 'x = "[REDACTED]"') is None  # nosec B101
+
+    # Numbered-context helper omits placeholder lines (keeping the number).
+    numbered = autofix_service._omit_redacted_lines(
+        '1: x = 1\n2: password = "[REDACTED]"\nplain [REDACTED] line'
+    )
+    assert "[REDACTED" not in numbered  # nosec B101
+    assert "1: x = 1" in numbered  # nosec B101
+    assert "2: [redacted line omitted]" in numbered  # nosec B101
+    assert "[redacted line omitted]" in numbered  # nosec B101

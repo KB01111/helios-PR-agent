@@ -18,6 +18,7 @@ import httpx
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
+    import redaction
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
         DEFAULT_SYSTEM_PROMPT,
@@ -33,6 +34,7 @@ try:  # cwd=backend / PYTHONPATH=backend
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import redaction  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
         DEFAULT_SYSTEM_PROMPT,
@@ -301,6 +303,36 @@ def resolve_llm_runtime(
     return llm_provider, configured_model, llm_key, llm_key_env
 
 
+def _redact_message_content(content: Any) -> Any:
+    """Redact credential shapes from a message ``content`` value.
+
+    Plain strings are redacted directly. Multipart (list) content — e.g.
+    text + design-screenshot image parts — is walked recursively: string
+    parts and string ``text`` fields are redacted, while image parts
+    (``type`` mentioning ``image`` or carrying an ``image_url``) are passed
+    through untouched so base64/URL payloads are never mangled.
+    """
+    if isinstance(content, str):
+        return redaction.redact_text(content)
+    if isinstance(content, list):
+        return [_redact_message_content(part) for part in content]
+    if isinstance(content, dict):
+        part_type = str(content.get("type") or "").lower()
+        if "image" in part_type or "image_url" in content:
+            return dict(content)
+        return {
+            key: (
+                redaction.redact_text(value)
+                if key == "text" and isinstance(value, str)
+                else _redact_message_content(value)
+                if isinstance(value, (list, dict))
+                else value
+            )
+            for key, value in content.items()
+        }
+    return content
+
+
 async def call_llm(
     messages: list[dict[str, Any]],
     *,
@@ -314,6 +346,15 @@ async def call_llm(
     logs: list[str] | None = None,
 ) -> str:
     """Invoke the configured LLM provider with JSON-mode fallback and OpenRouter retry."""
+    # Single choke point for review-pipeline LLM traffic: redact credential
+    # shapes from diff/content before it leaves for an external provider
+    # (and before an injected llm_call, so tests exercise the same path).
+    messages = [
+        {**m, "content": _redact_message_content(m["content"])}
+        if isinstance(m, dict) and isinstance(m.get("content"), (str, list))
+        else m
+        for m in messages
+    ]
     if llm_call is not None:
         return await llm_call(messages, json_mode)
 
@@ -458,7 +499,7 @@ def _normalize_walkthrough(data: dict[str, Any], parsed_diff: ParsedDiff) -> dic
     raw_effort = data.get("effort")
     try:
         effort = max(1, min(5, int(round(float(raw_effort))))) if raw_effort is not None else _heuristic_effort(parsed_diff)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         effort = _heuristic_effort(parsed_diff)
 
     file_table: list[dict[str, str]] = []
@@ -720,11 +761,24 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         raw_patch = raw.get("suggestion")
     suggestion_patch = str(raw_patch)[:8000] if isinstance(raw_patch, str) and raw_patch.strip() else None
 
-    raw_conf = raw.get("confidence", 0.75)
-    try:
-        parsed_conf = float(raw_conf)
-    except (TypeError, ValueError):
-        parsed_conf = 0.75
+    # Missing/unparseable confidence is UNKNOWN, not high confidence.
+    # ``dm.Finding.confidence`` is a required float (ge=0.0), so unknown is
+    # represented by the documented 0.0 sentinel: it fails every profile
+    # floor in Pass C (chill 0.70 / assertive 0.50) and is counted as
+    # dropped_low_confidence instead of silently passing as 0.75.
+    # Non-finite values (NaN/inf) are still rejected outright below.
+    raw_conf = raw.get("confidence")
+    if isinstance(raw_conf, bool):
+        # JSON true/false is not a confidence value (float(True) == 1.0
+        # would fabricate certainty) — treat as unknown.
+        parsed_conf = 0.0
+    else:
+        try:
+            parsed_conf = float(raw_conf)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: float(10**400) — a huge int from a malformed
+            # model response is unknown confidence (0.0 sentinel), not a crash.
+            parsed_conf = 0.0
     if not math.isfinite(parsed_conf):
         return None
     confidence = max(0.0, min(1.0, parsed_conf))
@@ -1149,6 +1203,15 @@ def verify_and_filter_findings(
 
         start_line, end_line, side, final_patch = aligned
 
+        # A suggestion patch carrying a redaction placeholder must never be
+        # committed/published as-is: the model saw redacted prompt content and
+        # copied ``[REDACTED]`` into committable code. Drop the finding rather
+        # than strip/keep the patch (counted under dropped_low_confidence —
+        # the existing stats schema has no dedicated redacted-patch bucket).
+        if final_patch and "[REDACTED" in final_patch:
+            counters["dropped_low_confidence"] += 1
+            continue
+
         # When reviewing an incremental diff, validate the final anchor against the
         # full PR diff (`anchor_diff`) because GitHub interprets review comment
         # positions against the PR diff (not the incremental compare).
@@ -1174,7 +1237,10 @@ def verify_and_filter_findings(
                     counters["dropped_out_of_diff"] += 1
                     continue
 
-        if coerced.confidence < min_conf:
+        # Unknown confidence (0.0 sentinel from _coerce_finding, or a None if
+        # the model ever allows it) must fail the floor, never crash/pass.
+        conf_value = getattr(coerced, "confidence", None)
+        if conf_value is None or conf_value < min_conf:
             counters["dropped_low_confidence"] += 1
             continue
         if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":

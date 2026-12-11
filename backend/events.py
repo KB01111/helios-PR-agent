@@ -17,6 +17,7 @@ redeliveries by ``X-GitHub-Delivery``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -86,6 +87,16 @@ def _str(obj: Any, *path: str) -> str:
     return cur if isinstance(cur, str) else ""
 
 
+_BOT_LOGIN_SUFFIX = "[bot]"
+
+
+def _author_is_bot(user: Any) -> bool:
+    """True when a GitHub ``user`` object denotes a bot (type or [bot] login)."""
+    if not isinstance(user, dict):
+        return False
+    return user.get("type") == "Bot" or str(user.get("login") or "").lower().endswith(_BOT_LOGIN_SUFFIX)
+
+
 def _int(obj: Any, *path: str) -> int:
     cur = obj
     for key in path:
@@ -113,11 +124,85 @@ def mark_dirty(repo: str, pr_number: int) -> str | None:
     return token
 
 
+def _activity_entry_is_bot(entry: Any) -> bool:
+    """True when a stored activity entry was authored by a bot."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("is_bot") is True:
+        return True
+    if str(entry.get("author_type") or "") == "Bot":
+        return True
+    for key in ("author", "author_login", "login", "sender", "user"):
+        val = entry.get(key)
+        login = ""
+        if isinstance(val, dict):
+            login = str(val.get("login") or "")
+        elif isinstance(val, str):
+            login = val
+        if login.lower().endswith(_BOT_LOGIN_SUFFIX):
+            return True
+    return False
+
+
+def _trim_activity_newest_first(
+    newest_first: list[dict[str, Any]], cap: int
+) -> list[dict[str, Any]]:
+    """Trim to ``cap`` entries, evicting the oldest BOT entries first.
+
+    Human entries are only evicted (oldest first) when every retained entry
+    is human, so a bot flood cannot evict human activity that thread/review
+    state derivation still needs.
+    """
+    retained = list(newest_first)
+    excess = len(retained) - max(1, int(cap))
+    if excess <= 0:
+        return retained
+    idx = len(retained) - 1
+    while excess > 0 and idx >= 0:
+        if _activity_entry_is_bot(retained[idx]):
+            del retained[idx]
+            excess -= 1
+        idx -= 1
+    while excess > 0 and retained:
+        retained.pop()  # oldest remaining (all human)
+        excess -= 1
+    return retained
+
+
 def record_pr_activity(repo: str, pr_number: int, entry: dict[str, Any], *, dirty: bool = True) -> None:
     if not dm.valid_repo(repo) or pr_number <= 0:
         return
     entry = {"at": _now(), **entry}
-    store.rlpush_json_capped(dm.activity_key(repo, pr_number), entry, dm.ACTIVITY_CAP, ex=dm.ACTIVITY_TTL_S)
+    key = dm.activity_key(repo, pr_number)
+    cap = dm.ACTIVITY_CAP
+    existing: list[dict[str, Any]] | None = None
+    try:
+        rows = store.rlrange_json(key, 0, cap - 1)
+        existing = [r for r in rows if isinstance(r, dict)]
+    except Exception:
+        existing = None
+    if existing is not None and len(existing) >= cap:
+        # Full: rebuild under a lock, evicting oldest bots first (see
+        # _trim_activity_newest_first) instead of blindly dropping the tail.
+        done = False
+        try:
+            with store.key_lock(f"activity:{key}"):
+                try:
+                    rows = store.rlrange_json(key, 0, cap - 1)
+                    current = [r for r in rows if isinstance(r, dict)]
+                except Exception:
+                    current = existing
+                retained = _trim_activity_newest_first([entry] + current, cap)
+                store.rdelete(key)
+                for item in reversed(retained):
+                    store.rlpush_json_capped(key, item, cap, ex=dm.ACTIVITY_TTL_S)
+                done = True
+        except Exception:
+            done = False
+        if not done:
+            store.rlpush_json_capped(key, entry, cap, ex=dm.ACTIVITY_TTL_S)
+    else:
+        store.rlpush_json_capped(key, entry, cap, ex=dm.ACTIVITY_TTL_S)
     if dirty:
         mark_dirty(repo, pr_number)
 
@@ -226,7 +311,28 @@ async def route(
     if not handlers:
         return {**base, "skipped": "unhandled-event"}
     if ctx.sender_is_bot and event in _BOT_SENSITIVE:
-        return {**base, "skipped": "bot"}
+        # External (bot) reviewers are *collected* — their handlers only record
+        # PR activity (issue/review comments do not mark dirty, reviews do) —
+        # but they must never trigger privileged actions. Claiming the delivery
+        # first keeps redeliveries from recording the same activity twice.
+        # ``skipped="bot"`` preserves the historical response shape (see
+        # test_events.py), ``mentions_agent`` is stripped so main.py never
+        # routes a bot mention to chat, and _comment_trigger_target /
+        # _handle_chat_mention additionally reject skipped=="bot".
+        if not await asyncio.to_thread(_claim_delivery, delivery):
+            return {**base, "duplicate": True}
+        bot_out: dict[str, Any] = dict(base)
+        for handler in handlers:
+            try:
+                bot_out.update(await handler(ctx) or {})
+            except Exception as exc:
+                log.exception("event %s/%s bot handler %s failed", event, action, getattr(handler, "__name__", "?"))
+                bot_out.setdefault("errors", []).append(type(exc).__name__)
+        bot_out["skipped"] = "bot"
+        bot_out["bot_collected"] = bool(bot_out.get("recorded"))
+        if "mentions_agent" in bot_out:
+            bot_out["mentions_agent"] = False
+        return bot_out
     if not await asyncio.to_thread(_claim_delivery, delivery):
         return {**base, "duplicate": True}
     out: dict[str, Any] = dict(base)
@@ -244,12 +350,38 @@ async def route(
 # ---------------------------------------------------------------------------
 
 
+def _sync_tenant_id(tenant_id: str | None) -> str:
+    tid = str(tenant_id or "").strip()
+    if not tid or tid in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", tid):
+        return ""
+    return tid
+
+
 def sync_installed_repos_to_agents(
     added: list[str] | None = None,
     removed: list[str] | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Automatically attach newly installed GitHub App repos to an agent (creating
-    a Default reviewer if none exists) and detach uninstalled/removed repos."""
+    a Default reviewer if none exists) and detach uninstalled/removed repos.
+
+    ``tenant_id`` (optional, minimal Phase-0 hardening): when a non-default
+    tenant is supplied — only main.py's authenticated auto-configure caller
+    can supply one; installation webhooks carry no Clerk tenant mapping —
+    repo attachment is scoped to that tenant's reviewers and a created
+    default reviewer is stamped with it (under a tenant-specific id so it
+    cannot collide with another tenant's default). Candidate repos are
+    additionally restricted to repos already in that tenant's agents'
+    ``target_repos`` (union) — a tenant with no agents/repos yet gets
+    nothing attached, so another org's installed repo can never be pulled
+    into this tenant's reviewer. ``None``/``"default"`` preserves the legacy
+    cross-agent behaviour. Detach on removal stays global: an uninstalled
+    repo is detached everywhere. A full tenancy rewrite (mapping GitHub
+    installations to tenants) is deferred.
+    """
+    scoped_tid = _sync_tenant_id(tenant_id)
+    if scoped_tid == "default":
+        scoped_tid = ""
     clean_add = [r for r in (added or []) if dm.valid_repo(r)]
     clean_rm = {r.lower() for r in (removed or []) if dm.valid_repo(r)}
     if not clean_add and not clean_rm:
@@ -278,7 +410,26 @@ def sync_installed_repos_to_agents(
                         store.rset_json(f"agent:{aid}", ag)
 
         # New repositories get a code reviewer. Visual capture is configured per add-on.
-        reviewers = [ag for ag in agents if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")]
+        reviewers = [
+            ag
+            for ag in agents
+            if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")
+            and (not scoped_tid or str(ag.get("tenant_id") or "default") == scoped_tid)
+        ]
+        # Tenant scope: only repos this tenant already targets (union over
+        # ALL of the tenant's agents) are eligible candidates. With no
+        # tenant agents/repos yet this empties the candidate set, so sync
+        # attaches nothing rather than claiming arbitrary installations.
+        if scoped_tid:
+            tenant_existing = {
+                str(r).lower()
+                for ag in agents
+                if str(ag.get("tenant_id") or "default") == scoped_tid
+                for r in (ag.get("target_repos") or [])
+                if isinstance(r, str)
+            }
+            clean_add = [r for r in clean_add if r.lower() in tenant_existing]
+
         newly_enabled: list[str] = []
         covered = {
             str(r).lower()
@@ -289,8 +440,16 @@ def sync_installed_repos_to_agents(
         missing = [r for r in clean_add if r.lower() not in covered]
         if missing:
             if not reviewers:
+                default_id = "default-reviewer"
+                if scoped_tid:
+                    # Hash suffix: sanitized tenant ids collide ("org_a" vs
+                    # ".org_a"); sha256[:12] cannot.
+                    suffix = hashlib.sha256(scoped_tid.encode("utf-8")).hexdigest()[:12]
+                    default_id = f"default-reviewer-{suffix}"
                 default_agent: dict[str, Any] = {
-                    "id": "default-reviewer",
+                    "id": default_id,
+                    "enabled": True,
+                    "tenant_id": scoped_tid or "default",
                     "name": "Default reviewer",
                     "system_prompt": "",
                     "target_repos": list(dict.fromkeys(missing)),
@@ -306,13 +465,13 @@ def sync_installed_repos_to_agents(
                     "chat_enabled": True,
                     "autofix": "suggest",
                 }
-                if store.rset_json("agent:default-reviewer", default_agent, nx=True):
+                if store.rset_json(f"agent:{default_id}", default_agent, nx=True):
                     agents.append(default_agent)
                     reviewers.append(default_agent)
                     agent_created = True
                     newly_enabled = list(default_agent["target_repos"])
                 else:
-                    log.warning("Default code reviewer creation skipped: agent:default-reviewer already exists.")
+                    log.warning("Default code reviewer creation skipped: agent:%s already exists.", default_id)
             else:
                 target = reviewers[0]
                 old_targets = [str(r) for r in (target.get("target_repos") or []) if isinstance(r, str)]
@@ -438,6 +597,8 @@ async def _issue_comment(ctx: EventContext) -> dict[str, Any]:
         "action": ctx.action,
         "comment_id": _int(comment, "id"),
         "author": _str(comment, "user", "login"),
+        "author_type": _str(comment, "user", "type"),
+        "is_bot": _author_is_bot(comment.get("user")),
         "association": _str(comment, "author_association"),
         "mentions_agent": mentions_agent(body),
     }
@@ -458,6 +619,8 @@ async def _pull_request_review(ctx: EventContext) -> dict[str, Any]:
         "review_id": _int(review, "id"),
         "state": _str(review, "state").lower(),
         "author": _str(review, "user", "login"),
+        "author_type": _str(review, "user", "type"),
+        "is_bot": _author_is_bot(review.get("user")),
         "association": _str(review, "author_association"),
         "commit_id": _str(review, "commit_id"),
     }
@@ -479,7 +642,10 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
         "in_reply_to": _int(comment, "in_reply_to_id") or None,
         "path": _str(comment, "path"),
         "author": _str(comment, "user", "login"),
+        "author_type": _str(comment, "user", "type"),
+        "is_bot": _author_is_bot(comment.get("user")),
         "association": _str(comment, "author_association"),
+        "commit_id": _str(comment, "commit_id"),
         "mentions_agent": mentions_agent(_str(comment, "body")),
     }
     await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
@@ -497,7 +663,7 @@ async def _actor_has_write_permission(repo: str, actor: str) -> bool:
     or the permission lookup fails.
     """
     clean_actor = str(actor or "").strip()
-    if not clean_actor or clean_actor.lower().endswith("[bot]") or not dm.valid_repo(repo):
+    if not clean_actor or clean_actor.lower().endswith(_BOT_LOGIN_SUFFIX) or not dm.valid_repo(repo):
         return False
     try:
         token, _ = await github_app.token_for_repo(repo)
@@ -616,13 +782,14 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
         "path": _str(first, "path"),
         "first_comment_id": first_comment_id,
         "by": actor,
+        "author": actor,
+        "author_type": "Bot" if ctx.sender_is_bot else _str(ctx.payload, "sender", "type"),
+        "is_bot": bool(ctx.sender_is_bot),
     }
     # Record a monotonic event version BEFORE any async GitHub permission lookup
     # so an older `resolved` event cannot override a later `unresolved` event.
     event_version: int | None = None
-    if first_comment_id > 0 and (
-        ctx.action == "unresolved" or (ctx.action == "resolved" and not ctx.sender_is_bot)
-    ):
+    if first_comment_id > 0 and ctx.action in ("resolved", "unresolved") and not ctx.sender_is_bot:
         event_version = await asyncio.to_thread(
             store.rincr,
             _thread_event_version_key(ctx.repo, number, first_comment_id),
@@ -644,7 +811,10 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
                 actor,
                 event_version=event_version,
             )
-    elif ctx.action == "unresolved":
+    elif ctx.action == "unresolved" and not ctx.sender_is_bot:
+        # Mirror the resolved path: a bot must not reopen a resolved finding
+        # (activity above is still recorded). Non-bot unresolved keeps its
+        # existing behaviour (no write-permission gate), as before.
         finding_updated = await asyncio.to_thread(
             _sync_thread_finding_state,
             ctx.repo,

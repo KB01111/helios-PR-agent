@@ -118,6 +118,22 @@ function makeApi(getToken: TokenGetter) {
     tenancyMembers: () => get<{ items?: MemberEntry[]; members?: MemberEntry[] } & Partial<Record<string, unknown>>>("/tenancy/members"),
     tenancyAudit: (limit = 100) => get<{ items?: AuditEntry[]; entries?: AuditEntry[]; audit?: AuditEntry[] } & Partial<Record<string, unknown>>>(`/tenancy/audit?limit=${limit}`),
     recompute: (repo: string, pr: number) => send<{ report: ReadinessReport }>("POST", `${repoPath(repo)}/pulls/${pr}/readiness/recompute`),
+    // Helios workflow intelligence is still rolling out: never throw into the page —
+    // a 404 / any error (or a non-object payload) resolves to null so callers render
+    // an explicit "not available" state instead of breaking the rest of the PR page.
+    // Accepts workflow(owner, repo, n); workflow("owner/repo", n) also works.
+    workflow: async (owner: string, repoOrPr: string | number, pr?: number): Promise<WorkflowIntelligence | null> => {
+      try {
+        const path =
+          typeof repoOrPr === "number"
+            ? `${repoPath(owner)}/pulls/${repoOrPr}/workflow`
+            : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoOrPr)}/pulls/${pr}/workflow`;
+        const data = await get<WorkflowIntelligence>(path);
+        return data && typeof data === "object" ? data : null;
+      } catch {
+        return null;
+      }
+    },
     review: (repo: string, pr: number, force_full = false) =>
       send<ManualReview>("POST", `${repoPath(repo)}/pulls/${pr}/review`, { force_full, queued: true }),
     setFinding: (repo: string, pr: number, fp: string, state: "dismissed" | "resolved" | "open", reason?: string) =>
@@ -745,6 +761,67 @@ export interface PrDetail {
   latest_design_run?: Run | null;
   fixes?: FixRun[];
   activity?: unknown[];
+  [k: string]: unknown;
+}
+
+/* ------------------------------------------------- Helios workflow intelligence */
+
+/** Defensive: every field is optional — the endpoint may be absent (404 -> null in
+ *  `api.workflow`), partial, or return null gate/budget. Render only what is reported. */
+export interface WorkflowExternalProvider {
+  provider?: string;
+  state?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkflowUnifiedFinding {
+  title?: string;
+  file?: string;
+  severity?: string;
+  validation_state?: string;
+  remediation_state?: string;
+  evidence_count?: number;
+  [k: string]: unknown;
+}
+
+export interface WorkflowGateBlocker {
+  code?: string;
+  text?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkflowGate {
+  status?: string;
+  blockers?: WorkflowGateBlocker[];
+  incomplete?: string[];
+  [k: string]: unknown;
+}
+
+export interface WorkflowEvent {
+  kind?: string;
+  at?: number | string;
+  summary?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkflowBudget {
+  mode?: string;
+  remaining?: unknown;
+  [k: string]: unknown;
+}
+
+export interface WorkflowIntelligence {
+  stage?: string;
+  head_sha?: string;
+  generation?: number;
+  risk_band?: string;
+  coverage_complete?: boolean;
+  coverage_gaps?: string[];
+  external_providers?: WorkflowExternalProvider[];
+  unified_findings?: WorkflowUnifiedFinding[];
+  gate?: WorkflowGate | null;
+  events?: WorkflowEvent[];
+  budget?: WorkflowBudget | null;
   [k: string]: unknown;
 }
 

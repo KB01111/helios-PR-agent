@@ -2434,3 +2434,204 @@ def publisher_module():
     from review import publisher
 
     return publisher
+
+
+# ---------------------------------------------------------------------------
+# Phase-0: unknown confidence, mandatory secret scan, LLM redaction wiring
+# ---------------------------------------------------------------------------
+
+
+def test_missing_and_unparseable_confidence_is_unknown_not_high():
+    from review.pipeline import _coerce_finding
+
+    base = {"file": "a.py", "start_line": 1, "end_line": 1, "title": "T"}
+    # Missing / None / unparseable -> documented 0.0 unknown sentinel
+    # (Finding.confidence is a required float, so None is not representable).
+    for raw in (
+        dict(base),
+        {**base, "confidence": None},
+        {**base, "confidence": "high"},
+        {**base, "confidence": ""},
+    ):
+        coerced = _coerce_finding(raw)
+        assert coerced is not None and coerced.confidence == 0.0  # nosec B101
+    # Non-finite confidence is still rejected outright.
+    for bad in (float("nan"), float("inf"), float("-inf"), "NaN", "inf"):
+        assert _coerce_finding({**base, "confidence": bad}) is None  # nosec B101
+    # A numeric string still parses normally.
+    coerced = _coerce_finding({**base, "confidence": "0.9"})
+    assert coerced is not None and coerced.confidence == 0.9  # nosec B101
+
+
+def test_unknown_confidence_fails_profiler_floors_and_counts_dropped():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    raw = [
+        {
+            "file": "backend/auth.py", "start_line": 13, "end_line": 13,
+            "severity": "major", "category": "bug",
+            "title": "Missing confidence finding", "body": "No confidence field.",
+        },
+        {
+            "file": "backend/auth.py", "start_line": 14, "end_line": 14,
+            "severity": "major", "category": "bug",
+            "title": "Unparseable confidence finding", "body": "Bad confidence.",
+            "confidence": "very-sure",
+        },
+        {
+            "file": "backend/auth.py", "start_line": 15, "end_line": 15,
+            "severity": "major", "category": "security",
+            "title": "Known confidence finding", "body": "Explicit confidence.",
+            "confidence": 0.9,
+        },
+    ]
+    for profile in ("chill", "assertive"):
+        stats: dict[str, int] = {}
+        kept = verify_and_filter_findings(raw, parsed, profile=profile, stats=stats)
+        # Unknown (0.0 sentinel) does not silently pass as the old 0.75
+        # default in either profile, and does not crash the assertive path.
+        assert [f["title"] for f in kept] == ["Known confidence finding"]  # nosec B101
+        assert stats["dropped_low_confidence"] == 2  # nosec B101
+
+
+def test_secret_scan_runs_even_when_agent_tools_empty(monkeypatch):
+    diff_text = (
+        "diff --git a/app/service.py b/app/service.py\n"
+        "--- a/app/service.py\n"
+        "+++ b/app/service.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+import yaml\n"
+        "+    AWS_KEY = \"AKIA1234567890ABCDEF\"\n"
+        "+    cfg = yaml.load(raw)\n"
+        "+    return cfg\n"
+    )
+    gh = _small_review_env(monkeypatch, 65, diff_text)
+
+    async def llm(messages, _):
+        return json.dumps({"summary": "ok", "effort": 1, "findings": []})
+
+    # _review's agent is {"id": "reviewer"} -> tools=[] (API/UI default).
+    result = _review(65, gh, llm)
+    assert result["status"] == "completed"  # nosec B101
+    assert result["merged_config"]["tools"] == []  # nosec B101
+    titles = [f["title"] for f in result["new_findings"]]
+    # Mandatory secret rules fire regardless of tools...
+    assert "Possible hardcoded AWS access key ID" in titles  # nosec B101
+    # ...while the full (non-secret) rule set stays tool-gated.
+    assert "Unsafe yaml.load() without SafeLoader" not in titles  # nosec B101
+
+
+def test_call_llm_redacts_credentials_before_dispatch():
+    captured: list[Any] = []
+
+    async def fake_llm(messages, json_mode):
+        captured.append(messages)
+        return "{}"
+
+    aws_key = "AKIA1234567890ABCDEF"
+    messages = [
+        {"role": "system", "content": "Review this diff."},
+        {
+            "role": "user",
+            "content": (
+                f'Diff:\n+    AWS_KEY = "{aws_key}"\n'
+                "+    return x + 1  # normal code stays unchanged\n"
+            ),
+        },
+    ]
+    out = asyncio.run(
+        call_llm(messages, repo="o/r", pr_number=1, llm_call=fake_llm)
+    )
+    assert out == "{}"  # nosec B101
+    sent = captured[0][-1]["content"]
+    assert aws_key not in sent  # nosec B101
+    assert "[REDACTED]" in sent  # nosec B101
+    assert "return x + 1" in sent  # nosec B101
+
+
+def test_huge_int_confidence_and_effort_do_not_overflow():
+    from review.pipeline import _coerce_finding, _normalize_walkthrough
+
+    base = {"file": "a.py", "start_line": 1, "end_line": 1, "title": "T"}
+    coerced = _coerce_finding({**base, "confidence": 10**400})
+    assert coerced is not None and coerced.confidence == 0.0  # nosec B101
+
+    walkthrough = _normalize_walkthrough(
+        {"summary": "s", "effort": 10**400}, parse_unified_diff(SAMPLE_DIFF)
+    )
+    assert walkthrough is not None and 1 <= walkthrough["effort"] <= 5  # nosec B101
+
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    raw = [
+        {
+            "file": "backend/auth.py", "start_line": 13, "end_line": 13,
+            "severity": "major", "category": "bug",
+            "title": "Huge confidence finding", "body": "Overflow-safe.",
+            "confidence": 10**400,
+        },
+        {
+            "file": "backend/auth.py", "start_line": 15, "end_line": 15,
+            "severity": "major", "category": "security",
+            "title": "Known confidence finding", "body": "Explicit confidence.",
+            "confidence": 0.9,
+        },
+    ]
+    stats: dict[str, int] = {}
+    kept = verify_and_filter_findings(raw, parsed, profile="assertive", stats=stats)
+    assert [f["title"] for f in kept] == ["Known confidence finding"]  # nosec B101
+    assert stats["dropped_low_confidence"] == 1  # nosec B101
+
+
+def test_call_llm_redacts_multipart_list_content_but_not_images():
+    captured: list[Any] = []
+
+    async def fake_llm(messages, json_mode):
+        captured.append(messages)
+        return "{}"
+
+    aws_key = "AKIA1234567890ABCDEF"
+    image_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAABBBB"}}
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f'password = "supersecretvalue123" key {aws_key}'},
+                image_part,
+                f"string part {aws_key}",
+                {"type": "text", "content": {"text": f"nested {aws_key}"}},
+            ],
+        }
+    ]
+    out = asyncio.run(call_llm(messages, repo="o/r", pr_number=1, llm_call=fake_llm))
+    assert out == "{}"  # nosec B101
+    sent = captured[0][-1]["content"]
+    assert aws_key not in json.dumps(sent)  # nosec B101
+    assert "supersecretvalue123" not in json.dumps(sent)  # nosec B101
+    assert "[REDACTED]" in sent[0]["text"]  # nosec B101
+    assert sent[1] == image_part  # image part untouched  # nosec B101
+    assert "[REDACTED]" in sent[2]  # nosec B101
+    assert "[REDACTED]" in sent[3]["content"]["text"]  # nosec B101
+
+
+def test_finding_with_redacted_suggestion_patch_is_dropped():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    raw = [
+        {
+            "file": "backend/auth.py", "start_line": 13, "end_line": 13,
+            "severity": "major", "category": "security",
+            "title": "Redacted patch finding", "body": "Placeholder patch.",
+            "suggestion_patch": 'password = "[REDACTED]"',
+            "confidence": 0.9,
+        },
+        {
+            "file": "backend/auth.py", "start_line": 15, "end_line": 15,
+            "severity": "major", "category": "security",
+            "title": "Clean patch finding", "body": "Real patch.",
+            "suggestion_patch": "    return token == expected  # verified",
+            "confidence": 0.9,
+        },
+    ]
+    stats: dict[str, int] = {}
+    kept = verify_and_filter_findings(raw, parsed, profile="assertive", stats=stats)
+    assert [f["title"] for f in kept] == ["Clean patch finding"]  # nosec B101
+    assert kept[0]["suggestion_patch"] == "    return token == expected  # verified"  # nosec B101
+    assert stats["dropped_low_confidence"] == 1  # nosec B101

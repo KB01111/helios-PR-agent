@@ -349,11 +349,15 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
     file_b64 = base64.b64encode(b"def add(a, b):\n    return a - b\n").decode()
     created_refs: list[dict] = []
     created_prs: list[dict] = []
+    seen_auth_headers: list[str] = []
 
     def _make_handler(is_fork: bool = False):
         def _handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             method = request.method
+            # Regression (token shadowing): the fp-selection loop variable
+            # must never rebind the GitHub token sent as Bearer.
+            seen_auth_headers.append(request.headers.get("authorization", ""))
             if method == "GET" and path == f"/repos/{repo}/pulls/{pr_num}":
                 return httpx.Response(
                     200,
@@ -386,6 +390,8 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
                 body = json.loads(request.content.decode())
                 created_prs.append(body)
                 return httpx.Response(201, json={"number": 43, "html_url": f"https://github.com/{repo}/pull/43"})
+            if method == "PATCH" and path == f"/repos/{repo}/git/refs/heads/feat/add":
+                return httpx.Response(200, json={"ref": "refs/heads/feat/add"})
             return httpx.Response(404, json={"message": f"unhandled {method} {path}"})
         return _handler
 
@@ -424,9 +430,37 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
     assert f_after is not None and f_after["state"] == "open"
     assert "fix_commit_sha" not in f_after
 
+    # 4. Prefix selection path (unique fingerprint prefix) also sends the
+    #    real GitHub token, not the prefix, as the Bearer credential.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(is_fork=False))) as http:
+        prefix_res = await autofix.run_pr_fix(
+            repo, pr_num, fingerprints=[fp[:12]], mode="preview", token="ghs_test", client=http  # nosec B106
+        )
+    assert prefix_res["status"] == "preview"  # nosec B101
+
+    # Every request so far (exact-fingerprint fork/preview runs above, the
+    # all-critical stacked run, and this prefix run) used the real token.
+    assert seen_auth_headers, "expected captured Authorization headers"  # nosec B101
+    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers  # nosec B101
+
+    # 5. Push mode: a pushed patch is applied != resolved, so the finding
+    #    must stay open (fix metadata recorded) until the next review
+    #    verifies it.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(is_fork=False))) as http:
+        push_res = await autofix.run_pr_fix(
+            repo, pr_num, fingerprints=[fp], mode="push", token="ghs_test", client=http  # nosec B106
+        )
+    assert push_res["status"] == "completed"  # nosec B101
+    f_pushed = store.rget_json(dm.finding_key(repo, pr_num, fp))
+    assert f_pushed is not None  # nosec B101
+    assert f_pushed["state"] == "open"  # patch applied != resolved  # nosec B101
+    assert "resolved_at" not in f_pushed  # nosec B101
+    assert f_pushed["fix_commit_sha"] == "newcommitsha99"  # nosec B101
+    assert all(h == "Bearer ghs_test" for h in seen_auth_headers), seen_auth_headers  # nosec B101
+
     # Fix runs are persisted and listable
     runs = autofix.list_fix_runs(repo, pr_num)
-    assert len(runs) == 3
+    assert len(runs) == 5  # nosec B101
 
 
 def test_chat_parse_fix_command():

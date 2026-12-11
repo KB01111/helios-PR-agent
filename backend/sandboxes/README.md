@@ -52,3 +52,54 @@ Design runs additionally return `design_review`, `design_coverage`,
   `OPENCODE_GO_API_KEY` (`OPENCODE_API_KEY`) — key for the selected provider.
 - `UPSTASH_BOX_API_KEY` — warm-box exec (else graceful review fallback).
 - `VERCEL_TOKEN` (`VERCEL_API_TOKEN` accepted), `VERCEL_TEAM_ID?`, `VERCEL_PROJECT_ID?`.
+
+## CodeSandbox cloud execution (opt-in)
+
+`CodeSandboxProvider` only does real cloud execution when
+`HELIOS_CODESANDBOX_EXEC=1`. It then drives `providers_codesandbox_cloud.py`
+(`CodeSandboxCloudBackend`), which spawns `codesandbox_exec.mjs` under Node
+and talks JSON-lines to the `@codesandbox/sdk` helper. The sandbox is
+created with `sdk.sandboxes.create()` (**`privacy: "private"`** — the SDK
+default public-hosts would expose any listener the test command starts),
+the PR repo is cloned at the checked-out ref inside the VM,
+`pr_context["test_command"]` (string) runs when provided, and the sandbox
+is deleted in a `finally` block. A verified test run still runs the review
+path; the execution dict is attached and the result stays
+`completed_fallback` with the real cloud `cpu_seconds`. Any
+failure/unavailable outcome (missing token/node/helper, helper error, or a
+frozen workspace that refuses to start a VM) falls back to the honest
+review-only path with `cpu_seconds=0.0` — never a fake success. Without a
+`test_command` no sandbox is provisioned at all (checkout alone is not
+execution evidence).
+
+- `CODESANDBOX_API_TOKEN`, `CODESANDBOX_TOKEN`, or `CSB_API_KEY` —
+  CodeSandbox API key (passed to the helper only via the `CSB_API_KEY` env
+  var, never in argv/logs). Any of the three marks the provider configured
+  in the router.
+- `SANDBOX_DEFAULT_PROVIDER=codesandbox` — ephemeral runs prefer
+  CodeSandbox (chain: codesandbox → vercel_sandbox → review_only, skipping
+  providers at/over the 90% quota cutoff); in `auto` routing CodeSandbox is
+  also used when Vercel has no token but a CodeSandbox key (`CSB_API_KEY`
+  included) is configured.
+- `HELIOS_CODESANDBOX_EXEC=1` — enable the real cloud exec path (default off).
+- `HELIOS_CODESANDBOX_HELPER` — override the helper path (default:
+  `codesandbox_exec.mjs` beside the backend).
+- `HELIOS_NODE_BIN` — override the Node binary (default: `node` on PATH).
+- `HELIOS_CODESANDBOX_ENV_*` — forwarded to the helper. Vars prefixed
+  `HELIOS_CODESANDBOX_ENV_NODE_` map to `NODE_*` in the child (e.g.
+  `HELIOS_CODESANDBOX_ENV_NODE_EXTRA_CA_CERTS` → `NODE_EXTRA_CA_CERTS`, which
+  Node itself reads); other prefixed vars are forwarded as-is.
+- Requires Node with `@codesandbox/sdk` resolvable from the helper location:
+  run `npm ci` in this directory (`backend/sandboxes/`) to install the
+  pinned lockfile dependencies (`@codesandbox/sdk` `^2.4.2`).
+
+### Sandbox deletion is best-effort
+
+Deletion runs in a `finally` block but is best-effort: when the remote
+delete is not confirmed, `destroy_workspace()` returns `False`, the
+provider logs `codesandbox: sandbox deletion unconfirmed (id retained for
+retry)`, and the workspace id is retained (in backend state and the run
+logs, e.g. the checkout log line) for a later retry by id. It is cleared
+only on a confirmed delete or a not-found/gone error. To clean up manually,
+delete the sandbox by that id via the SDK (`sdk.sandboxes.delete(id)`) or
+the CodeSandbox dashboard.
