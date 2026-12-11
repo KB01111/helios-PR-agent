@@ -321,8 +321,7 @@ def test_unify_outcome_blocks_confirmation():
         assert out[0].validation_state != ValidationState.CONFIRMED, outcome  # nosec B101
     ev_ok = Evidence(evidence_id="evO", kind="test_run", source="ci",
                      head_sha="bbb222", file="app.py", fingerprint=fp, outcome="passed")
-    assert unify([_finding()], [ev_ok], head_sha="bbb222")[0].validation_state == \
-        ValidationState.CONFIRMED
+    assert unify([_finding()], [ev_ok], head_sha="bbb222")[0].validation_state == ValidationState.CONFIRMED  # nosec B101
 
 
 def test_unify_resolved_remediation_not_restored_without_evidence():
