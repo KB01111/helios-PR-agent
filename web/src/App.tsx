@@ -171,7 +171,7 @@ function SignedOutLanding() {
           <div className="surface-panel mt-7 overflow-hidden rounded-xl border border-border bg-card">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-surface-subtle/60 px-4 py-2.5">
               <div className="flex items-center gap-2">
-                <GitPullRequest className="size-3.5 text-primary" />
+                <GitPullRequest className="size-3.5 text-primary-ink" />
                 <span className="font-mono text-xs font-medium text-foreground">acme/payments-api#418</span>
                 <Badge tone="warning">1 major</Badge>
               </div>
@@ -204,7 +204,7 @@ function SignedOutLanding() {
             {pillars.map(({ icon: Icon, title, description }) => (
               <div key={title} className="grid content-start gap-1.5">
                 <div className="flex items-center gap-2 text-foreground">
-                  <Icon className="size-4 text-primary" />
+                  <Icon className="size-4 text-primary-ink" />
                   <span className="text-sm font-semibold tracking-tight">{title}</span>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">{description}</p>
@@ -400,7 +400,7 @@ function Shell({ me }: { me: Me }) {
   const badgeFor = (key: NavKey): { count: number; tone: string } | null => {
     if (key === "inbox" && blockedPrs > 0) return { count: blockedPrs, tone: "bg-destructive/15 text-destructive ring-1 ring-destructive/25" };
     if (key === "runs" && queuedRuns > 0) return { count: queuedRuns, tone: "bg-warning/15 text-warning ring-1 ring-warning/25" };
-    if (key === "memory" && pendingMem > 0) return { count: pendingMem, tone: "bg-primary/15 text-primary ring-1 ring-primary/25" };
+    if (key === "memory" && pendingMem > 0) return { count: pendingMem, tone: "bg-primary/15 text-primary-ink ring-1 ring-primary/25" };
     return null;
   };
 
@@ -434,7 +434,7 @@ function Shell({ me }: { me: Me }) {
                     )}
                   >
                     {isActive && <span className="absolute top-2 bottom-2 left-0 w-0.5 rounded-full bg-primary" aria-hidden="true" />}
-                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} />
+                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:text-foreground")} />
                     <span className="flex-1 truncate">{label}</span>
                     {pill && <FeaturePreviewBadge label={pill} className="px-1.5 py-0 text-[10px]" />}
                     {b && (

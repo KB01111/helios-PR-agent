@@ -261,7 +261,7 @@ function OrgSharedMemory({
     <div className="grid gap-5">
       <Card className="flex flex-wrap items-center justify-between gap-4 border-primary/25 p-5">
         <div className="flex min-w-0 items-start gap-3">
-          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary-ink">
             <Buildings className="size-5" />
           </div>
           <div className="min-w-0">

@@ -117,7 +117,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
     return (
       <Card className="p-5">
         <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-          <ShieldCheck className="size-4 text-primary" aria-hidden="true" /> Workflow intelligence
+          <ShieldCheck className="size-4 text-primary-ink" aria-hidden="true" /> Workflow intelligence
         </h2>
         <Empty title="Workflow data not available yet — no verified workflow state for this PR" icon={<ShieldCheck className="size-5" aria-hidden="true" />}>
           The workflow endpoint returned no verified state for this pull request, so nothing is being inferred here. Stage, gate, coverage and
@@ -171,7 +171,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-            <ShieldCheck className="size-4 text-primary" aria-hidden="true" /> Workflow intelligence
+            <ShieldCheck className="size-4 text-primary-ink" aria-hidden="true" /> Workflow intelligence
           </h2>
           <p className="mt-1 text-xs text-muted-foreground">Verified workflow state reported by the backend for this pull request.</p>
         </div>

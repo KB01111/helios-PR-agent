@@ -266,21 +266,21 @@ export default function SettingsPage() {
         >
           <ol className="grid gap-3 text-sm text-muted-foreground sm:grid-cols-3">
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">1</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">1</span>
               <span>
                 Create a free key at{" "}
-                <a className="font-medium text-primary underline-offset-2 hover:underline" href="https://opencode.ai/auth" target="_blank" rel="noreferrer">
+                <a className="font-medium text-primary-ink underline-offset-2 hover:underline" href="https://opencode.ai/auth" target="_blank" rel="noreferrer">
                   opencode.ai/auth <ArrowSquareOut className="inline size-3" />
                 </a>
                 . Your existing OpenCode key works too.
               </span>
             </li>
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">2</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">2</span>
               <span>Paste it below. It is stored encrypted and never shown again.</span>
             </li>
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">3</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">3</span>
               <span>Press <strong className="font-semibold text-foreground">Activate &amp; test</strong>. We switch the model and run a live check.</span>
             </li>
           </ol>
@@ -378,7 +378,7 @@ export default function SettingsPage() {
                       className={cn(
                         "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                         active
-                          ? "border-primary/60 bg-primary/12 text-primary"
+                          ? "border-primary/60 bg-primary/12 text-primary-ink"
                           : "border-border bg-surface-subtle/60 text-muted-foreground hover:border-border/90 hover:text-foreground",
                       )}
                     >

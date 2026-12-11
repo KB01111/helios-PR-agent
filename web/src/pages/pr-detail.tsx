@@ -62,7 +62,7 @@ function PatchPreview({ patch }: { patch: string }) {
     <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
       <div className="flex items-center justify-between border-b border-border/80 bg-card/60 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
-          <FileCode className="size-3.5 text-primary" /> Suggested fix
+          <FileCode className="size-3.5 text-primary-ink" /> Suggested fix
         </span>
         <CopyButton text={patch} label="Copy fix" size="xs" variant="ghost" />
       </div>
@@ -250,7 +250,7 @@ export default function PrDetailPage() {
             {report ? <ScoreRing score={report.score} size={64} stroke={5} /> : <ScoreRing score={0} size={64} stroke={5} />}
             <div>
               <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-                <ShieldCheck className="size-4 text-primary" /> Merge readiness
+                <ShieldCheck className="size-4 text-primary-ink" /> Merge readiness
               </h2>
               <p className="mt-1 text-xs text-muted-foreground">{report ? `${band?.label ?? report.band} · computed ${relTime(report.computed_at ?? null)}` : "No readiness report yet — run a review."}</p>
               <div className="mt-2">
@@ -271,7 +271,7 @@ export default function PrDetailPage() {
                   <Badge tone={it.kind === "blocker" ? "danger" : it.kind === "should_fix" ? "warning" : "neutral"} className="mr-1.5">
                     {it.kind.replace("_", " ")}
                   </Badge>
-                  {it.url ? <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary hover:underline">{it.text}</a> : <span className="text-foreground">{it.text}</span>}
+                  {it.url ? <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary-ink hover:underline">{it.text}</a> : <span className="text-foreground">{it.text}</span>}
                 </span>
               </li>
             ))}
@@ -307,7 +307,7 @@ export default function PrDetailPage() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <CodeChip tone="info">#{iss.number}</CodeChip>
-                      {iss.url ? <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary hover:underline">{iss.title}</a> : <span className="font-medium text-foreground">{iss.title}</span>}
+                      {iss.url ? <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary-ink hover:underline">{iss.title}</a> : <span className="font-medium text-foreground">{iss.title}</span>}
                     </div>
                     {iss.evidence && <p className="mt-1 text-muted-foreground">{iss.evidence}</p>}
                   </div>
@@ -447,7 +447,7 @@ export default function PrDetailPage() {
           {/* Fixes */}
           {fixes.length > 0 && (
             <Card className="p-4">
-              <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-foreground"><Wrench className="size-4 text-primary" /> AI coding agent fixes</h3>
+              <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-foreground"><Wrench className="size-4 text-primary-ink" /> AI coding agent fixes</h3>
               <ul className="space-y-2 text-xs">
                 {fixes.slice(0, 8).map((fx) => (
                   <li key={fx.id} className="grid gap-1.5 rounded-lg border border-border/70 bg-surface-subtle/65 px-3 py-2">
@@ -463,7 +463,7 @@ export default function PrDetailPage() {
                     {fx.error && <p className="text-destructive">{fx.error}</p>}
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(fx.files_changed ?? []).map((file) => <CodeChip key={file} className="text-[10px]">{file}</CodeChip>)}
-                      {fx.pr_url && <a href={fx.pr_url} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline">Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" /></a>}
+                      {fx.pr_url && <a href={fx.pr_url} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 font-medium text-primary-ink hover:underline">Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" /></a>}
                     </div>
                     {fx.diff && <details><summary className="cursor-pointer text-muted-foreground">Diff</summary><PatchPreview patch={fx.diff} /></details>}
                   </li>
@@ -477,7 +477,7 @@ export default function PrDetailPage() {
             <Card className="p-4">
               <h3 className="mb-2 text-sm font-semibold text-foreground">Design review screenshots</h3>
               {designRun?.design_review?.summary && <p className="mb-1 text-xs leading-relaxed text-muted-foreground">{designRun.design_review.summary}{designRun.design_review.verdict ? ` — ${designRun.design_review.verdict}` : ""}</p>}
-              {designRun?.design_comment_url && <a href={designRun.design_comment_url} target="_blank" rel="noreferrer" className="mb-3 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">Design comment <ArrowSquareOut className="size-3" /></a>}
+              {designRun?.design_comment_url && <a href={designRun.design_comment_url} target="_blank" rel="noreferrer" className="mb-3 inline-flex items-center gap-1 text-xs font-medium text-primary-ink hover:underline">Design comment <ArrowSquareOut className="size-3" /></a>}
               <div className="grid grid-cols-2 gap-2">
                 {screenshots.map((s, i) => {
                   const src = (s as { image_url?: string; url?: string }).image_url ?? (s as { url?: string }).url ?? "";

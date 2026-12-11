@@ -315,7 +315,7 @@ export default function ReposPage() {
         <Card className="border-primary/30 bg-card p-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+              <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
                 <Sparkle className="size-4" />
               </div>
               <div className="min-w-0">
@@ -477,9 +477,9 @@ export default function ReposPage() {
                       </td>
                       <td className="px-2 py-3.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <a href={r.url} target="_blank" rel="noreferrer" className="group inline-flex items-center gap-1 font-mono text-[13px] hover:text-primary">
-                            {owner && <span className="text-muted-foreground group-hover:text-primary/80">{owner}/</span>}
-                            <span className="font-semibold text-foreground group-hover:text-primary group-hover:underline">{repoName}</span>
+                          <a href={r.url} target="_blank" rel="noreferrer" className="group inline-flex items-center gap-1 font-mono text-[13px] hover:text-primary-ink">
+                            {owner && <span className="text-muted-foreground group-hover:text-primary-ink/80">{owner}/</span>}
+                            <span className="font-semibold text-foreground group-hover:text-primary-ink group-hover:underline">{repoName}</span>
                           </a>
                           {r.private && <Lock className="size-3.5 text-muted-foreground" aria-label="private" />}
                           {r.branch && (
@@ -523,7 +523,7 @@ export default function ReposPage() {
                             onClick={() => navigate(`/wiki?repo=${encodeURIComponent(r.name)}`)}
                           >
                             <BookOpen /> Wiki
-                            <span className="rounded-full bg-primary/14 px-1.5 py-0.2 text-[10px] font-medium text-primary">New</span>
+                            <span className="rounded-full bg-primary/14 px-1.5 py-0.2 text-[10px] font-medium text-primary-ink">New</span>
                           </Button>
                           <Button
                             size="xs"

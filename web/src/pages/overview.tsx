@@ -536,7 +536,7 @@ export default function OverviewPage() {
                     <button
                       type="button"
                       onClick={() => navigate("/runs")}
-                      className="cursor-pointer text-xs font-medium text-primary hover:underline"
+                      className="cursor-pointer text-xs font-medium text-primary-ink hover:underline"
                     >
                       View all
                     </button>
@@ -576,7 +576,7 @@ export default function OverviewPage() {
           <div className="surface-panel group relative overflow-hidden rounded-xl border border-border bg-card p-5 transition-colors hover:border-primary/40">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
                   <BookOpen className="size-4.5" />
                 </span>
                 <div>

@@ -13,7 +13,7 @@ const BTN: Record<BtnVariant, string> = {
   secondary: "bg-secondary text-secondary-foreground border border-border/60 hover:bg-secondary/80",
   outline: "border border-border bg-card text-foreground shadow-2xs hover:bg-accent hover:text-accent-foreground hover:border-border/90",
   ghost: "text-foreground/85 hover:bg-accent hover:text-accent-foreground",
-  subtle: "bg-primary/10 text-primary border border-primary/20 hover:bg-primary/16",
+  subtle: "bg-primary/10 text-primary-ink border border-primary/20 hover:bg-primary/16",
   destructive:
     "bg-destructive text-white shadow-[inset_0_1px_0_0_rgba(255,255,255,0.18),0_1px_2px_0_rgba(0,0,0,0.18)] hover:bg-destructive/92 active:scale-[0.99]",
 };
@@ -207,7 +207,7 @@ const TONE: Record<Tone, string> = {
   warning: "bg-warning/12 text-warning ring-1 ring-inset ring-warning/25",
   danger: "bg-destructive/12 text-destructive ring-1 ring-inset ring-destructive/25",
   info: "bg-info/12 text-info ring-1 ring-inset ring-info/25",
-  accent: "bg-primary/12 text-primary ring-1 ring-inset ring-primary/25",
+  accent: "bg-primary/12 text-primary-ink ring-1 ring-inset ring-primary/25",
 };
 
 const DOT_TONE: Record<Tone, string> = {
@@ -283,7 +283,7 @@ export function FeaturePreviewBadge({
       className={cn(
         "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ring-1 ring-inset",
         tone === "accent"
-          ? "bg-primary/12 text-primary ring-primary/30"
+          ? "bg-primary/12 text-primary-ink ring-primary/30"
           : "bg-info/12 text-info ring-info/30",
         className,
       )}
@@ -319,7 +319,7 @@ export function KpiCard({
     warning: "bg-warning/10 text-warning border-warning/20",
     danger: "bg-destructive/10 text-destructive border-destructive/20",
     info: "bg-info/10 text-info border-info/20",
-    accent: "bg-primary/10 text-primary border-primary/20",
+    accent: "bg-primary/10 text-primary-ink border-primary/20",
   };
 
   const inner = (
@@ -393,7 +393,7 @@ export function CodeChip({
   const toast = useToast();
   const toneCls =
     tone === "accent"
-      ? "border-primary/25 bg-primary/8 text-primary"
+      ? "border-primary/25 bg-primary/8 text-primary-ink"
       : tone === "info"
         ? "border-info/25 bg-info/8 text-info"
         : "border-border/80 bg-surface-subtle text-foreground/90";
@@ -683,7 +683,7 @@ export function CopyButton({
 export function Spinner({ label = "Loading…" }: { label?: string }) {
   return (
     <div className="flex items-center gap-2.5 p-6 text-sm text-muted-foreground">
-      <CircleNotch className="size-4 animate-spin text-primary" />
+      <CircleNotch className="size-4 animate-spin text-primary-ink" />
       <span>{label}</span>
     </div>
   );

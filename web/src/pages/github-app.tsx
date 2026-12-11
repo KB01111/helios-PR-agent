@@ -116,7 +116,7 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
   return (
     <Card className="overflow-hidden border-primary/30 bg-card lg:col-span-2">
       <CardHeader
-        icon={<Sparkle className="text-primary" />}
+        icon={<Sparkle className="text-primary-ink" />}
         badge={<Badge tone="accent">1-click manifest setup</Badge>}
         title="Connect & auto-configure GitHub App"
         description="Confirms on GitHub, stores encrypted credentials, wires webhooks, and creates your default reviewer — then you choose which repositories to enable."
@@ -134,7 +134,7 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
             return (
               <div key={step.title} className="rounded-lg border border-border/80 bg-surface-subtle/60 p-3.5">
                 <div className="flex items-center gap-2">
-                  <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-primary/25 bg-primary/10 font-mono text-xs font-semibold tabular-nums text-primary">
+                  <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-primary/25 bg-primary/10 font-mono text-xs font-semibold tabular-nums text-primary-ink">
                     {i + 1}
                   </span>
                   <Icon className="size-3.5 text-muted-foreground" />
@@ -298,7 +298,7 @@ export default function GithubAppCallback() {
                   className={cn(
                     "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] font-semibold tabular-nums",
                     s.state === "done" && "border-success/40 bg-success/15 text-success",
-                    s.state === "active" && "border-primary/40 bg-primary/15 text-primary",
+                    s.state === "active" && "border-primary/40 bg-primary/15 text-primary-ink",
                     s.state === "error" && "border-destructive/40 bg-destructive/15 text-destructive",
                     s.state === "pending" && "border-border bg-card text-muted-foreground",
                   )}
@@ -367,7 +367,7 @@ export default function GithubAppCallback() {
 
                 {autoRedirect ? (
                   <div className="flex items-center gap-2.5 rounded-lg border border-primary/25 bg-primary/8 px-4 py-3 text-sm text-foreground">
-                    <CircleNotch className="size-4 shrink-0 animate-spin text-primary" />
+                    <CircleNotch className="size-4 shrink-0 animate-spin text-primary-ink" />
                     <span>Redirecting to GitHub so you can grant access to your repositories — then pick the ones to enable on the Repositories page…</span>
                   </div>
                 ) : (
