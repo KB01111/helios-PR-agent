@@ -22,6 +22,9 @@
 //   GITHUB_WEBHOOK_SECRET   same secret as the repo webhook             (secret)
 //   GITHUB_APP_WEBHOOK_SECRET  the GitHub App's webhook secret          (secret, optional)
 //   BACKEND_API_TOKEN       Bearer token if the backend sets one        (secret, optional)
+//   HELIOS_BOT_LOGINS       comma-separated logins of Helios's own bot(s), dropped at the
+//                           edge to prevent recursive loops. Case-insensitive match on
+//                           sender.login. Default: "pr-agent[bot]"    (var, optional)
 //   PENDING                 KV binding for parked deliveries            (optional)
 
 // Events the backend acts on. pull_request commit actions drive reviews; the rest feed
@@ -45,9 +48,43 @@ export const FORWARDED_EVENTS = new Set([
 // Never accept a repository webhook secret for them so a repo-secret holder
 // cannot forge installation events for another repository.
 const APP_ONLY_EVENTS = new Set(["installation", "installation_repositories"]);
-// Conversational events from bots are dropped (no reply loops); CI results are not,
-// because check suites and statuses are usually reported by bots.
-const BOT_SKIPPED_EVENTS = new Set(["issue_comment", "pull_request_review", "pull_request_review_comment"]);
+// Ingestion is separated from authorization at the edge: conversational events from
+// *external* reviewer bots (CodeRabbit, CodeAnt, Sourcery, Qodo, Entelligence, Qlty,
+// any other "... [bot]" sender, ...) are FORWARDED for collection — the backend now
+// records bot activity, dedupes it, and rejects bot-triggered chat/commands server-side
+// (it is authoritative there; this worker never executes anything itself). Only
+// Helios's OWN bot events are dropped here, to prevent recursive loops. Own-bot
+// check_runs/statuses are dropped too (forward-all-except-own-bot); external CI bots
+// are unaffected because the structural drops below still apply.
+// Conversational events from external bots are tagged on forward (see forward()).
+const EXTERNAL_REVIEWER_EVENTS = new Set(["issue_comment", "pull_request_review", "pull_request_review_comment"]);
+const DEFAULT_OWN_BOT_LOGINS = ["pr-agent[bot]"];
+
+/** Helios's own bot logins (lower-cased): HELIOS_BOT_LOGINS if set, else the default. */
+export function ownBotLogins(env = {}) {
+  const raw = typeof (env && env.HELIOS_BOT_LOGINS) === "string" ? env.HELIOS_BOT_LOGINS : "";
+  const list = raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return new Set(list.length ? list : DEFAULT_OWN_BOT_LOGINS);
+}
+
+/** Bot sender: GitHub `type: "Bot"`, or a "... [bot]" login (app bots, generic reviewers). */
+export function isBotSender(payload) {
+  const sender = payload && payload.sender;
+  if (!sender || typeof sender !== "object") return false;
+  if (sender.type === "Bot") return true;
+  return typeof sender.login === "string" && /\[bot\]$/i.test(sender.login.trim());
+}
+
+/** True when sender.login matches Helios's own bot identity (case-insensitive). */
+export function isOwnBotSender(payload, env = {}) {
+  const login = payload && payload.sender && payload.sender.login;
+  return typeof login === "string" && ownBotLogins(env).has(login.trim().toLowerCase());
+}
+
+/** External (non-own) bot conversational event worth tagging `bot-collect` on forward. */
+export function isExternalReviewerEvent(event, payload, env = {}) {
+  return EXTERNAL_REVIEWER_EVENTS.has(event) && isBotSender(payload) && !isOwnBotSender(payload, env);
+}
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 // GitHub gives up on a webhook after 10 s, so the single inline attempt must finish well inside that.
 const FORWARD_TIMEOUT_MS = 7000;
@@ -116,16 +153,21 @@ export async function forward(env, item) {
     return "drop";
   }
   try {
+    const headers = {
+      "content-type": "application/json",
+      "user-agent": "helios-edge-worker",
+      "x-github-event": item.event,
+      "x-github-delivery": item.delivery,
+      // Forwarded verbatim: the backend re-verifies against the same secret.
+      "x-hub-signature-256": item.signature,
+    };
+    // External reviewer bot activity collected by the backend (it ignores unknown
+    // headers, so this is safe). Persisted on the item, so parked/replayed
+    // deliveries keep the tag.
+    if (item.externalReviewer) headers["x-helios-external-reviewer"] = "bot-collect";
     const resp = await fetch(`${base}/webhooks/github`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "user-agent": "helios-edge-worker",
-        "x-github-event": item.event,
-        "x-github-delivery": item.delivery,
-        // Forwarded verbatim: the backend re-verifies against the same secret.
-        "x-hub-signature-256": item.signature,
-      },
+      headers,
       body: item.body,
       signal: AbortSignal.timeout(Number(env.FORWARD_TIMEOUT_MS) || FORWARD_TIMEOUT_MS),
     });
@@ -188,11 +230,18 @@ async function readBounded(request, max) {
   return out;
 }
 
-/** Why an allow-listed event is not worth forwarding, or null to forward it. */
-export function skipReason(event, payload) {
+/**
+ * Why an allow-listed event is not worth forwarding, or null to forward it.
+ * Non-bot logic is unchanged; bot senders are forwarded (backend is authoritative
+ * for chat/commands and rejects bot triggers server-side) except Helios's own bot,
+ * which is dropped for every forwarded event type to prevent recursive loops.
+ * The structural drops (non-completed checks, non-default-branch push,
+ * non-PR issue_comment, ...) still apply to bots and humans alike.
+ */
+export function skipReason(event, payload, env = {}) {
   if (!payload || typeof payload !== "object") return "no-payload";
   const action = typeof payload.action === "string" ? payload.action : "";
-  if (BOT_SKIPPED_EVENTS.has(event) && payload.sender && payload.sender.type === "Bot") return "bot";
+  if (isOwnBotSender(payload, env)) return "own_bot";
   switch (event) {
     case "pull_request":
       return payload.pull_request && typeof payload.pull_request === "object" ? null : "no-pull_request";
@@ -243,11 +292,13 @@ export async function handleWebhook(request, env, _ctx) {
   } catch {
     return json({ error: "invalid JSON" }, 400);
   }
-  const skip = skipReason(event, payload);
+  const skip = skipReason(event, payload, env);
   if (skip) return json({ skipped: skip }, 202);
 
   const delivery = request.headers.get("x-github-delivery") || crypto.randomUUID();
-  const item = { body: bodyText, event, delivery, signature };
+  // External bot review/comment activity is forwarded for backend collection,
+  // tagged so backend/logs can distinguish it. The worker executes nothing.
+  const item = { body: bodyText, event, delivery, signature, externalReviewer: isExternalReviewerEvent(event, payload, env) };
   // Delivered or safely parked => 202. Otherwise fail the webhook so GitHub shows a failed
   // delivery that can be redelivered, instead of a silent 202 for work that was lost.
   if ((await deliver(env, item)) === "lost") return json({ error: "backend unavailable", delivery }, 502);

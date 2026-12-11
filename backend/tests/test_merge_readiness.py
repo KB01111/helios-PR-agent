@@ -1795,4 +1795,25 @@ def test_effective_readiness_config_uses_pr_snapshot_and_marks_policy_incomplete
     assert cfg.get("_policy_incomplete") is True
 
 
+def test_bot_activity_never_counts_as_threads_or_approvals():
+    # External bot comments/reviews are collected as activity, but must not
+    # inflate unresolved-thread blockers or count as human approvals.
+    from merge.signals import _reviews_from_activity, _threads_from_activity
+
+    activity = [
+        {"kind": "review_comment", "action": "created", "comment_id": 11,
+         "author": "coderabbitai[bot]", "author_type": "Bot", "is_bot": True},
+        {"kind": "review_comment", "action": "created", "comment_id": 12,
+         "author": "octocat"},
+        {"kind": "review", "action": "submitted", "author": "some-ci[bot]",
+         "author_type": "Bot", "state": "approved", "commit_id": SHA},
+        {"kind": "review", "action": "submitted", "author": "octocat",
+         "state": "approved", "commit_id": SHA},
+    ]
+    unresolved, resolved = _threads_from_activity(activity)
+    assert (unresolved, resolved) == (1, 0)  # human comment only
+    approvals, changes, head_approvals = _reviews_from_activity(activity, head_sha=SHA)
+    assert (approvals, changes, head_approvals) == (1, 0, 1)  # human only
+
+
 

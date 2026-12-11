@@ -1,0 +1,212 @@
+"""Workflow endpoint + webhook shadow hook (backend/main.py wiring).
+
+Patterns copied from test_tenancy_endpoints.py (auth header / tenant helpers)
+and test_events.py (unsigned webhook client + pull_request payloads). The
+store is the conftest in-memory fake (real backend/store.py, _MEM backend).
+"""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+import datamodel as dm
+import events
+import main
+import store
+from workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest, manifest_key
+from workflow.taskmaster import StoreTaskBackend, TaskMaster
+
+TOKEN = "test-token-for-workflow-endpoint"
+REPO = "acme/x"
+HEAD = "a" * 40
+BASE = "b" * 40
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    monkeypatch.setenv("BACKEND_API_TOKEN", TOKEN)
+    monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
+    return TestClient(main.app)
+
+
+def _auth(**tenant_headers: str) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    headers.update(tenant_headers)
+    return headers
+
+
+def _tenant(tenant: str, role: str, user: str) -> dict[str, str]:
+    return _auth(
+        **{
+            "X-PR-Agent-Tenant": tenant,
+            "X-PR-Agent-Role": role,
+            "X-PR-Agent-User": user,
+        }
+    )
+
+
+def _webhook_client(monkeypatch) -> TestClient:
+    monkeypatch.delenv("BACKEND_API_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_APP_WEBHOOK_SECRET", raising=False)
+    monkeypatch.setattr(main, "GITHUB_WEBHOOK_SECRET", "")
+    return TestClient(main.app)
+
+
+def _seed_workflow_state(pr_number: int = 7, *, with_readiness: bool = True) -> dict:
+    """Seed manifest + ledger event + task (+ readiness report + finding)."""
+    manifest = build_manifest(
+        repo=REPO,
+        pr_number=pr_number,
+        base_sha=BASE,
+        head_sha=HEAD,
+        coverage_gaps=["seeded gap: src/x.py not indexed"],
+    )
+    ledger = Ledger(StoreAdapter(store))
+    ledger.persist_manifest(manifest)
+    taskmaster = TaskMaster(StoreTaskBackend(store))
+    task, _created = taskmaster.ensure_task(
+        REPO, pr_number, HEAD, manifest_hash=manifest.context_hash, budget_mode="BALANCED"
+    )
+    ledger.append_event(
+        REPO,
+        pr_number,
+        HEAD,
+        LedgerEvent(
+            event_id=f"manifest:{HEAD}",
+            kind="manifest_built",
+            idempotency_key=f"manifest:{HEAD}",
+            payload={
+                "stage": "NEW",
+                "manifest_hash": manifest.context_hash,
+                "generation": int(task.generation),
+                "summary": "workflow shadow manifest built",
+            },
+        ),
+    )
+    if with_readiness:
+        store.rset_json(
+            dm.merge_report_key(REPO, pr_number),
+            {
+                "repo": REPO,
+                "pr_number": pr_number,
+                "head_sha": HEAD,
+                "score": 80,
+                "band": "needs_work",
+                "items": [
+                    {"kind": "should_fix", "code": "ctx", "text": "Context incomplete", "done": False}
+                ],
+                "policy_version": "v1",
+                "computed_at": "2026-01-01T00:00:00+00:00",
+            },
+        )
+        store.rset_json(
+            dm.finding_key(REPO, pr_number, "a" * 32),
+            {
+                "fingerprint": "a" * 32,
+                "title": "Bad thing",
+                "file": "src/x.py",
+                "severity": "major",
+                "category": "bug",
+                "start_line": 3,
+                "state": "open",
+            },
+        )
+    events.record_pr_activity(
+        REPO, pr_number, {"kind": "review", "author": "coderabbit[bot]", "state": "commented"}, dirty=False
+    )
+    return {"manifest": manifest, "task": task}
+
+
+def test_workflow_endpoint_404_when_nothing_stored(client):
+    resp = client.get("/repos/acme/x/pulls/7/workflow", headers=_auth())
+    assert resp.status_code == 404, resp.text
+    assert "workflow state not available" in resp.text
+
+
+def test_workflow_endpoint_seeded_state(client):
+    _seed_workflow_state(7)
+    resp = client.get("/repos/acme/x/pulls/7/workflow", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["stage"] == "NEW"
+    assert body["head_sha"] == HEAD
+    assert body["generation"] == 1
+    # Coverage comes from the seeded manifest (incomplete case).
+    assert body["coverage_complete"] is False
+    assert body["coverage_gaps"] == ["seeded gap: src/x.py not indexed"]
+    # Gate present (stored readiness exists) and honestly NOT MERGE_READY.
+    assert body["gate"] is not None
+    assert body["gate"]["status"] == "VERIFICATION_INCOMPLETE"
+    assert body["gate"]["status"] != "MERGE_READY"
+    # Timeline contains the manifest_built ledger event.
+    kinds = [e["kind"] for e in body["events"]]
+    assert "manifest_built" in kinds
+    built = next(e for e in body["events"] if e["kind"] == "manifest_built")
+    assert built["summary"] == "workflow shadow manifest built"
+    # External provider observed in activity.
+    assert body["external_providers"] == [{"provider": "coderabbit", "state": "COMPLETED"}]
+    # Unified finding from the stored finding.
+    assert body["unified_findings"] and body["unified_findings"][0]["title"] == "Bad thing"
+    assert body["unified_findings"][0]["evidence_count"] == 0
+    # Budget from the task record.
+    assert body["budget"] == {"mode": "BALANCED", "remaining": None}
+
+
+def _pr_webhook_payload(action: str, number: int, sha: str) -> dict:
+    return {
+        "action": action,
+        "pull_request": {
+            "number": number,
+            "title": "t",
+            "head": {"sha": sha, "ref": "feat"},
+            "base": {"sha": BASE, "ref": "main"},
+        },
+        "repository": {"full_name": REPO},
+        "sender": {"type": "User"},
+    }
+
+
+def test_webhook_shadow_creates_manifest_and_task(monkeypatch):
+    monkeypatch.delenv("HELIOS_WORKFLOW_ENABLED", raising=False)
+    wh = _webhook_client(monkeypatch)
+    sha = "c" * 40
+    resp = wh.post(
+        "/webhooks/github",
+        json=_pr_webhook_payload("opened", 9, sha),
+        headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "wf-shadow-1"},
+    )
+    # Response unchanged by the shadow hook (existing webhook contract).
+    assert resp.status_code == 202, resp.text
+    assert store.rget(manifest_key(REPO, 9, sha)) is not None
+    assert store.rget(f"wfhead:{REPO}:9") is not None
+    assert store.rkeys("wf-task:*")
+
+
+def test_webhook_shadow_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("HELIOS_WORKFLOW_ENABLED", "0")
+    wh = _webhook_client(monkeypatch)
+    sha = "d" * 40
+    resp = wh.post(
+        "/webhooks/github",
+        json=_pr_webhook_payload("opened", 10, sha),
+        headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "wf-shadow-2"},
+    )
+    assert resp.status_code == 202, resp.text
+    assert store.rget(manifest_key(REPO, 10, sha)) is None
+    assert store.rget(f"wfhead:{REPO}:10") is None
+    assert not [k for k in store.rkeys("wf-task:*") if f":{REPO}:10:" in k]
+    assert not store.rkeys("wfmanifest:*")
+
+
+def test_workflow_endpoint_cross_tenant_denied(client):
+    _seed_workflow_state(7)
+    a = _tenant("org_a", "admin", "user_a")
+    created = client.post("/agents", headers=a, json={"name": "A agent", "target_repos": ["acme/x"]})
+    assert created.status_code == 200, created.text
+    assert client.get("/repos/acme/x/pulls/7/workflow", headers=a).status_code == 200
+
+    b = _tenant("org_b", "admin", "user_b")
+    created_b = client.post("/agents", headers=b, json={"name": "B agent", "target_repos": ["other/y"]})
+    assert created_b.status_code == 200, created_b.text
+    assert client.get("/repos/acme/x/pulls/7/workflow", headers=b).status_code == 403

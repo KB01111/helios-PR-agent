@@ -1,0 +1,262 @@
+"""Workflow context/findings/impact: manifest hash, ledger dedupe+replay,
+finding unification/confidence/resolution gates, impact + coverage, specialists."""
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from workflow.context import (
+    InMemoryLedgerBackend,
+    Ledger,
+    LedgerEvent,
+    Projector,
+    build_manifest,
+    load_manifest,
+    persist_manifest,
+    select_specialists,
+)
+from workflow.findings import (
+    Evidence,
+    RemediationState,
+    ValidationState,
+    can_mark_resolved,
+    confidence_for_finding_model,
+    normalize_confidence,
+    root_cause_key,
+    transition_remediation,
+    unify,
+)
+from workflow.impact import analyze_impact
+
+REPO = "owner/repo"
+
+
+def _manifest(**over):
+    kw = dict(repo=REPO, pr_number=7, base_sha="aaa111", head_sha="bbb222",
+              changed_files=["app.py"])
+    kw.update(over)
+    return build_manifest(**kw)
+
+
+# -- manifest ---------------------------------------------------------------
+
+def test_manifest_hash_stable_and_changes_with_head():
+    a, b = _manifest(), _manifest()
+    assert a.context_hash == b.context_hash
+    assert a.candidate_merge_identity == "aaa111..bbb222"
+    c = _manifest(head_sha="ccc333")
+    assert c.context_hash != a.context_hash
+
+
+def test_manifest_persist_load_and_hash_check():
+    backend = InMemoryLedgerBackend()
+    m = _manifest()
+    persist_manifest(backend, m)
+    assert load_manifest(backend, REPO, 7, "bbb222").context_hash == m.context_hash
+    # Tamper with the stored payload -> hash mismatch on load.
+    key = f"wfmanifest:{REPO}:7:bbb222"
+    raw = backend.get(key).replace("bbb222", "deadbe")
+    backend.set(key, raw)
+    with pytest.raises(ValueError):
+        load_manifest(backend, REPO, 7, "bbb222")
+
+
+# -- ledger -----------------------------------------------------------------
+
+def _evt(event_id, kind, payload=None, at=1.0):
+    return LedgerEvent(event_id=event_id, kind=kind, payload=payload or {}, at=at)
+
+
+def test_ledger_dedupe_duplicate_event_id():
+    ledger = Ledger(InMemoryLedgerBackend())
+    ev = _evt("e1", "stage_changed", {"stage": "REVIEWING"})
+    stored, created = ledger.append_event(REPO, 7, "bbb222", ev)
+    assert created and stored.seq == 1
+    _again, created2 = ledger.append_event(REPO, 7, "bbb222", ev)
+    assert not created2
+    assert len(ledger.events(REPO, 7, "bbb222")) == 1
+    # dedupe keys use the wfevt: prefix, never eval:/prstate:
+    assert any(k.startswith("wfevt:") for k in ledger.backend._kv)
+
+
+def test_ledger_payload_string_capped():
+    ev = _evt("big", "note", {"text": "x" * 5000})
+    assert len(ev.payload["text"]) == 2000
+    assert ev.payload["_truncated"] is True
+
+
+def test_project_reconstructs_after_restart_with_open_question():
+    backend = InMemoryLedgerBackend()
+    ledger = Ledger(backend)
+    m = _manifest()
+    ledger.append_event(REPO, 7, "bbb222", _evt("e1", "manifest_built", {
+        "stage": "CONTEXT_BUILT", "manifest_hash": m.context_hash,
+        "generation": 2, "coverage_gaps": ["tests/"]}, at=1.0))
+    ledger.append_event(REPO, 7, "bbb222", _evt("e2", "question_opened",
+                                                 {"question_id": "q1", "text": "why?"}, at=2.0))
+    ledger.append_event(REPO, 7, "bbb222", _evt("e3", "stage_changed",
+                                                 {"stage": "REVIEWING"}, at=3.0))
+    before = Projector(backend).project(REPO, 7, "bbb222")
+    # "Restart": brand-new projector + ledger over the same backend. The open
+    # question survives because projection reads recorded payloads only.
+    after = Projector(backend).project(REPO, 7, "bbb222")
+    assert before == after
+    assert Projector(backend).project(REPO, 7, "bbb222") == Ledger(backend).project(REPO, 7, "bbb222")
+    assert after.stage == "REVIEWING"
+    assert after.manifest_hash == m.context_hash
+    assert after.generation == 2
+    assert after.open_questions == ["q1"]
+    assert after.coverage_gaps == ["tests/"]
+    assert after.event_count == 3
+
+
+def test_project_question_resolved_removes_it():
+    backend = InMemoryLedgerBackend()
+    ledger = Ledger(backend)
+    ledger.append_event(REPO, 7, "h", _evt("e1", "question_opened", {"question_id": "q1"}))
+    ledger.append_event(REPO, 7, "h", _evt("e2", "question_resolved", {"question_id": "q1"}))
+    assert Projector(backend).project(REPO, 7, "h").open_questions == []
+
+
+# -- findings ---------------------------------------------------------------
+
+def _finding(**over):
+    d = dict(file="app.py", start_line=10, end_line=12, severity="major",
+             category="bug", title="Null deref on config", body="boom",
+             code_span="cfg.value", confidence=0.8, source="llm")
+    d.update(over)
+    return d
+
+
+def test_unify_same_defect_two_agents_merges():
+    out = unify([_finding(), _finding(source="tool", confidence=0.9)])
+    assert len(out) == 1
+    assert set(out[0].sources) == {"llm", "tool"}
+    assert out[0].validation_state == ValidationState.CORROBORATED
+
+
+def test_unify_different_defect_same_line_not_merged():
+    a = _finding()
+    b = _finding(category="security", title="Hardcoded secret in config")
+    out = unify([a, b])
+    assert len(out) == 2
+
+
+def test_unify_conflict_on_severity_gap_and_verdicts():
+    out = unify([_finding(severity="critical"), _finding(severity="nit", source="tool")])
+    assert len(out) == 1 and out[0].conflict
+    assert out[0].validation_state == ValidationState.UNCERTAIN
+
+    out2 = unify([_finding(verdict="confirmed"), _finding(source="tool", verdict="rejected")])
+    assert out2[0].conflict and out2[0].validation_state == ValidationState.UNCERTAIN
+
+
+def test_unify_test_run_evidence_confirms_only_at_same_head():
+    # Exact (fingerprint-matched) fresh test evidence confirms.
+    ev = Evidence(evidence_id="ev1", kind="test_run", source="ci",
+                  head_sha="bbb222", file="app.py", summary="repro fails",
+                  fingerprint=root_cause_key(_finding()))
+    out = unify([_finding()], [ev], head_sha="bbb222")
+    assert out[0].validation_state == ValidationState.CONFIRMED
+    assert out[0].evidence_ids == ["ev1"]
+    # Same-file-only evidence is weaker: corroborates, never confirms.
+    ev_file_only = Evidence(evidence_id="ev2", kind="test_run", source="ci",
+                            head_sha="bbb222", file="app.py", summary="some test in file")
+    out2 = unify([_finding()], [ev_file_only], head_sha="bbb222")
+    assert out2[0].validation_state == ValidationState.CORROBORATED
+
+
+def test_unify_stale_head_evidence_excluded_from_corroboration():
+    ev = Evidence(evidence_id="ev-old", kind="test_run", source="ci",
+                  head_sha="oldsha", file="app.py", summary="old repro")
+    out = unify([_finding()], [ev], head_sha="bbb222")
+    assert out[0].validation_state != ValidationState.CONFIRMED
+    assert out[0].validation_state == ValidationState.STALE
+    assert out[0].stale_evidence_ids == ["ev-old"]
+
+
+@pytest.mark.parametrize("bad", [None, "bad", True, False, float("nan"), float("inf")])
+def test_normalize_confidence_unknown_is_none(bad):
+    assert normalize_confidence(bad) is None
+
+
+def test_normalize_confidence_clamps_and_passes_through():
+    assert normalize_confidence(1.7) == 1.0
+    assert normalize_confidence(-0.5) == 0.0
+    assert normalize_confidence(0.42) == 0.42
+    # sentinel only for the non-nullable dm.Finding field
+    assert confidence_for_finding_model(None) == 0.5
+    assert confidence_for_finding_model(0.9) == 0.9
+
+
+def test_can_mark_resolved_gate_and_failed_repair_not_resolved():
+    f = unify([_finding()])[0]
+    assert not can_mark_resolved(f)
+    with pytest.raises(ValueError):
+        transition_remediation(f, RemediationState.RESOLVED)
+    # Unsuccessful repair: patch applied after failed test evidence.
+    transition_remediation(f, RemediationState.PATCH_APPLIED)
+    assert not can_mark_resolved(f)
+    with pytest.raises(ValueError):
+        transition_remediation(f, RemediationState.RESOLVED)
+    # Only CI-verified + CONFIRMED may resolve.
+    f.validation_state = ValidationState.CONFIRMED
+    transition_remediation(f, RemediationState.CI_VERIFIED)
+    assert can_mark_resolved(f)
+    transition_remediation(f, RemediationState.RESOLVED)
+    assert f.remediation_state == RemediationState.RESOLVED
+
+
+# -- impact -----------------------------------------------------------------
+
+PY_TEXTS = {
+    "main.py": "def helper():\n    return 1\n",
+    "app.py": "from main import helper\n\ndef run():\n    return helper()\n",
+    "test_app.py": "from app import run\n\ndef test_run():\n    assert run() == 1\n",
+}
+
+
+def test_impact_python_cross_file_and_transitive_importers():
+    report = analyze_impact(PY_TEXTS, changed_paths=["main.py"])
+    by_path = {f.path: f for f in report.files}
+    assert report.coverage.complete
+    assert by_path["main.py"].importers_direct == ["app.py"]
+    assert set(by_path["main.py"].importers_transitive) == {"app.py", "test_app.py"}
+    assert "test_app.py" in by_path["main.py"].matched_tests
+    assert 0 <= report.risk_score <= 100
+    assert report.risk_band in ("low", "normal", "high", "critical")
+    assert "main.py" in report.summary["what_changed"]
+
+
+def test_impact_coverage_incomplete_for_unsupported_file():
+    texts = dict(PY_TEXTS)
+    texts["lib.rs"] = "fn main() {}"
+    report = analyze_impact(texts, changed_paths=["main.py"], total_files=len(texts))
+    assert not report.coverage.complete
+    assert any("coverage incomplete" in w for w in report.warnings)
+    by_path = {f.path: f for f in report.files}
+    # Never claim "no importers" when coverage is incomplete.
+    assert by_path["main.py"].importers_direct == []
+    assert "unknown" in report.summary["consumers"]
+
+
+def test_impact_coverage_incomplete_when_total_exceeds_indexed():
+    report = analyze_impact(PY_TEXTS, changed_paths=["main.py"], total_files=99)
+    assert not report.coverage.complete
+    assert any("coverage incomplete" in w for w in report.warnings)
+
+
+# -- specialists --------------------------------------------------------------
+
+def test_select_specialists_low_risk_only_primary():
+    assert select_specialists("low", set()) == ["primary_reviewer"]
+    assert select_specialists("normal", []) == ["primary_reviewer"]
+
+
+def test_select_specialists_high_risk_triggers_independent_verifier():
+    roles = select_specialists("critical", {"security_sensitive", "db_change"})
+    assert roles[0] == "primary_reviewer"
+    assert "independent_verifier" in roles
+    assert "security" in roles and "data" in roles
+    assert select_specialists("high", set()) == ["primary_reviewer", "independent_verifier"]

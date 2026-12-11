@@ -14,6 +14,7 @@ import {
 } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
+import { PrIntelligence } from "@/components/pr-intelligence";
 import {
   Badge,
   Button,
@@ -122,9 +123,16 @@ export default function PrDetailPage() {
     async () => (parsed ? api.pullFixes(parsed.repo, parsed.prNumber) : { items: [] as FixRun[] }),
     [parsed?.repo, parsed?.prNumber],
   );
+  // Helios workflow intelligence: api.workflow resolves to null on 404/error, so this
+  // query can never break (or error-out) the rest of the page.
+  const workflowQ = useQuery(
+    async () => (parsed ? api.workflow(parsed.owner, parsed.repoName, parsed.prNumber) : null),
+    [parsed?.owner, parsed?.repoName, parsed?.prNumber],
+  );
   useReviewSettled(() => {
     void q.reload();
     void fixesQ.reload();
+    void workflowQ.reload();
   });
 
   if (!parsed) {
@@ -309,6 +317,9 @@ export default function PrDetailPage() {
           </div>
         )}
       </Card>
+
+      {/* Workflow intelligence */}
+      <PrIntelligence data={workflowQ.data} loading={workflowQ.loading} />
 
       {/* Walkthrough */}
       <Card className="p-5">

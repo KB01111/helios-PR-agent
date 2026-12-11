@@ -86,6 +86,13 @@ def _str(obj: Any, *path: str) -> str:
     return cur if isinstance(cur, str) else ""
 
 
+def _author_is_bot(user: Any) -> bool:
+    """True when a GitHub ``user`` object denotes a bot (type or [bot] login)."""
+    if not isinstance(user, dict):
+        return False
+    return user.get("type") == "Bot" or str(user.get("login") or "").lower().endswith("[bot]")
+
+
 def _int(obj: Any, *path: str) -> int:
     cur = obj
     for key in path:
@@ -226,7 +233,28 @@ async def route(
     if not handlers:
         return {**base, "skipped": "unhandled-event"}
     if ctx.sender_is_bot and event in _BOT_SENSITIVE:
-        return {**base, "skipped": "bot"}
+        # External (bot) reviewers are *collected* — their handlers only record
+        # PR activity (issue/review comments do not mark dirty, reviews do) —
+        # but they must never trigger privileged actions. Claiming the delivery
+        # first keeps redeliveries from recording the same activity twice.
+        # ``skipped="bot"`` preserves the historical response shape (see
+        # test_events.py), ``mentions_agent`` is stripped so main.py never
+        # routes a bot mention to chat, and _comment_trigger_target /
+        # _handle_chat_mention additionally reject skipped=="bot".
+        if not await asyncio.to_thread(_claim_delivery, delivery):
+            return {**base, "duplicate": True}
+        bot_out: dict[str, Any] = dict(base)
+        for handler in handlers:
+            try:
+                bot_out.update(await handler(ctx) or {})
+            except Exception as exc:
+                log.exception("event %s/%s bot handler %s failed", event, action, getattr(handler, "__name__", "?"))
+                bot_out.setdefault("errors", []).append(type(exc).__name__)
+        bot_out["skipped"] = "bot"
+        bot_out["bot_collected"] = bool(bot_out.get("recorded"))
+        if "mentions_agent" in bot_out:
+            bot_out["mentions_agent"] = False
+        return bot_out
     if not await asyncio.to_thread(_claim_delivery, delivery):
         return {**base, "duplicate": True}
     out: dict[str, Any] = dict(base)
@@ -244,12 +272,34 @@ async def route(
 # ---------------------------------------------------------------------------
 
 
+def _sync_tenant_id(tenant_id: str | None) -> str:
+    tid = str(tenant_id or "").strip()
+    if not tid or tid in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", tid):
+        return ""
+    return tid
+
+
 def sync_installed_repos_to_agents(
     added: list[str] | None = None,
     removed: list[str] | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Automatically attach newly installed GitHub App repos to an agent (creating
-    a Default reviewer if none exists) and detach uninstalled/removed repos."""
+    a Default reviewer if none exists) and detach uninstalled/removed repos.
+
+    ``tenant_id`` (optional, minimal Phase-0 hardening): when a non-default
+    tenant is supplied — only main.py's authenticated auto-configure caller
+    can supply one; installation webhooks carry no Clerk tenant mapping —
+    repo attachment is scoped to that tenant's reviewers and a created
+    default reviewer is stamped with it (under a tenant-specific id so it
+    cannot collide with another tenant's default). ``None``/``"default"``
+    preserves the legacy cross-agent behaviour. Detach on removal stays
+    global: an uninstalled repo is detached everywhere. A full tenancy
+    rewrite (mapping GitHub installations to tenants) is deferred.
+    """
+    scoped_tid = _sync_tenant_id(tenant_id)
+    if scoped_tid == "default":
+        scoped_tid = ""
     clean_add = [r for r in (added or []) if dm.valid_repo(r)]
     clean_rm = {r.lower() for r in (removed or []) if dm.valid_repo(r)}
     if not clean_add and not clean_rm:
@@ -278,7 +328,12 @@ def sync_installed_repos_to_agents(
                         store.rset_json(f"agent:{aid}", ag)
 
         # New repositories get a code reviewer. Visual capture is configured per add-on.
-        reviewers = [ag for ag in agents if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")]
+        reviewers = [
+            ag
+            for ag in agents
+            if str(ag.get("agent_kind") or "code").lower() not in ("design", "impeccable")
+            and (not scoped_tid or str(ag.get("tenant_id") or "default") == scoped_tid)
+        ]
         newly_enabled: list[str] = []
         covered = {
             str(r).lower()
@@ -289,8 +344,14 @@ def sync_installed_repos_to_agents(
         missing = [r for r in clean_add if r.lower() not in covered]
         if missing:
             if not reviewers:
+                default_id = "default-reviewer"
+                if scoped_tid:
+                    suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", scoped_tid).strip("-.") or "tenant"
+                    default_id = f"default-reviewer-{suffix}"[:80].rstrip("-.")
                 default_agent: dict[str, Any] = {
-                    "id": "default-reviewer",
+                    "id": default_id,
+                    "enabled": True,
+                    "tenant_id": scoped_tid or "default",
                     "name": "Default reviewer",
                     "system_prompt": "",
                     "target_repos": list(dict.fromkeys(missing)),
@@ -306,13 +367,13 @@ def sync_installed_repos_to_agents(
                     "chat_enabled": True,
                     "autofix": "suggest",
                 }
-                if store.rset_json("agent:default-reviewer", default_agent, nx=True):
+                if store.rset_json(f"agent:{default_id}", default_agent, nx=True):
                     agents.append(default_agent)
                     reviewers.append(default_agent)
                     agent_created = True
                     newly_enabled = list(default_agent["target_repos"])
                 else:
-                    log.warning("Default code reviewer creation skipped: agent:default-reviewer already exists.")
+                    log.warning("Default code reviewer creation skipped: agent:%s already exists.", default_id)
             else:
                 target = reviewers[0]
                 old_targets = [str(r) for r in (target.get("target_repos") or []) if isinstance(r, str)]
@@ -438,6 +499,8 @@ async def _issue_comment(ctx: EventContext) -> dict[str, Any]:
         "action": ctx.action,
         "comment_id": _int(comment, "id"),
         "author": _str(comment, "user", "login"),
+        "author_type": _str(comment, "user", "type"),
+        "is_bot": _author_is_bot(comment.get("user")),
         "association": _str(comment, "author_association"),
         "mentions_agent": mentions_agent(body),
     }
@@ -458,6 +521,8 @@ async def _pull_request_review(ctx: EventContext) -> dict[str, Any]:
         "review_id": _int(review, "id"),
         "state": _str(review, "state").lower(),
         "author": _str(review, "user", "login"),
+        "author_type": _str(review, "user", "type"),
+        "is_bot": _author_is_bot(review.get("user")),
         "association": _str(review, "author_association"),
         "commit_id": _str(review, "commit_id"),
     }
@@ -479,6 +544,8 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
         "in_reply_to": _int(comment, "in_reply_to_id") or None,
         "path": _str(comment, "path"),
         "author": _str(comment, "user", "login"),
+        "author_type": _str(comment, "user", "type"),
+        "is_bot": _author_is_bot(comment.get("user")),
         "association": _str(comment, "author_association"),
         "mentions_agent": mentions_agent(_str(comment, "body")),
     }
@@ -616,13 +683,14 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
         "path": _str(first, "path"),
         "first_comment_id": first_comment_id,
         "by": actor,
+        "author": actor,
+        "author_type": "Bot" if ctx.sender_is_bot else _str(ctx.payload, "sender", "type"),
+        "is_bot": bool(ctx.sender_is_bot),
     }
     # Record a monotonic event version BEFORE any async GitHub permission lookup
     # so an older `resolved` event cannot override a later `unresolved` event.
     event_version: int | None = None
-    if first_comment_id > 0 and (
-        ctx.action == "unresolved" or (ctx.action == "resolved" and not ctx.sender_is_bot)
-    ):
+    if first_comment_id > 0 and ctx.action in ("resolved", "unresolved") and not ctx.sender_is_bot:
         event_version = await asyncio.to_thread(
             store.rincr,
             _thread_event_version_key(ctx.repo, number, first_comment_id),
@@ -644,7 +712,10 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
                 actor,
                 event_version=event_version,
             )
-    elif ctx.action == "unresolved":
+    elif ctx.action == "unresolved" and not ctx.sender_is_bot:
+        # Mirror the resolved path: a bot must not reopen a resolved finding
+        # (activity above is still recorded). Non-bot unresolved keeps its
+        # existing behaviour (no write-permission gate), as before.
         finding_updated = await asyncio.to_thread(
             _sync_thread_finding_state,
             ctx.repo,

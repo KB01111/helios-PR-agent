@@ -335,7 +335,7 @@ async def _dispatch(eid: str, mode_of: Callable[[dict[str, Any]], str | None], d
     prepared: list[dict[str, Any]] = []
     for agent_id in rec.get("agent_ids") or []:
         agent = await asyncio.to_thread(store.rget_json, f"agent:{agent_id}")
-        if not isinstance(agent, dict):
+        if not isinstance(agent, dict) or agent.get("enabled") is False:
             continue
         mode = mode_of(agent)
         if mode is None:

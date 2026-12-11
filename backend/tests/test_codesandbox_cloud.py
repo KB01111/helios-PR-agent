@@ -1,0 +1,372 @@
+"""CodeSandbox cloud backend: fake Node helper, no live network.
+
+The fake helper speaks the same JSON-lines protocol as the real
+``codesandbox_exec.mjs`` and records every action (plus whether
+``CSB_API_KEY`` was present in its env, as a boolean) to a log file so tests
+can assert the token travelled via env only.
+"""
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+import sandboxes.providers_codesandbox as csb
+import sandboxes.providers_review as review_mod
+from sandboxes.execution import ExecutionStatus, execution_gate_satisfied
+from sandboxes.providers_codesandbox import CodeSandboxProvider
+from sandboxes.providers_codesandbox_cloud import CodeSandboxCloudBackend, is_configured
+
+TOKEN = "test-token-not-real"
+SHA = "a" * 40
+
+FAKE_HELPER = r"""
+import fs from "node:fs";
+import readline from "node:readline";
+
+const logPath = process.env.HELIOS_CODESANDBOX_ENV_FAKE_CSB_ACTIONS_LOG || "";
+const scenario = process.env.HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO || "ok";
+const hasKey = Boolean(process.env.CSB_API_KEY);
+
+function record(obj) {
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
+}
+function reply(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function withMarker(output, code) {
+  const raw = output + "\n__HELIOS_EXIT__:" + code + "\n";
+  const idx = raw.lastIndexOf("__HELIOS_EXIT__:");
+  const parsedCode = parseInt(raw.slice(idx + "__HELIOS_EXIT__:".length), 10);
+  let parsedOut = raw.slice(0, idx);
+  if (parsedOut.endsWith("\n")) parsedOut = parsedOut.slice(0, -1);
+  return { exit_code: parsedCode, output: parsedOut };
+}
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  let req = {};
+  try { req = JSON.parse(line); } catch { reply({ ok: false, error: "invalid_json" }); continue; }
+  const action = String(req.action || "");
+  record({ action, has_csb_key: hasKey });
+  if (action === "create") {
+    if (scenario === "frozen") {
+      reply({ ok: false, error: "Failed to start VM: Your workspace has been frozen. Please upgrade or increase your spending limit" });
+    } else {
+      reply({ ok: true, id: "fake-ws-1", workspacePath: "/workspace", state: "running" });
+    }
+  } else if (action === "checkout") {
+    reply({ ok: true, ...withMarker("checked out " + String(req.ref || ""), 0) });
+  } else if (action === "run") {
+    const cmd = String(req.command || "");
+    if (cmd.includes("HELPER_ERROR")) {
+      reply({ ok: false, error: "helper boom" });
+    } else if (scenario === "slow") {
+      await delay(3000);
+      reply({ ok: true, ...withMarker("slow done", 0) });
+    } else if (cmd.includes("exit 3")) {
+      reply({ ok: true, ...withMarker("failing as requested", 3) });
+    } else {
+      reply({ ok: true, ...withMarker("hello from fake", 0) });
+    }
+  } else if (action === "read_file") {
+    reply({ ok: true, path: req.path || "", content: "fake file content" });
+  } else if (action === "apply_patch") {
+    reply({ ok: true, ...withMarker("patched", 0) });
+  } else if (action === "pause") {
+    reply({ ok: true, id: "fake-ws-1", paused: true });
+  } else if (action === "resume") {
+    reply({ ok: true, id: String(req.id || "fake-ws-1"), workspacePath: "/workspace", state: "running" });
+  } else if (action === "destroy") {
+    reply({ ok: true, id: String(req.id || "fake-ws-1") });
+  } else {
+    reply({ ok: false, error: "unknown_action" });
+  }
+}
+"""
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for name in (
+        "CODESANDBOX_API_TOKEN", "CODESANDBOX_TOKEN", "CSB_API_KEY",
+        "HELIOS_CODESANDBOX_EXEC", "HELIOS_CODESANDBOX_HELPER", "HELIOS_NODE_BIN",
+        "HELIOS_CODESANDBOX_ENV_FAKE_CSB_ACTIONS_LOG", "HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture()
+def fake_helper(tmp_path, monkeypatch):
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+    helper = tmp_path / "fake_codesandbox_exec.mjs"
+    helper.write_text(FAKE_HELPER, encoding="utf-8")
+    actions_log = tmp_path / "actions.jsonl"
+    monkeypatch.setenv("HELIOS_CODESANDBOX_HELPER", str(helper))
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_ACTIONS_LOG", str(actions_log))
+    monkeypatch.setenv("CODESANDBOX_API_TOKEN", TOKEN)
+    return helper, actions_log
+
+
+@pytest.fixture()
+def fake_review(monkeypatch):
+    async def fake_run(self, agent_config, pr_context):
+        return {
+            "provider": "review_only", "status": "completed", "logs": ["review ok"],
+            "diff": "diff", "cpu_seconds": 0.0, "pr_comment_posted": True,
+        }
+
+    monkeypatch.setattr(review_mod.ReviewOnlyProvider, "run", fake_run)
+    return fake_run
+
+
+def _actions(actions_log: Path) -> list[dict]:
+    if not actions_log.exists():
+        return []
+    return [json.loads(line) for line in actions_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_token_helper_includes_csb_api_key(monkeypatch):
+    monkeypatch.setenv("CSB_API_KEY", "csb-env-token")
+    assert csb.codesandbox_token() == "csb-env-token"
+    monkeypatch.setenv("CODESANDBOX_API_TOKEN", "primary-token")
+    assert csb.codesandbox_token() == "primary-token"
+
+
+def test_create_checkout_run_success_gate_and_destroy(fake_helper):
+    _helper, actions_log = fake_helper
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        assert backend.is_configured() is True
+        assert backend.capabilities.supports_network is True
+        assert backend.capabilities.supports_persistent_workspace is True
+        assert backend.capabilities.supports_pause is True
+        try:
+            workspace_id = await backend.create_workspace()
+            assert workspace_id == "fake-ws-1"
+            ref = await backend.checkout_snapshot(SHA)
+            assert ref == SHA
+            result = await backend.run_command(["echo", "hello"], timeout_s=10)
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            assert result.exit_code == 0
+            assert result.provider == "codesandbox"
+            assert result.workspace_id == "fake-ws-1"
+            assert result.code_sha_or_candidate_hash == SHA
+            assert result.stdout_reference and Path(result.stdout_reference).is_file()
+            assert "hello from fake" in Path(result.stdout_reference).read_text(encoding="utf-8")
+            assert "__HELIOS_EXIT__" not in Path(result.stdout_reference).read_text(encoding="utf-8")
+            assert execution_gate_satisfied(result) is True
+            assert TOKEN not in json.dumps(result.to_dict())
+        finally:
+            assert await backend.destroy_workspace() is True
+
+    _run(scenario())
+    records = _actions(actions_log)
+    actions = [r["action"] for r in records]
+    assert actions == ["create", "checkout", "run", "destroy"]
+    assert all(r["has_csb_key"] is True for r in records)
+    assert TOKEN not in actions_log.read_text(encoding="utf-8")
+
+
+def test_exit_code_3_is_failed_and_gate_false(fake_helper):
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            result = await backend.run_command("exit 3", timeout_s=10)
+            assert result.exit_code == 3
+            assert result.execution_status is ExecutionStatus.FAILED
+            assert execution_gate_satisfied(result) is False
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_helper_error_reply_is_failed_never_success(fake_helper):
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            result = await backend.run_command("HELPER_ERROR", timeout_s=10)
+            assert result.execution_status is ExecutionStatus.FAILED
+            assert result.exit_code is None
+            assert execution_gate_satisfied(result) is False
+            assert "helper boom" in Path(result.stdout_reference).read_text(encoding="utf-8")
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_missing_token_unavailable_and_no_spawn(tmp_path, monkeypatch):
+    helper = tmp_path / "fake_codesandbox_exec.mjs"
+    helper.write_text(FAKE_HELPER, encoding="utf-8")
+    actions_log = tmp_path / "actions.jsonl"
+    monkeypatch.setenv("HELIOS_CODESANDBOX_HELPER", str(helper))
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_ACTIONS_LOG", str(actions_log))
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        assert backend.is_configured() is False
+        assert is_configured() is False
+        assert await backend.create_workspace() == ""
+        assert backend._unavailable_reason == "missing_token"
+        result = await backend.run_command(["echo", "hi"], timeout_s=5)
+        assert result.execution_status is ExecutionStatus.UNAVAILABLE
+        assert result.exit_code is None
+        assert execution_gate_satisfied(result) is False
+        assert await backend.destroy_workspace() is False
+
+    _run(scenario())
+    assert not actions_log.exists()
+
+
+def test_frozen_create_error_is_honest_unavailable(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "frozen")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        assert await backend.create_workspace() == ""
+        assert "frozen" in backend._unavailable_reason
+        result = await backend.run_command(["echo", "hi"], timeout_s=5)
+        assert result.execution_status is ExecutionStatus.UNAVAILABLE
+        assert execution_gate_satisfied(result) is False
+        await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_read_file_apply_patch_snapshot_pause_resume(fake_helper):
+    _helper, actions_log = fake_helper
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            assert await backend.read_file("hello.txt") == "fake file content"
+            patched = await backend.apply_patch("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+            assert patched.execution_status is ExecutionStatus.SUCCEEDED
+            assert patched.exit_code == 0
+            snapshot = await backend.snapshot_workspace()
+            assert snapshot == "fake-ws-1"
+            assert await backend.pause_workspace() is True
+            assert await backend.restore_workspace(snapshot) == "fake-ws-1"
+            # After resume the workspace is usable again.
+            result = await backend.run_command(["echo", "again"], timeout_s=10)
+            assert result.execution_status is ExecutionStatus.SUCCEEDED
+            refs = await backend.collect_artifacts()
+            assert any("fake-ws-1" in ref for ref in refs)
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+    actions = [r["action"] for r in _actions(actions_log)]
+    assert "pause" in actions and "resume" in actions and "destroy" in actions
+
+
+def test_run_timeout_is_timed_out(fake_helper, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "slow")
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            await backend.checkout_snapshot(SHA)
+            result = await backend.run_command(["echo", "slow"], timeout_s=0.2)
+            assert result.execution_status is ExecutionStatus.TIMED_OUT
+            assert result.exit_code is None
+            assert execution_gate_satisfied(result) is False
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+
+
+def test_checkout_unsafe_ref_rejected_before_rpc(fake_helper):
+    _helper, actions_log = fake_helper
+
+    async def scenario():
+        backend = CodeSandboxCloudBackend(repo="octo/api")
+        try:
+            await backend.create_workspace()
+            with pytest.raises(ValueError):
+                await backend.checkout_snapshot("; rm -rf /")
+        finally:
+            await backend.destroy_workspace()
+
+    _run(scenario())
+    assert "checkout" not in [r["action"] for r in _actions(actions_log)]
+
+
+def test_provider_flag_on_completed_with_gate_satisfied(fake_helper, fake_review, monkeypatch):
+    _helper, actions_log = fake_helper
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo cloud-hello"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["provider"] == "codesandbox"
+    assert result["status"] == "completed"
+    assert result["pr_comment_posted"] is False
+    assert result["cpu_seconds"] >= 0
+    execution = result["execution"]
+    assert execution_gate_satisfied(execution) is True
+    assert execution["exit_code"] == 0
+    assert "hello from fake" in execution.get("output", "")
+    assert TOKEN not in " ".join(result["logs"])
+    assert TOKEN not in json.dumps(execution)
+    actions = [r["action"] for r in _actions(actions_log)]
+    assert actions == ["create", "checkout", "run", "destroy"]
+
+
+def test_provider_flag_on_frozen_falls_back_honestly(fake_helper, fake_review, monkeypatch):
+    _helper, actions_log = fake_helper
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    monkeypatch.setenv("HELIOS_CODESANDBOX_ENV_FAKE_CSB_SCENARIO", "frozen")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo hi"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["provider"] == "codesandbox"
+    assert result["status"] == "completed_fallback"
+    assert result["cpu_seconds"] == 0.0
+    assert any("cloud exec unavailable" in line and "frozen" in line for line in result["logs"])
+    assert TOKEN not in " ".join(result["logs"])
+    # destroy is still attempted in the finally block.
+    assert "destroy" in [r["action"] for r in _actions(actions_log)]
+
+
+def test_provider_flag_off_preserves_legacy_fallback(fake_helper, fake_review):
+    _helper, actions_log = fake_helper
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "echo hi"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert result["cpu_seconds"] == 0.0
+    assert any("preview creation skipped" in line for line in result["logs"])
+    assert not actions_log.exists()
+
+
+def test_provider_checkout_only_is_not_completed_execution(fake_helper, fake_review, monkeypatch):
+    # Flag on + successful checkout but NO test_command: checkout alone is
+    # not execution evidence and must never surface as a completed run.
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA}  # no test_command
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert result["execution"]["execution_status"] == "unavailable"
+    assert result["execution"]["exit_code"] is None
+
+
+def test_provider_failing_test_command_falls_back_not_completed(fake_helper, fake_review, monkeypatch):
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    ctx = {"repo": "octo/api", "pr_number": 7, "sha": SHA, "test_command": "make test # exit 3"}
+    result = asyncio.run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
+    assert result["status"] == "completed_fallback"
+    assert result["execution"]["exit_code"] == 3

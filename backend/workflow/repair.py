@@ -1,0 +1,221 @@
+"""Bounded autonomous repair loop planner (standalone, stdlib + pydantic).
+
+Deterministic *planning* only: this module decides, per recorded iteration
+outcome, whether the repair loop should CONTINUE, WAIT_CI, STOP, or
+ESCALATE_HUMAN. Execution itself stays in the existing autofix/sandbox
+machinery -- no store/redis/LLM calls happen here.
+
+Fail-closed rules: unavailable CI never counts as success, a stale head
+stops the loop, a repeated failure signature stops the loop, and the loop
+can never exceed ``max_iterations``.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+__all__ = [
+    "LoopAction",
+    "RepairOutcome",
+    "LoopDecision",
+    "RepairLoopState",
+    "RepairLoop",
+    "is_terminal",
+]
+
+
+class LoopAction(StrEnum):
+    STOP = "STOP"
+    CONTINUE = "CONTINUE"
+    WAIT_CI = "WAIT_CI"
+    ESCALATE_HUMAN = "ESCALATE_HUMAN"
+
+
+class RepairOutcome(BaseModel):
+    """One recorded repair iteration, as reported by the executor/verifier."""
+
+    iteration: int
+    head_sha: str
+    verified: bool = False  # independently verified fix batch passed
+    failure_signature: str | None = None  # normalized test/failure id
+    progress: bool = False  # verified findings count decreased
+    ci_state: str = "unavailable"  # passed | failed | pending | unavailable
+    human_required: bool = False
+    budget_exhausted: bool = False
+    remaining_open: int = 0  # confirmed findings still open after this iteration
+
+
+class LoopDecision(BaseModel):
+    action: LoopAction
+    reason: str
+    iteration: int
+    max_iterations: int
+
+
+class RepairLoopState(BaseModel):
+    """Snapshot returned by :meth:`RepairLoop.start`."""
+
+    head_sha: str
+    current_head_sha: str
+    max_iterations: int
+    iteration: int = 0
+    started: bool = True
+    attempts: list[RepairOutcome] = Field(default_factory=list)
+
+
+_TERMINAL_ACTIONS = frozenset({LoopAction.STOP, LoopAction.ESCALATE_HUMAN})
+
+
+def is_terminal(decision: LoopDecision) -> bool:
+    """True for STOP / ESCALATE_HUMAN; CONTINUE / WAIT_CI are not terminal."""
+    return LoopAction(decision.action) in _TERMINAL_ACTIONS
+
+
+def _norm_signature(value: str | None) -> str | None:
+    if value is None:
+        return None
+    sig = str(value).strip()
+    return sig or None
+
+
+class RepairLoop:
+    """Bounded repair-loop planner for one head.
+
+    ``start(head)`` begins the loop; ``record(outcome)`` appends the outcome
+    to ``attempts`` (preserved history) and returns the next
+    :class:`LoopDecision`. ``set_current_head(head)`` records the current
+    head so outcomes recorded against an older head are detected as stale.
+    """
+
+    def __init__(self, max_iterations: int = 3) -> None:
+        if int(max_iterations) < 1:
+            raise ValueError("max_iterations must be >= 1")
+        self.max_iterations = int(max_iterations)
+        self._started = False
+        self._head_sha: str | None = None
+        self._current_head: str | None = None
+        self._attempts: list[RepairOutcome] = []
+
+    # -- introspection ------------------------------------------------------
+    @property
+    def attempts(self) -> list[RepairOutcome]:
+        return self._attempts
+
+    @property
+    def history(self) -> list[RepairOutcome]:
+        return self._attempts
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    @property
+    def head_sha(self) -> str | None:
+        return self._head_sha
+
+    @property
+    def current_head_sha(self) -> str | None:
+        return self._current_head
+
+    @property
+    def current_head(self) -> str | None:
+        return self._current_head
+
+    # -- lifecycle ----------------------------------------------------------
+    def start(self, head_sha: str) -> RepairLoopState:
+        """Start the loop for ``head_sha`` and return the initial state."""
+        self._started = True
+        self._head_sha = str(head_sha)
+        self._current_head = str(head_sha)
+        return RepairLoopState(
+            head_sha=self._head_sha,
+            current_head_sha=self._current_head,
+            max_iterations=self.max_iterations,
+            iteration=0,
+            started=True,
+            attempts=list(self._attempts),
+        )
+
+    def set_current_head(self, head_sha: str) -> None:
+        """Record the current head; older-head outcomes become stale."""
+        self._current_head = str(head_sha)
+
+    # -- decision -----------------------------------------------------------
+    @staticmethod
+    def is_terminal(decision: LoopDecision) -> bool:
+        return is_terminal(decision)
+
+    def _decision(
+        self, action: LoopAction, reason: str, iteration: int
+    ) -> LoopDecision:
+        return LoopDecision(
+            action=action,
+            reason=reason,
+            iteration=int(iteration),
+            max_iterations=self.max_iterations,
+        )
+
+    def record(self, outcome: RepairOutcome) -> LoopDecision:
+        """Record one iteration outcome and decide what happens next.
+
+        Precedence (first match wins): human escalation, stale head,
+        unavailable CI, pending CI, repeated failure signature, budget
+        exhausted, verified-with-progress completion/continuation,
+        max-iterations, no-progress; otherwise CONTINUE.
+        """
+        if not self._started:
+            raise ValueError("repair loop not started; call start(head_sha) first")
+
+        previous = self._attempts[-1] if self._attempts else None
+        self._attempts.append(outcome)
+
+        iteration = int(outcome.iteration)
+        nxt = iteration + 1
+        ci_state = str(outcome.ci_state or "").strip().lower()
+
+        # 1. Human escalation beats everything.
+        if outcome.human_required:
+            return self._decision(LoopAction.ESCALATE_HUMAN, "human_required", iteration)
+
+        # 2. Outcome was produced against a head that is no longer current.
+        if self._current_head is not None and str(outcome.head_sha) != self._current_head:
+            return self._decision(LoopAction.STOP, "stale_head", iteration)
+
+        # 3. CI unavailable: verification cannot be claimed, so stop.
+        if ci_state == "unavailable":
+            return self._decision(LoopAction.STOP, "verification_unavailable", iteration)
+
+        # 4. CI still pending: wait, do not advance or conclude.
+        if ci_state == "pending":
+            return self._decision(LoopAction.WAIT_CI, "ci_pending", iteration)
+
+        # 5. Same normalized failure signature as the previous iteration.
+        sig = _norm_signature(outcome.failure_signature)
+        if sig is not None and previous is not None:
+            if _norm_signature(previous.failure_signature) == sig:
+                return self._decision(LoopAction.STOP, "repeated_failure", iteration)
+
+        # 6. Budget exhausted.
+        if outcome.budget_exhausted:
+            return self._decision(LoopAction.STOP, "budget_exhausted", iteration)
+
+        # 7. Verified batch that made progress.
+        if outcome.verified and outcome.progress:
+            if int(outcome.remaining_open or 0) == 0:
+                return self._decision(LoopAction.STOP, "all_verified", iteration)
+            if iteration >= self.max_iterations:
+                return self._decision(LoopAction.STOP, "complete", iteration)
+            return self._decision(LoopAction.CONTINUE, "verified_progress", nxt)
+
+        # 8. Unverified at the iteration cap.
+        if not outcome.verified and iteration >= self.max_iterations:
+            return self._decision(LoopAction.STOP, "max_iterations", iteration)
+
+        # 9. No progress (also covers verified-without-progress contradictions).
+        if not outcome.progress:
+            return self._decision(LoopAction.STOP, "no_progress", iteration)
+
+        # 10. Progress is being made and budget/iterations remain.
+        return self._decision(LoopAction.CONTINUE, "continue", nxt)

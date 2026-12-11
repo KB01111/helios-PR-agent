@@ -75,7 +75,7 @@ from .pipeline import (
     resolve_llm_runtime,
     verify_and_filter_findings,
 )
-from .scanner import scan_parsed_diff
+from .scanner import SCAN_RULES, _file_allowed, scan_diff_file, scan_parsed_diff
 
 log = logging.getLogger("pr-agent.review.publisher")
 
@@ -1135,6 +1135,37 @@ async def publish_review(
 # ---------------------------------------------------------------------------
 
 
+# Secret rules always run (mandatory); the full static rule set is tool-gated.
+_SECRET_SCAN_RULES = tuple(r for r in SCAN_RULES if r.rule_id.startswith("secret-"))
+_FULL_SCAN_TOOLS = frozenset({"security", "secrets", "static_scanner", "gitleaks", "semgrep"})
+
+
+def _deterministic_tool_findings(
+    parsed_diff: ParsedDiff,
+    *,
+    path_filters: Any = None,
+    configured_tools: Iterable[str] | None = None,
+) -> list[dm.Finding]:
+    """Run deterministic scanning for a review.
+
+    Agents created via API/UI often have ``tools=[]``, which previously
+    disabled the scanner entirely. Lightweight secret rules now ALWAYS run;
+    the full rule set (SQLi, yaml.load, ...) still requires a scan tool.
+    """
+    tools = {str(t).strip().lower() for t in (configured_tools or []) if str(t).strip()}
+    if tools & _FULL_SCAN_TOOLS:
+        return scan_parsed_diff(parsed_diff, path_filters=path_filters)
+    findings: list[dm.Finding] = []
+    for df in parsed_diff.files:
+        if not _file_allowed(df.path, path_filters):
+            continue
+        for hit in scan_diff_file(df, rules=_SECRET_SCAN_RULES):
+            findings.append(hit)
+            if len(findings) >= 25:
+                return findings
+    return findings
+
+
 def _review_result(
     *,
     status: str,
@@ -1801,16 +1832,13 @@ async def run_structured_review(
                 log.warning("review_only: memory retrieval failed (%s)", type(exc).__name__)
                 logs.append(f"review_only: repo memory retrieval skipped ({type(exc).__name__}).")
 
-        # 5. Deterministic static/security pre-scan (when configured in agent/repo `tools`)
-        #    + Pass A (Walkthrough) & Pass B (Findings)
-        configured_tools = {
-            str(t).strip().lower() for t in (merged_cfg.get("tools") or []) if str(t).strip()
-        }
-        static_scan_enabled = bool(
-            configured_tools & {"security", "secrets", "static_scanner", "gitleaks", "semgrep"}
-        )
-        tool_findings = (
-            scan_parsed_diff(parsed_diff, path_filters=path_filters) if static_scan_enabled else []
+        # 5. Deterministic static/security pre-scan. Secret rules always run
+        #    (mandatory, even for agents with tools=[]); the full rule set is
+        #    gated on agent/repo `tools`. + Pass A & Pass B.
+        tool_findings = _deterministic_tool_findings(
+            parsed_diff,
+            path_filters=path_filters,
+            configured_tools=merged_cfg.get("tools") or [],
         )
         if tool_findings:
             logs.append(f"review_only: built-in static scanner detected {len(tool_findings)} issue(s).")

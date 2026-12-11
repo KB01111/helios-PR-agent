@@ -415,3 +415,65 @@ def test_installation_webhooks_do_not_auto_add_repos_but_clean_up_removed(monkey
     assert r2.status_code == 202
     agents_after = tc.get("/agents").json()
     assert agents_after[0]["target_repos"] == ["acme/api"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase-0: mandatory secret scan (tools=[]) & credential redaction
+# ---------------------------------------------------------------------------
+
+
+def test_deterministic_scan_secret_rules_run_with_empty_tools():
+    diff_text = """diff --git a/app/service.py b/app/service.py
+--- a/app/service.py
++++ b/app/service.py
+@@ -1,3 +1,6 @@
++import yaml
++def load_cfg(raw):
++    AWS_KEY = "AKIA1234567890ABCDEF"
++    cfg = yaml.load(raw)
++    return cfg
+"""
+    parsed = parse_unified_diff(diff_text)
+
+    # API/UI-created agents default to tools=[]: secret rules are mandatory,
+    # the full rule set is still tool-gated.
+    secret_only = publisher._deterministic_tool_findings(parsed, configured_tools=[])
+    secret_titles = {h.title for h in secret_only}
+    assert "Possible hardcoded AWS access key ID" in secret_titles
+    assert all(h.source == "tool" for h in secret_only)
+    assert "Unsafe yaml.load() without SafeLoader" not in secret_titles
+
+    full = publisher._deterministic_tool_findings(parsed, configured_tools=["security"])
+    full_titles = {h.title for h in full}
+    assert "Possible hardcoded AWS access key ID" in full_titles
+    assert "Unsafe yaml.load() without SafeLoader" in full_titles
+
+
+def test_redact_text_redacts_credentials_and_preserves_normal_code():
+    import redaction
+
+    aws_key = "AKIA1234567890ABCDEF"
+    gh_token = "ghp_" + "A1b2" * 10
+    text = (
+        f'AWS_KEY = "{aws_key}"\n'
+        f'GITHUB_TOKEN = "{gh_token}"\n'
+        'api_key = "super-secret-value-123456"\n'
+        'password: "hunter2-hunter2"\n'
+        "Authorization: Bearer abcdef0123456789.token-value\n"
+        "OpenAI key sk-" + "Ab3dEf7h" * 4 + " end\n"
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIsecretmaterial\n-----END RSA PRIVATE KEY-----\n"
+        "def add(a, b):\n    return a + b\n"
+        "token = os.environ['API_TOKEN']\n"
+        "expected = get_secret(); return token == expected\n"
+    )
+    out = redaction.redact_text(text)
+    for secret in (aws_key, gh_token, "super-secret-value-123456", "hunter2-hunter2",
+                   "abcdef0123456789.token-value", "Ab3dEf7h" * 4, "MIIsecretmaterial"):
+        assert secret not in out
+    assert "[REDACTED]" in out
+    # Normal code is unchanged.
+    assert "def add(a, b):\n    return a + b\n" in out
+    assert "token = os.environ['API_TOKEN']" in out
+    assert "return token == expected" in out
+    assert redaction.redact_text("") == ""
+    assert redaction.redact_text(None) == ""  # type: ignore[arg-type]

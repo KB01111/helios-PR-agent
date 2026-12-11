@@ -8,6 +8,7 @@ import worker, {
   verifyAnySignature,
   deliver,
   replayParked,
+  skipReason,
 } from "./worker.js";
 
 const SECRET = "whsec_test";
@@ -94,7 +95,7 @@ test("verifySignature is false for malformed headers", async () => {
   assert.equal(await verifySignature(SECRET, raw, await sign("x")), true);
 });
 
-test("ping, unknown events, uninteresting actions and bot comments are acknowledged without forwarding", async () => {
+test("ping, unknown events, uninteresting actions and own-bot comments are acknowledged without forwarding", async () => {
   const f = stubFetch(() => new Response("{}", { status: 202 }));
   try {
     assert.equal((await post("{}", { event: "ping" })).status, 200);
@@ -103,8 +104,14 @@ test("ping, unknown events, uninteresting actions and bot comments are acknowled
     assert.deepEqual(await (await post(push, { event: "push" })).json(), { skipped: "not-default-branch" });
     const issue = JSON.stringify({ action: "created", issue: { number: 3 }, sender: { type: "User" } });
     assert.deepEqual(await (await post(issue, { event: "issue_comment" })).json(), { skipped: "not-a-pull-request" });
-    const botComment = JSON.stringify({ action: "created", issue: { number: 3, pull_request: {} }, sender: { type: "Bot" } });
-    assert.deepEqual(await (await post(botComment, { event: "issue_comment" })).json(), { skipped: "bot" });
+    // Only Helios's OWN bot is dropped at the edge (recursive-loop guard); external
+    // reviewer bots are forwarded for backend collection (see dedicated test below).
+    const ownBotComment = JSON.stringify({
+      action: "created",
+      issue: { number: 3, pull_request: {} },
+      sender: { type: "Bot", login: "pr-agent[bot]" },
+    });
+    assert.deepEqual(await (await post(ownBotComment, { event: "issue_comment" })).json(), { skipped: "own_bot" });
     const suite = JSON.stringify({ action: "requested", check_suite: {}, repository: { full_name: "o/r" } });
     assert.deepEqual(await (await post(suite, { event: "check_suite" })).json(), { skipped: "requested" });
     assert.equal((await post("not json")).status, 400);
@@ -432,7 +439,7 @@ test("all 11 GitHub App events are forwarded with x-github-event and x-github-de
   }
 });
 
-test("bot review comments and non-completed check_runs are skipped cleanly", async () => {
+test("external bot review comments are forwarded (tagged) and non-completed check_runs are still skipped", async () => {
   const f = stubFetch(() => new Response("{}", { status: 202 }));
   try {
     const botRevComment = JSON.stringify({
@@ -441,20 +448,172 @@ test("bot review comments and non-completed check_runs are skipped cleanly", asy
       pull_request: { number: 7 },
       sender: { type: "Bot" },
     });
-    assert.deepEqual(await (await post(botRevComment, { event: "pull_request_review_comment" })).json(), { skipped: "bot" });
+    assert.equal((await post(botRevComment, { event: "pull_request_review_comment", delivery: "brc1" })).status, 202);
     const botReview = JSON.stringify({
       action: "submitted",
       pull_request: { number: 7 },
       sender: { type: "Bot" },
     });
-    assert.deepEqual(await (await post(botReview, { event: "pull_request_review" })).json(), { skipped: "bot" });
+    assert.equal((await post(botReview, { event: "pull_request_review", delivery: "brc2" })).status, 202);
     const pendingCheckRun = JSON.stringify({
       action: "in_progress",
       check_run: { name: "ci" },
       sender: { type: "Bot" },
     });
     assert.deepEqual(await (await post(pendingCheckRun, { event: "check_run" })).json(), { skipped: "in_progress" });
+    assert.deepEqual(f.calls.map((c) => c.init.headers["x-helios-external-reviewer"]), ["bot-collect", "bot-collect"]);
+  } finally {
+    f.restore();
+  }
+});
+
+test("external reviewer bots are forwarded with x-helios-external-reviewer: bot-collect; humans are untagged", async () => {
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    // CodeRabbit review comment.
+    const coderabbit = JSON.stringify({
+      action: "created",
+      comment: { body: "nit: ..." },
+      pull_request: { number: 7 },
+      sender: { type: "Bot", login: "coderabbitai[bot]" },
+    });
+    assert.equal((await post(coderabbit, { event: "pull_request_review_comment", delivery: "ext1" })).status, 202);
+    // CodeAnt issue comment on a PR (issue_comment requires issue.pull_request).
+    const codeant = JSON.stringify({
+      action: "created",
+      issue: { number: 7, pull_request: { url: "https://api.github.com/repos/o/r/pulls/7" } },
+      comment: { body: "@pr-agent review" },
+      sender: { type: "Bot", login: "codeant-ai[bot]" },
+    });
+    assert.equal((await post(codeant, { event: "issue_comment", delivery: "ext2" })).status, 202);
+    // Generic "[bot]" login even without type: "Bot".
+    const generic = JSON.stringify({
+      action: "submitted",
+      pull_request: { number: 7 },
+      sender: { login: "some-reviewer[bot]" },
+    });
+    assert.equal((await post(generic, { event: "pull_request_review", delivery: "ext3" })).status, 202);
+    // Human comment: forwarded unchanged, no reviewer tag.
+    const human = JSON.stringify({
+      action: "created",
+      issue: { number: 7, pull_request: { url: "https://api.github.com/repos/o/r/pulls/7" } },
+      comment: { body: "@pr-agent review" },
+      sender: { type: "User", login: "octocat" },
+    });
+    assert.equal((await post(human, { event: "issue_comment", delivery: "ext4" })).status, 202);
+    assert.deepEqual(f.calls.map((c) => c.init.headers["x-github-delivery"]), ["ext1", "ext2", "ext3", "ext4"]);
+    assert.deepEqual(f.calls.map((c) => c.init.headers["x-helios-external-reviewer"]), [
+      "bot-collect",
+      "bot-collect",
+      "bot-collect",
+      undefined,
+    ]);
+    // skipReason agrees: external bots forward (null) on conversational events.
+    assert.equal(skipReason("issue_comment", JSON.parse(codeant)), null);
+    assert.equal(skipReason("pull_request_review_comment", JSON.parse(coderabbit)), null);
+  } finally {
+    f.restore();
+  }
+});
+
+test("own bot (default pr-agent[bot], case-insensitive) is dropped on every event type; HELIOS_BOT_LOGINS overrides", async () => {
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    const ownComment = JSON.stringify({
+      action: "created",
+      issue: { number: 7, pull_request: {} },
+      sender: { type: "Bot", login: "PR-AGENT[BOT]" },
+    });
+    assert.deepEqual(await (await post(ownComment, { event: "issue_comment", delivery: "own1" })).json(), { skipped: "own_bot" });
+    // Own pull_request and own completed check_run are dropped too (forward-all-except-own).
+    assert.deepEqual(
+      await (await post(prBody({ sender: { type: "Bot", login: "pr-agent[bot]" } }), { delivery: "own2" })).json(),
+      { skipped: "own_bot" }
+    );
+    const ownCheck = JSON.stringify({
+      action: "completed",
+      check_run: { name: "ci", conclusion: "success" },
+      sender: { type: "Bot", login: "pr-agent[bot]" },
+    });
+    assert.deepEqual(await (await post(ownCheck, { event: "check_run", delivery: "own3" })).json(), { skipped: "own_bot" });
     assert.equal(f.calls.length, 0);
+    // Custom HELIOS_BOT_LOGINS replaces the default and matches case-insensitively.
+    const env = { ...baseEnv, HELIOS_BOT_LOGINS: "MyApp[bot], other[bot]" };
+    const customOwn = JSON.stringify({
+      action: "created",
+      issue: { number: 7, pull_request: {} },
+      sender: { type: "Bot", login: "myapp[bot]" },
+    });
+    assert.deepEqual(await (await post(customOwn, { event: "issue_comment", env, delivery: "own4" })).json(), { skipped: "own_bot" });
+    // With the override set, pr-agent[bot] is no longer own => forwarded + tagged.
+    const nowExternal = JSON.stringify({
+      action: "created",
+      issue: { number: 7, pull_request: {} },
+      sender: { type: "Bot", login: "pr-agent[bot]" },
+    });
+    assert.equal((await post(nowExternal, { event: "issue_comment", env, delivery: "own5" })).status, 202);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].init.headers["x-helios-external-reviewer"], "bot-collect");
+    assert.equal(skipReason("issue_comment", JSON.parse(customOwn), env), "own_bot");
+    assert.equal(skipReason("issue_comment", JSON.parse(customOwn)), null);
+  } finally {
+    f.restore();
+  }
+});
+
+test("external bot pull_request and completed check_run are forwarded without the reviewer tag", async () => {
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    assert.equal(
+      (await post(prBody({ sender: { type: "Bot", login: "dependabot[bot]" } }), { delivery: "botpr1" })).status,
+      202
+    );
+    const checkRun = JSON.stringify({
+      action: "completed",
+      check_run: { name: "ci", conclusion: "failure" },
+      sender: { type: "Bot", login: "github-actions[bot]" },
+    });
+    assert.equal((await post(checkRun, { event: "check_run", delivery: "botcr1" })).status, 202);
+    assert.deepEqual(f.calls.map((c) => c.init.headers["x-helios-external-reviewer"]), [undefined, undefined]);
+    // Structural drops still apply to external bots (non-PR issue_comment).
+    const notPr = JSON.stringify({
+      action: "created",
+      issue: { number: 3 },
+      sender: { type: "Bot", login: "coderabbitai[bot]" },
+    });
+    assert.deepEqual(await (await post(notPr, { event: "issue_comment", delivery: "botnc1" })).json(), {
+      skipped: "not-a-pull-request",
+    });
+    assert.equal(f.calls.length, 2);
+  } finally {
+    f.restore();
+  }
+});
+
+test("a parked external bot delivery keeps its bot-collect tag when replayed (parking path unaffected)", async () => {
+  const kv = fakeKv();
+  const env = { ...baseEnv, PENDING: kv };
+  const body = JSON.stringify({
+    action: "created",
+    comment: { body: "reviewed" },
+    pull_request: { number: 7 },
+    sender: { type: "Bot", login: "sourcery-ai[bot]" },
+  });
+  let f = stubFetch(() => new Response("{}", { status: 503 }));
+  try {
+    assert.equal((await post(body, { event: "pull_request_review_comment", env, delivery: "park-bot1" })).status, 202);
+    assert.ok(kv.store.has("pending:park-bot1"));
+    assert.equal(JSON.parse(kv.store.get("pending:park-bot1")).externalReviewer, true);
+  } finally {
+    f.restore();
+  }
+  f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    assert.deepEqual(await runCron(env, 5 * 60000), { replayed: 1, swept: true });
+    const replay = f.calls.find((c) => c.init.headers["x-github-delivery"] === "park-bot1");
+    assert.equal(replay.init.headers["x-helios-external-reviewer"], "bot-collect");
+    assert.equal(replay.init.body, body);
+    assert.equal(kv.store.size, 0);
   } finally {
     f.restore();
   }

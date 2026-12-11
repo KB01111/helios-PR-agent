@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from .safety import safe_git_ref, safe_repo
@@ -45,8 +46,13 @@ DIFF_TRUNCATE = 24000
 
 
 def codesandbox_token() -> str:
-    """API token from ``CODESANDBOX_API_TOKEN`` (``CODESANDBOX_TOKEN`` accepted)."""
-    return (os.environ.get("CODESANDBOX_API_TOKEN") or os.environ.get("CODESANDBOX_TOKEN") or "").strip()
+    """API token from ``CODESANDBOX_API_TOKEN`` (``CODESANDBOX_TOKEN``/``CSB_API_KEY`` accepted)."""
+    return (
+        os.environ.get("CODESANDBOX_API_TOKEN")
+        or os.environ.get("CODESANDBOX_TOKEN")
+        or os.environ.get("CSB_API_KEY")
+        or ""
+    ).strip()
 
 
 def codesandbox_team_id() -> str | None:
@@ -102,6 +108,11 @@ class CodeSandboxProvider:
             logs.append(f"codesandbox: invalid repo/ref ({type(exc).__name__}) — review fallback.")
             return await self._review_fallback(agent_config, pr_context, logs)
 
+        if (os.environ.get("HELIOS_CODESANDBOX_EXEC") or "").strip() == "1":
+            if pr_context.get("repo") and pr_context.get("sha"):
+                return await self._run_cloud_exec(agent_config, pr_context, logs, token)
+            logs.append("codesandbox: HELIOS_CODESANDBOX_EXEC=1 but pr_context lacks repo/sha — review fallback.")
+
         logs.append(
             "codesandbox: preview creation skipped — the CodeSandbox define API "
             "is files-based and cannot import this repo at a commit (git import "
@@ -109,6 +120,134 @@ class CodeSandboxProvider:
             "Review fallback for the actual review."
         )
         return await self._review_fallback(agent_config, pr_context, logs)
+
+    async def _run_cloud_exec(self, agent_config: dict, pr_context: dict,
+                              logs: list[str], token: str) -> dict:
+        """Real cloud execution via the Node SDK helper (opt-in, flag-gated).
+
+        Any failure/unavailable outcome falls back to the review path with a
+        log line naming only the failure class/message (never the token).
+        The VM is always destroyed in ``finally``.
+        """
+        try:
+            from .providers_codesandbox_cloud import CodeSandboxCloudBackend
+        except ImportError:  # pragma: no cover - repo-root layout
+            from backend.sandboxes.providers_codesandbox_cloud import CodeSandboxCloudBackend  # type: ignore[no-redef]
+
+        from .execution import ExecutionStatus, execution_gate_satisfied
+
+        def _scrub(text: object) -> str:
+            out = str(text or "")
+            if token:
+                out = out.replace(token, "[redacted]")
+            return out[:200]
+
+        repo = str(pr_context.get("repo", ""))
+        sha = str(pr_context.get("sha", ""))
+        backend = CodeSandboxCloudBackend(repo=repo)
+        started = time.monotonic()
+        try:
+            workspace_id = await backend.create_workspace()
+            if not workspace_id:
+                reason = _scrub(getattr(backend, "_unavailable_reason", "") or "unavailable")
+                logs.append(f"codesandbox: cloud exec unavailable ({reason}) — review fallback.")
+                return await self._review_fallback(agent_config, pr_context, logs)
+            ref = await backend.checkout_snapshot(sha)
+            logs.append(f"codesandbox: cloud workspace {workspace_id} checked out {ref}.")
+            test_command = pr_context.get("test_command")
+            execution: dict[str, Any]
+            output_text = ""
+            if test_command:
+                try:
+                    timeout_s = float(pr_context.get("test_timeout_s") or 120.0)
+                except (TypeError, ValueError):
+                    timeout_s = 120.0
+                result = await backend.run_command(test_command, timeout_s=timeout_s)
+                execution = result.to_dict()
+                # Capture output before destroy removes the local artifact dir.
+                stdout_ref = result.stdout_reference
+                if stdout_ref:
+                    try:
+                        from pathlib import Path as _Path
+
+                        output_text = _Path(stdout_ref).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        output_text = ""
+                if output_text:
+                    execution["output"] = _scrub(output_text)[:4000]
+                if (
+                    result.execution_status in (ExecutionStatus.UNAVAILABLE, ExecutionStatus.TIMED_OUT)
+                    or result.exit_code is None
+                ):
+                    reason = _scrub(
+                        (result.resource_usage or {}).get("error")
+                        or (result.resource_usage or {}).get("reason")
+                        or result.execution_status.value
+                    )
+                    logs.append(
+                        f"codesandbox: cloud exec {result.execution_status.value} ({reason}) — review fallback."
+                    )
+                    fallback = await self._review_fallback(agent_config, pr_context, logs)
+                    fallback["execution"] = execution
+                    return fallback
+                logs.append(
+                    "codesandbox: cloud test command finished "
+                    f"exit_code={result.exit_code} status={result.execution_status.value}."
+                )
+                if result.exit_code != 0 or not execution_gate_satisfied(result):
+                    # A completed cloud run with failing/unverified tests is
+                    # NOT a completed review: never suppress the review (or
+                    # claim success) on exit_code != 0 / unverified evidence.
+                    logs.append(
+                        "codesandbox: cloud test command did not verify "
+                        f"(exit_code={result.exit_code}) — review fallback."
+                    )
+                    fallback = await self._review_fallback(agent_config, pr_context, logs)
+                    fallback["execution"] = execution
+                    return fallback
+            else:
+                logs.append(
+                    "codesandbox: no test_command in pr_context; checkout only, "
+                    "no verification run — review fallback (checkout alone is "
+                    "not execution evidence)."
+                )
+                execution = {
+                    "provider": "codesandbox",
+                    "workspace_id": workspace_id,
+                    "code_sha_or_candidate_hash": ref,
+                    "command": [],
+                    "working_directory": "",
+                    "exit_code": None,
+                    "stdout_reference": None,
+                    "stderr_reference": None,
+                    "duration_s": round(time.monotonic() - started, 6),
+                    "resource_usage": {"checkout_only": True},
+                    "environment_fingerprint": backend.environment_fingerprint(),
+                    "artifact_references": [],
+                    "execution_status": ExecutionStatus.UNAVAILABLE.value,
+                    "status": ExecutionStatus.UNAVAILABLE.value,
+                }
+                fallback = await self._review_fallback(agent_config, pr_context, logs)
+                fallback["execution"] = execution
+                return fallback
+            elapsed = round(time.monotonic() - started, 2)
+            return {
+                "provider": "codesandbox",
+                "status": "completed",
+                "logs": logs,
+                "diff": "",
+                "cpu_seconds": elapsed,
+                "pr_comment_posted": False,
+                "execution": execution,
+            }
+        except Exception as exc:  # noqa: BLE001 - honest fallback, class/message only
+            logs.append(f"codesandbox: cloud exec failed ({_scrub(f'{type(exc).__name__}: {exc}')}) — review fallback.")
+            return await self._review_fallback(agent_config, pr_context, logs)
+        finally:
+            try:
+                await backend.destroy_workspace()
+            except Exception:  # noqa: BLE001 - teardown must never mask the result
+                pass
 
     async def _review_fallback(self, agent_config: dict, pr_context: dict,
                                logs: list[str]) -> dict:

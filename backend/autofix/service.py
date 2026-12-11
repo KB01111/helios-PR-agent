@@ -32,6 +32,7 @@ try:  # cwd=backend
     import github_app
     import store
     from memory import service as memory_service
+    from redaction import redact_text
     from review.pipeline import extract_json, strip_code_fences
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
@@ -48,6 +49,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import github_app  # type: ignore[no-redef]
     from backend import store  # type: ignore[no-redef]
     from backend.memory import service as memory_service  # type: ignore[no-redef]
+    from backend.redaction import redact_text  # type: ignore[no-redef]
     from backend.review.pipeline import extract_json, strip_code_fences  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
@@ -337,7 +339,10 @@ async def _generate_llm_edits(
     }
     messages = [
         {"role": "system", "content": _FIX_SYSTEM_PROMPT},
-        {"role": "user", "content": "\n\n".join(parts)},
+        # Redact secrets from file content/finding bodies before they leave
+        # for an external LLM (same choke point discipline as the review
+        # pipeline's call_llm).
+        {"role": "user", "content": redact_text("\n\n".join(parts))},
     ]
 
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)
@@ -605,18 +610,21 @@ async def run_pr_fix(
     if fp_set:
         selected_by_fp: dict[str, tuple[str, dict[str, Any]]] = {}
         ambiguous_prefixes: list[tuple[str, int]] = []
-        for token in sorted(fp_set):
-            exact = [(fp, item) for fp, item in open_findings if fp.lower() == token]
+        # NOTE: the loop variable must NOT be named ``token`` — that would
+        # shadow the GitHub token above and later ``_gh_headers(token)``
+        # would send a fingerprint as the Bearer credential.
+        for fp_token in sorted(fp_set):
+            exact = [(fp, item) for fp, item in open_findings if fp.lower() == fp_token]
             if exact:
                 for fp, item in exact:
                     selected_by_fp[fp.lower()] = (fp, item)
                 continue
-            prefixed = [(fp, item) for fp, item in open_findings if fp.lower().startswith(token)]
+            prefixed = [(fp, item) for fp, item in open_findings if fp.lower().startswith(fp_token)]
             if len(prefixed) == 1:
                 fp, item = prefixed[0]
                 selected_by_fp[fp.lower()] = (fp, item)
             elif len(prefixed) > 1:
-                ambiguous_prefixes.append((token, len(prefixed)))
+                ambiguous_prefixes.append((fp_token, len(prefixed)))
         if ambiguous_prefixes:
             detail = "; ".join(f"`{tok}` matches {count}" for tok, count in ambiguous_prefixes)
             run = dm.FixRun(
@@ -954,9 +962,12 @@ async def run_pr_fix(
             )
             return _save_fix_run(run)
 
-        # 6. Mark verified fixes as resolved & dirty readiness. A stacked fix
-        # lives on another branch, so the original PR's findings stay open
-        # until that PR is merged and the next review verifies them.
+        # 6. Record the pushed fix & dirty readiness. A patch being applied
+        # and pushed is NOT proof the finding is resolved (the fix may be
+        # incomplete), and FindingState has no applied/pushed state, so the
+        # prior state (``open``) is intentionally kept: the next review pass
+        # verifies the fix before anything is marked resolved. A stacked fix
+        # lives on another branch, so it records nothing here either.
         if mode != "stacked":
             for fp in set(fixed_fps):
                 if not dm._FINGERPRINT_RE.fullmatch(fp):
@@ -964,11 +975,9 @@ async def run_pr_fix(
                 fkey = dm.finding_key(repo, pr_num, fp)
                 existing_f = store.rget_json(fkey)
                 if isinstance(existing_f, dict):
-                    existing_f["state"] = "resolved"
-                    existing_f["resolved_at"] = now_iso
-                    existing_f["resolved_by"] = author or "pr-agent-autofix"
                     existing_f["fix_run_id"] = run_id
                     existing_f["fix_commit_sha"] = new_commit_sha
+                    existing_f["fix_applied_at"] = now_iso
                     if created_pr_url:
                         existing_f["fix_pr_url"] = created_pr_url
                     store.rset_json(fkey, existing_f, ex=dm.FINDING_TTL_S)

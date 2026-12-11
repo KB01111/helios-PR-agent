@@ -18,6 +18,7 @@ import httpx
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
+    import redaction
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
         DEFAULT_SYSTEM_PROMPT,
@@ -33,6 +34,7 @@ try:  # cwd=backend / PYTHONPATH=backend
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import redaction  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
         DEFAULT_SYSTEM_PROMPT,
@@ -314,6 +316,15 @@ async def call_llm(
     logs: list[str] | None = None,
 ) -> str:
     """Invoke the configured LLM provider with JSON-mode fallback and OpenRouter retry."""
+    # Single choke point for review-pipeline LLM traffic: redact credential
+    # shapes from diff/content before it leaves for an external provider
+    # (and before an injected llm_call, so tests exercise the same path).
+    messages = [
+        {**m, "content": redaction.redact_text(m["content"])}
+        if isinstance(m, dict) and isinstance(m.get("content"), str)
+        else m
+        for m in messages
+    ]
     if llm_call is not None:
         return await llm_call(messages, json_mode)
 
@@ -720,11 +731,22 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         raw_patch = raw.get("suggestion")
     suggestion_patch = str(raw_patch)[:8000] if isinstance(raw_patch, str) and raw_patch.strip() else None
 
-    raw_conf = raw.get("confidence", 0.75)
-    try:
-        parsed_conf = float(raw_conf)
-    except (TypeError, ValueError):
-        parsed_conf = 0.75
+    # Missing/unparseable confidence is UNKNOWN, not high confidence.
+    # ``dm.Finding.confidence`` is a required float (ge=0.0), so unknown is
+    # represented by the documented 0.0 sentinel: it fails every profile
+    # floor in Pass C (chill 0.70 / assertive 0.50) and is counted as
+    # dropped_low_confidence instead of silently passing as 0.75.
+    # Non-finite values (NaN/inf) are still rejected outright below.
+    raw_conf = raw.get("confidence")
+    if isinstance(raw_conf, bool):
+        # JSON true/false is not a confidence value (float(True) == 1.0
+        # would fabricate certainty) — treat as unknown.
+        parsed_conf = 0.0
+    else:
+        try:
+            parsed_conf = float(raw_conf)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            parsed_conf = 0.0
     if not math.isfinite(parsed_conf):
         return None
     confidence = max(0.0, min(1.0, parsed_conf))
@@ -1174,7 +1196,10 @@ def verify_and_filter_findings(
                     counters["dropped_out_of_diff"] += 1
                     continue
 
-        if coerced.confidence < min_conf:
+        # Unknown confidence (0.0 sentinel from _coerce_finding, or a None if
+        # the model ever allows it) must fail the floor, never crash/pass.
+        conf_value = getattr(coerced, "confidence", None)
+        if conf_value is None or conf_value < min_conf:
             counters["dropped_low_confidence"] += 1
             continue
         if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
