@@ -1153,17 +1153,36 @@ def _deterministic_tool_findings(
     the full rule set (SQLi, yaml.load, ...) still requires a scan tool.
     """
     tools = {str(t).strip().lower() for t in (configured_tools or []) if str(t).strip()}
+
+    def _secret_only() -> list[dm.Finding]:
+        secret_hits: list[dm.Finding] = []
+        for df in parsed_diff.files:
+            if not _file_allowed(df.path, path_filters):
+                continue
+            for hit in scan_diff_file(df, rules=_SECRET_SCAN_RULES):
+                secret_hits.append(hit)
+                if len(secret_hits) >= 25:
+                    return secret_hits
+        return secret_hits
+
     if tools & _FULL_SCAN_TOOLS:
-        return scan_parsed_diff(parsed_diff, path_filters=path_filters)
-    findings: list[dm.Finding] = []
-    for df in parsed_diff.files:
-        if not _file_allowed(df.path, path_filters):
-            continue
-        for hit in scan_diff_file(df, rules=_SECRET_SCAN_RULES):
-            findings.append(hit)
-            if len(findings) >= 25:
-                return findings
-    return findings
+        # Mandatory secret coverage must not be starved by the full scan's
+        # 25-hit cap: earlier non-secret hits (file order) could fill it and
+        # leave secrets in later files undetected. Run the secret-only scan
+        # first and merge it ahead of the full-scan hits (deduped, cap kept).
+        merged: list[dm.Finding] = []
+        seen: set[tuple[Any, Any, Any]] = set()
+        full_hits = scan_parsed_diff(parsed_diff, path_filters=path_filters)
+        for hit in [*_secret_only(), *full_hits]:
+            key = (getattr(hit, "file", None), getattr(hit, "start_line", None), getattr(hit, "title", None))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(hit)
+            if len(merged) >= 25:
+                break
+        return merged
+    return _secret_only()
 
 
 def _review_result(

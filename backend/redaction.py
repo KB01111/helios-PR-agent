@@ -48,6 +48,10 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}")
 # an unquoted token; unquoted values that are function calls or attribute/item
 # lookups (``get_password()``, ``os.environ[...]``, ``settings.X``) are left
 # alone because the token is followed by ``(``, ``.`` or ``[``.
+# The key alternation is credential-specific and the separator must follow the
+# key directly (``token_type:`` / ``password_hint:`` do not match), so even
+# short literal values are redacted: a 1-char quoted or 3-char unquoted value
+# assigned to a credential key is treated as a secret, not prose.
 _ASSIGNMENT_RE = re.compile(
     r"""(?ix)
     (?P<prefix>(?<![A-Za-z0-9_])["']?
@@ -55,9 +59,9 @@ _ASSIGNMENT_RE = re.compile(
         |client[_-]?secret|db[_-]?password|password|passwd|token)
         ["']?\s*[:=](?!=)(?![<>])\s*)
     (?:
-        "(?P<dval>[^"\n]{8,}?)"
-        |'(?P<sval>[^'\n]{8,}?)'
-        |(?P<uval>(?![A-Za-z0-9_]+\s*\()[A-Za-z0-9][A-Za-z0-9_+\-/=]{7,})(?![\w.(\[])
+        "(?P<dval>[^"\n]+?)"
+        |'(?P<sval>[^'\n]+?)'
+        |(?P<uval>(?![A-Za-z0-9_]+\s*\()[A-Za-z0-9][A-Za-z0-9_+\-/=]{2,})(?![\w.(\[])
     )
     """
 )

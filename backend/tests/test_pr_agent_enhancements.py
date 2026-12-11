@@ -449,6 +449,28 @@ def test_deterministic_scan_secret_rules_run_with_empty_tools():
     assert "Unsafe yaml.load() without SafeLoader" in full_titles  # nosec B101
 
 
+def test_deterministic_scan_secrets_not_starved_by_full_scan_cap():
+    # With a scan tool configured, enough earlier non-secret hits must not
+    # fill the 25-hit cap and hide a secret in a later file.
+    def _yaml_file(name: str) -> str:
+        lines = "".join("+" + f"    cfg{i} = yaml.load(raw{i})\n" for i in range(12))
+        return (
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            f"@@ -0,0 +1,12 @@\n{lines}"
+        )
+
+    secret_file = (
+        "diff --git a/d.py b/d.py\n--- a/d.py\n+++ b/d.py\n"
+        '@@ -0,0 +1,1 @@\n+AWS_KEY = "AKIA1234567890ABCDEF"\n'
+    )
+    diff_text = "".join(_yaml_file(n) for n in ("a.py", "b.py", "c.py")) + secret_file
+    parsed = parse_unified_diff(diff_text)
+    full = publisher._deterministic_tool_findings(parsed, configured_tools=["security"])
+    titles = {h.title for h in full}
+    assert "Possible hardcoded AWS access key ID" in titles  # nosec B101
+    assert len(full) <= 25  # nosec B101
+
+
 def test_redact_text_redacts_credentials_and_preserves_normal_code():
     import redaction
 
@@ -489,6 +511,10 @@ def test_redact_text_quoted_credential_keys():
         ("{'api_key': 'api-secret-value-123'}", "api-secret-value-123", "'api_key': '[REDACTED]'"),
         ('"token" : "tok-secret-value-123"', "tok-secret-value-123", '"token" : "[REDACTED]"'),
         ("password: plain-secret-12345\n", "plain-secret-12345", "password: [REDACTED]"),
+        # Short values assigned to credential keys are still secrets.
+        ('password = "x9!"\n', "x9!", 'password = "[REDACTED]"'),
+        ('{"token": "ab12"}', "ab12", '"token": "[REDACTED]"'),
+        ("password: a1b2\n", "a1b2", "password: [REDACTED]"),
     ]
     for text, secret, expected in cases:
         out = redaction.redact_text(text)
@@ -502,6 +528,10 @@ def test_redact_text_quoted_credential_keys():
         'if password == "x":\n    pass\n',
         'token = os.environ["API_TOKEN"]\n',
         "return token == expected\n",
+        # Keys merely containing a credential word are not credentials.
+        'token_type: "bearer"\n',
+        'password_hint: "enter-a-long-hint-here"\n',
+        'mode = "fast"\n',
     ):
         assert redaction.redact_text(unchanged) == unchanged  # nosec B101
 
