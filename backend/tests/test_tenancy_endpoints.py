@@ -82,6 +82,37 @@ def test_viewer_cannot_mutate_and_member_cannot_admin(client):
     assert resp.status_code == 403
 
 
+def test_restricted_tenant_repo_and_org_scope_guards(client):
+    a = _tenant("org_a", "admin", "user_a")
+    # No agents yet: every repo/org-scoped read is denied, even for an admin.
+    assert client.get("/repos/acme/x/memory", headers=a).status_code == 403
+    assert client.get("/orgs/acme/memory", headers=a).status_code == 403
+    assert client.get("/analytics?repo=acme/x", headers=a).status_code == 403
+
+    created = client.post("/agents", headers=a, json={"name": "A agent", "target_repos": ["acme/x"]})
+    assert created.status_code == 200, created.text
+
+    assert client.get("/repos/acme/x/memory", headers=a).status_code == 200
+    # Org memory follows the GitHub orgs that own the tenant's enabled repos.
+    assert client.get("/orgs/acme/memory", headers=a).status_code == 200
+    assert client.get("/orgs/otherorg/memory", headers=a).status_code == 403
+    assert client.get("/analytics?repo=acme/x", headers=a).status_code == 200
+    assert client.get("/analytics?repo=other/y", headers=a).status_code == 403
+
+
+def test_restricted_tenant_agent_targets_must_be_explicit(client):
+    a = _tenant("org_a", "admin", "user_a")
+    wildcard = client.post("/agents", headers=a, json={"name": "Wild", "target_repos": ["*"]})
+    assert wildcard.status_code == 422
+    empty = client.post("/agents", headers=a, json={"name": "Empty", "target_repos": []})
+    assert empty.status_code == 422
+    malformed = client.post("/agents", headers=a, json={"name": "Bad", "target_repos": ["not-a-repo"]})
+    assert malformed.status_code == 422
+    # Legacy single-operator flow is unaffected by these restrictions.
+    legacy = client.post("/agents", headers=_auth(), json={"name": "Legacy", "target_repos": ["*"]})
+    assert legacy.status_code == 200, legacy.text
+
+
 def test_agent_isolation_between_tenants(client):
     a = _tenant("org_a", "admin", "user_a")
     b = _tenant("org_b", "admin", "user_b")

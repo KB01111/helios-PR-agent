@@ -13,6 +13,9 @@ from sandboxes.router import SandboxRouter, _provider_preference
 @pytest.fixture(autouse=True)
 def _clean_pref(monkeypatch):
     monkeypatch.delenv("SANDBOX_DEFAULT_PROVIDER", raising=False)
+    # Credential-specific tests set exactly the tokens they need.
+    for name in ("VERCEL_TOKEN", "VERCEL_API_TOKEN", "CODESANDBOX_API_TOKEN", "CODESANDBOX_TOKEN", "UPSTASH_BOX_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _fake_provider_class(name, calls, cpu=5.0):
@@ -132,14 +135,22 @@ def test_interactive_mode_unaffected_by_preference(monkeypatch, providers):
     assert providers == ["upstash_box"]
 
 
-def test_design_codesandbox_choice(monkeypatch):
+def test_review_only_preference_honored_for_ephemeral(monkeypatch, providers):
+    monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "review_only")
+    monkeypatch.setenv("VERCEL_TOKEN", "vercel-token")
+    result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
+    assert providers == ["review_only"]
+    assert result["provider"] == "review_only"
+
+
+def test_design_codesandbox_choice_degrades_to_text_review(monkeypatch):
     calls = []
 
     async def fake_run(self, agent_config, pr_context, *, capture_provider=None):
         calls.append(capture_provider)
         return {
-            "provider": "codesandbox", "status": "completed", "logs": ["ok"], "diff": "",
-            "cpu_seconds": 3.0, "capture_attempted": True, "pr_comment_posted": False,
+            "provider": "review_only", "status": "completed", "logs": ["ok"], "diff": "",
+            "cpu_seconds": 0.0, "capture_attempted": False, "pr_comment_posted": False,
         }
 
     monkeypatch.setattr("design.provider.DesignReviewProvider.run", fake_run)
@@ -149,9 +160,11 @@ def test_design_codesandbox_choice(monkeypatch):
          "design": {"sandbox": "codesandbox"}},
         CTX,
     ))
-    assert calls == ["codesandbox"]
-    assert result["sandbox_provider"] == "codesandbox"
-    assert router._get_usage("codesandbox") == 3.0
+    # No capture path exists for CodeSandbox: the router must not pass it
+    # through as a capture provider.
+    assert calls == ["review_only"]
+    assert result["sandbox_provider"] is None
+    assert router._get_usage("codesandbox") == 0.0
 
 
 def test_impeccable_codesandbox_choice_falls_back_to_local(monkeypatch):

@@ -319,6 +319,7 @@ export default function SettingsPage() {
                     <option value="vercel">Vercel Sandbox</option>
                     <option value="box">Upstash Box</option>
                     <option value="codesandbox">CodeSandbox</option>
+                    <option value="review_only">Review only</option>
                   </Select>
                   <Button type="submit" size="sm" variant="outline" busy={busy === "save"}>Save provider</Button>
                 </div>
@@ -354,7 +355,7 @@ export default function SettingsPage() {
           <SectionCard
             icon={<HardDrives />}
             title="CodeSandbox"
-            description="Ephemeral CodeSandbox environments for previews and fix runs."
+            description="CodeSandbox API token. Note: CodeSandbox has no REST exec/import API (SDK-only), so runs fall back to review-only — no preview execution yet."
             badge={s.secrets.CODESANDBOX_API_TOKEN?.set ? <StatusPill tone="success">Token set</StatusPill> : <StatusPill tone="warning">No token</StatusPill>}
           >
             <form className="grid gap-3" onSubmit={(e) => {
@@ -542,14 +543,18 @@ export default function SettingsPage() {
                   <CheckCircle className="size-4 shrink-0" />
                   Hosted shared app {app.data.hosted_slug ? `@${app.data.hosted_slug}` : ""} — install it on your repositories instead of creating your own app.
                 </span>
-                <a
-                  href={app.data.install_url ?? (app.data.hosted_slug ? `https://github.com/apps/${app.data.hosted_slug}/installations/new` : "#")}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={buttonClasses("outline", "sm")}
-                >
-                  Install app <ArrowSquareOut />
-                </a>
+                {(app.data.install_url || app.data.hosted_slug) ? (
+                  <a
+                    href={app.data.install_url ?? `https://github.com/apps/${app.data.hosted_slug}/installations/new`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={buttonClasses("outline", "sm")}
+                  >
+                    Install app <ArrowSquareOut />
+                  </a>
+                ) : (
+                  <span className="font-medium">Shared app slug not configured on the backend yet.</span>
+                )}
               </div>
             )}
             {app.loading && !app.data ? (

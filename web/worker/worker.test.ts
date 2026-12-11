@@ -150,9 +150,12 @@ describe("roleFromClaims", () => {
     expect(roleFromClaims({}, null)).toBe("admin");
     expect(roleFromClaims({ org_role: "org:viewer" }, null)).toBe("admin");
   });
-  it("unrecognised / missing role in an org -> member", () => {
+  it("missing role in an org -> member; unknown custom roles fail closed to viewer", () => {
     expect(roleFromClaims({}, "org_1")).toBe("member");
-    expect(roleFromClaims({ org_role: "org:editor" }, "org_1")).toBe("member");
+    expect(roleFromClaims({ org_role: "org:editor" }, "org_1")).toBe("viewer");
+    expect(roleFromClaims({ org_role: "org:billing_admin" }, "org_1")).toBe("viewer");
+    expect(roleFromClaims({ org_role: "org:non_admin" }, "org_1")).toBe("viewer");
+    expect(roleFromClaims({ org_role: "org:read_only" }, "org_1")).toBe("viewer");
   });
 });
 

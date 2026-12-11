@@ -16,7 +16,10 @@ browser ──Clerk session JWT──▶ Worker /api/* ──BACKEND_API_TOKEN�
   session claims: `viewer` is read-only, `member` can review/fix/edit memory,
   and settings, agents, GitHub App changes and approvals are `admin`-only —
   enforced in the Worker (`canAccess` in `worker/routes.ts`) before proxying.
-  Tenant/role/user are forwarded as `X-PR-Agent-Tenant/-Role/-User` headers;
+  Roles match exactly (`org:admin`/`org:member`); unknown custom roles fail
+  closed to `viewer`, while an org session with no role claim at all falls
+  back to `member`. Tenant/role/user are forwarded as `X-PR-Agent-Tenant`,
+  `X-PR-Agent-Role` and `X-PR-Agent-Dashboard-User` headers;
   the backend stamps and filters per tenant and keeps an audit log
   (`/tenancy/me|members|audit`). Allowed calls are proxied to an explicit list of backend
   routes (`worker/routes.ts`). The backend token is a Worker secret and never reaches the browser.

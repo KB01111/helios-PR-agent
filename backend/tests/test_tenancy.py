@@ -11,14 +11,20 @@ from tenancy import TenantContext
 
 @pytest.mark.parametrize("raw,expected", [
     ("admin", "admin"),
-    ("Org Admin", "admin"),
+    ("org:admin", "admin"),
     ("ADMIN", "admin"),
     ("viewer", "viewer"),
     ("guest", "viewer"),
     ("read-only", "viewer"),
     ("reader", "viewer"),
     ("member", "member"),
-    ("owner", "member"),
+    ("org:member", "member"),
+    # Exact matching only: substrings and unknown custom roles fail closed.
+    ("org:billing_admin", "viewer"),
+    ("org:non_admin", "viewer"),
+    ("org:editor", "viewer"),
+    ("Org Admin", "viewer"),
+    ("owner", "viewer"),
     ("", "member"),
     (None, "member"),
 ])
@@ -253,9 +259,10 @@ def test_owns_agent():
 def test_tenant_repo_union():
     # No agents yet -> deny-all (empty set), never unrestricted.
     assert tenancy.tenant_repo_union([]) == set()
-    assert tenancy.tenant_repo_union([{"target_repos": []}, {}]) is None
-    assert tenancy.tenant_repo_union([{"target_repos": ["*"]}]) is None
-    assert tenancy.tenant_repo_union([{"target_repos": ["o/r"]}, {"target_repos": ["*"]}]) is None
+    # Wildcards and empty target lists grant nothing for restricted tenants.
+    assert tenancy.tenant_repo_union([{"target_repos": []}, {}]) == set()
+    assert tenancy.tenant_repo_union([{"target_repos": ["*"]}]) == set()
+    assert tenancy.tenant_repo_union([{"target_repos": ["o/r"]}, {"target_repos": ["*"]}]) == {"o/r"}
     assert tenancy.tenant_repo_union(
         [{"target_repos": ["Org/Repo"]}, {"target_repos": ["o/r2", "ORG/REPO"]}]
     ) == {"org/repo", "o/r2"}
@@ -266,12 +273,11 @@ def test_repo_allowed():
     assert tenancy.repo_allowed(ORG_CTX, "org/repo", visible) is True
     assert tenancy.repo_allowed(ORG_CTX, "ORG/REPO", visible) is True
     assert tenancy.repo_allowed(ORG_CTX, "other/repo", visible) is False
-    # wildcard agent -> unrestricted
-    assert tenancy.repo_allowed(ORG_CTX, "anything/repo", [{"target_repos": ["*"]}]) is True
+    # wildcard / empty-target agents grant nothing to a restricted tenant
+    assert tenancy.repo_allowed(ORG_CTX, "anything/repo", [{"target_repos": ["*"]}]) is False
     # no agents yet -> deny-all until the tenant enables a repo
     assert tenancy.repo_allowed(ORG_CTX, "anything/repo", []) is False
-    # an agent with no target restriction covers every repo
-    assert tenancy.repo_allowed(ORG_CTX, "anything/repo", [{"target_repos": []}]) is True
+    assert tenancy.repo_allowed(ORG_CTX, "anything/repo", [{"target_repos": []}]) is False
     # legacy / default bypass
     assert tenancy.repo_allowed(LEGACY, "nope/nope", AGENTS) is True
     assert tenancy.repo_allowed(DEFAULT_CTX, "nope/nope", AGENTS) is True

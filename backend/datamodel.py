@@ -212,7 +212,7 @@ class DesignSettings(BaseModel):
     screenshots: bool = Field(
         default=True, description="Capture preview screenshots in a sandbox and embed them in the PR comment")
     sandbox: Literal["auto", "vercel", "box", "codesandbox", "none"] = Field(
-        default="auto", description="auto = follow runtime_mode; vercel/box/codesandbox = pin a sandbox provider (CodeSandbox for preview sandboxes); none = force text-only review")
+        default="auto", description="auto = follow runtime_mode; vercel/box = pin a sandbox provider for screenshot capture; codesandbox = text-only review (no capture path yet); none = force text-only review")
     preview_url: str = Field(
         default="http://localhost:5173", max_length=500,
         description="Base URL of the running preview (dev server) inside the sandbox")

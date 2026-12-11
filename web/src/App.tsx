@@ -575,7 +575,7 @@ function Shell({ me }: { me: Me }) {
         </header>
 
         <main className="min-w-0 flex-1">
-          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage /> : active.page()}</div>
+          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
         </main>
       </div>
 

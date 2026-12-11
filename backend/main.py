@@ -306,6 +306,19 @@ class AgentConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _valid_target_repos(self):
+        for target in self.target_repos:
+            value = str(target or "").strip()
+            if value == "*":
+                continue
+            if not _REPO_RE.fullmatch(value):
+                raise ValueError("target_repos entries must be 'owner/name' or '*'")
+            owner, name = value.split("/", 1)
+            if owner in (".", "..") or name in (".", ".."):
+                raise ValueError("target_repos entries must be 'owner/name' or '*'")
+        return self
+
+    @model_validator(mode="after")
     def _valid_tools(self):
         bad = [t for t in self.tools if not _TOOL_RE.fullmatch(t)]
         if bad:
@@ -407,6 +420,39 @@ def _visible_agents_sync(ctx: tenancy.TenantContext) -> list[dict[str, Any]]:
     return tenancy.visible_agents(ctx, [_agent_v2(c) for c in configs])
 
 
+_REPO_PATH_RE = re.compile(r"^/repos/([^/]+)/([^/]+)(?:/|$)")
+_ORG_PATH_RE = re.compile(r"^/orgs/([^/]+)(?:/|$)")
+
+
+def _tenant_path_allowed(ctx: tenancy.TenantContext, path: str, query: Any = None) -> bool:
+    """Resource-scope check for restricted tenants (sync; run via to_thread).
+
+    Covers every proxied repo/org-scoped route centrally — memory, config,
+    wiki, activity, pulls, findings — plus the analytics ``?repo=`` filter:
+    a restricted tenant may only touch repositories explicitly enabled on its
+    own agents, and org memory only for GitHub orgs that own enabled repos.
+    """
+    if not _tenant_restricted(ctx):
+        return True
+    agents = _visible_agents_sync(ctx)
+    match = _REPO_PATH_RE.match(path or "")
+    if match:
+        repo = f"{match.group(1)}/{match.group(2)}"
+        return dm.valid_repo(repo) and tenancy.repo_allowed(ctx, repo, agents)
+    org_match = _ORG_PATH_RE.match(path or "")
+    if org_match:
+        org = org_match.group(1).strip().lower()
+        if org == ctx.tenant_id.lower():
+            return True
+        owners = {r.split("/", 1)[0] for r in tenancy.tenant_repo_union(agents)}
+        return org in owners
+    if (path or "") == "/analytics" and query is not None:
+        repo_q = str(query.get("repo") or "").strip()
+        if repo_q:
+            return dm.valid_repo(repo_q) and tenancy.repo_allowed(ctx, repo_q, agents)
+    return True
+
+
 @app.middleware("http")
 async def tenancy_guard(request: Request, call_next):
     """Defense-in-depth multi-tenancy enforcement for dashboard-proxied calls.
@@ -428,6 +474,19 @@ async def tenancy_guard(request: Request, call_next):
             {"detail": f"role {ctx.role} may not perform this action"},
             status_code=403,
         )
+    if _tenant_restricted(ctx):
+        try:
+            allowed = await asyncio.to_thread(
+                _tenant_path_allowed, ctx, request.url.path, request.query_params
+            )
+        except Exception as exc:  # a broken store must fail closed for scoped paths
+            log.warning("tenancy path-scope check failed (%s)", type(exc).__name__)
+            allowed = _REPO_PATH_RE.match(request.url.path) is None and _ORG_PATH_RE.match(request.url.path) is None
+        if not allowed:
+            return JSONResponse(
+                {"detail": "repository or organization is not enabled for your tenant"},
+                status_code=403,
+            )
     try:
         await asyncio.to_thread(tenancy.ensure_tenant, ctx.tenant_id)
         if ctx.user_id:
@@ -1923,6 +1982,31 @@ async def _dispatch_agents(agents: list[dict[str, Any]], pr: dict[str, Any], ext
 # ---------------------------------------------------------------------------
 
 
+def _validate_restricted_targets(ctx: tenancy.TenantContext, targets: Any) -> None:
+    """Restricted tenants may only bind explicit, App-installed repositories.
+
+    Repo access derives from agent ``target_repos``, so the write path is the
+    trust boundary: no ``"*"``/empty wildcards, and in GitHub App mode each
+    repo must have a server-side installation record (populated from GitHub
+    webhooks/listings — a fact the tenant cannot forge via this API).
+    """
+    if not _tenant_restricted(ctx):
+        return
+    cleaned = [str(t or "").strip() for t in (targets or []) if str(t or "").strip()]
+    if not cleaned or "*" in cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail="restricted tenants must list explicit repositories (no empty list or '*')",
+        )
+    if github_app.auth_mode() == "app":
+        missing = [t for t in cleaned if not github_app.cached_installation(t)]
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail="install the GitHub App on these repositories first: " + ", ".join(missing),
+            )
+
+
 @app.post("/agents")
 def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
     _require_auth(request)
@@ -1930,6 +2014,7 @@ def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
     ctx = _tenant_ctx(request)
     if not ctx.legacy:
         data["tenant_id"] = ctx.tenant_id  # server-stamped: clients cannot spoof another tenant
+    _validate_restricted_targets(ctx, data.get("target_repos"))
     # Atomic create-if-absent (nx) so concurrent creates never overwrite.
     if data["id"]:
         if not store.rset_json(f"agent:{data['id']}", data, nx=True):
@@ -1984,6 +2069,7 @@ def update_agent(agent_id: str, agent: AgentConfig, request: Request) -> dict[st
     for key in AGENT_V2_DEFAULTS:
         if key not in agent.model_fields_set and key in existing:
             data[key] = existing[key]
+    _validate_restricted_targets(ctx, data.get("target_repos"))
     data["id"] = agent_id  # URL id wins
     store.rset_json(f"agent:{agent_id}", data)
     return data
@@ -3217,6 +3303,12 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
         r for r in records
         if str(r.get("repo") or "").lower() == repo.lower() and int(r.get("pr_number") or 0) == pr_num
     ]
+    # Same visibility rule as /runs/{run_id}: repo access alone must not leak
+    # another tenant's walkthrough/design run for a shared repository.
+    _detail_ctx = _tenant_ctx(request)
+    if _tenant_restricted(_detail_ctx):
+        _visible = _visible_agents_sync(_detail_ctx)
+        pr_runs = [r for r in pr_runs if _run_visible(_detail_ctx, r, _visible)]
     pr_runs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
     for rec in pr_runs:
         if walkthrough is None and isinstance(rec.get("walkthrough"), dict):
@@ -3411,9 +3503,17 @@ async def trigger_manual_pr_review(
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
+    # Resolve the agent through the requesting tenant's visible agents only:
+    # a global first-match could belong to another tenant and would overwrite
+    # the queued record's tenant stamp when the review executes.
+    _ctx = _tenant_ctx(request)
+    _cfg = await _find_repo_agent(repo)
+    if _tenant_restricted(_ctx) and (
+        _cfg is None or tenancy.agent_tenant(_cfg) != _ctx.tenant_id
+    ):
+        _cfg = _agent_v2({"id": "manual", "name": "PR Agent", "tenant_id": _ctx.tenant_id, "runtime_mode": "review_only"})
     if body.queued:
         run_id = _new_id("rev-")
-        _ctx = _tenant_ctx(request)
         record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
             "tenant_id": "default" if _ctx.legacy else _ctx.tenant_id,
@@ -3422,7 +3522,7 @@ async def trigger_manual_pr_review(
         if durable.enabled():
             # Same crash-safe delivery as webhook runs: a restart or deploy mid-review resumes instead of
             # leaving the run queued until the reaper fails it.
-            cfg = dict(await _find_repo_agent(repo) or _agent_v2({"id": "manual", "name": "PR Agent"}))
+            cfg = dict(_cfg or _agent_v2({"id": "manual", "name": "PR Agent"}))
             cfg["runtime_mode"] = "review_only"  # a UI review is never routed to a billed sandbox
             record["agent_id"] = cfg.get("id") or "manual"
             await store.arset_json(f"run:{run_id}", record)
@@ -3430,9 +3530,15 @@ async def trigger_manual_pr_review(
             accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
             return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
         await store.arset_json(f"run:{run_id}", record)
-        tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
+        _review_kwargs: dict[str, Any] = {"force_full": body.force_full, "run_id": run_id}
+        if _cfg is not None:
+            _review_kwargs["agent_cfg"] = _cfg
+        tasks.add_task(_run_manual_review_for_pr, repo, pr_num, **_review_kwargs)
         return {"run_id": run_id, "status": "queued"}
-    return await _run_manual_review_for_pr(repo, pr_num, force_full=body.force_full)
+    _sync_kwargs: dict[str, Any] = {"force_full": body.force_full}
+    if _cfg is not None:
+        _sync_kwargs["agent_cfg"] = _cfg
+    return await _run_manual_review_for_pr(repo, pr_num, **_sync_kwargs)
 
 
 @app.get("/repos/{owner}/{name}/config")
@@ -3534,8 +3640,21 @@ def get_analytics(
         raise HTTPException(status_code=400, detail="invalid repository name")
     repo_low = clean_repo.lower() if clean_repo else None
 
+    # Restricted tenants only ever see their enabled repositories' data.
+    _actx = _tenant_ctx(request)
+    _restricted = _tenant_restricted(_actx)
+    _visible_agents: list[dict[str, Any]] = []
+    _allowed_repos: set[str] = set()
+    if _restricted:
+        _visible_agents = _visible_agents_sync(_actx)
+        _allowed_repos = tenancy.tenant_repo_union(_visible_agents)
+        if clean_repo and repo_low not in _allowed_repos:
+            raise HTTPException(status_code=403, detail="repository is not enabled for your organization")
+
     # 1. PR Inbox & Readiness metrics
     all_prs = merge_mod.list_inbox_prs(repo=clean_repo, state="all")
+    if _restricted and not clean_repo:
+        all_prs = [pr for pr in all_prs if str(pr.get("repo") or "").lower() in _allowed_repos]
     bands = {"ready": 0, "ready_with_nits": 0, "needs_work": 0, "blocked": 0}
     open_prs = 0
     merged_prs = 0
@@ -3558,6 +3677,8 @@ def get_analytics(
     # 2. Findings quality breakdown
     finding_prefix = f"finding:{repo_low}:*" if repo_low else "finding:*"
     f_keys = store.rkeys(finding_prefix)
+    if _restricted and not clean_repo:
+        f_keys = [k for k in f_keys if k[len("finding:"):].split(":", 1)[0].lower() in _allowed_repos]
     by_severity = {"critical": 0, "major": 0, "minor": 0, "nit": 0}
     by_category: dict[str, int] = {}
     by_state = {"open": 0, "resolved": 0, "dismissed": 0, "outdated": 0}
@@ -3586,6 +3707,11 @@ def get_analytics(
     # 3. Repo memory metrics
     mem_prefix = f"mem:{repo_low}:*" if repo_low else "mem:*"
     m_keys = store.rkeys(mem_prefix)
+    if _restricted and not clean_repo:
+        m_keys = [
+            k for k in m_keys
+            if (k.split(":", 2)[1].lower() if len(k.split(":", 2)) >= 2 else "") in _allowed_repos
+        ]
     mem_status = {"active": 0, "pending": 0, "archived": 0}
     mem_kind = {"learning": 0, "dismissed_pattern": 0, "repo_fact": 0, "incident": 0}
     top_learnings: list[dict[str, Any]] = []
@@ -3618,6 +3744,8 @@ def get_analytics(
         if not isinstance(rec, dict):
             continue
         if repo_low and str(rec.get("repo") or "").lower() != repo_low:
+            continue
+        if _restricted and not _run_visible(_actx, rec, _visible_agents):
             continue
         run_counts["total"] += 1
         rst = str(rec.get("status") or "").lower()

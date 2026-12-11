@@ -21,21 +21,20 @@ Researched CodeSandbox API surface (2026-12, docs/sdk + docs/importing):
 There is **no documented plain-REST exec endpoint** on
 ``codesandbox.io/api/v1``: command execution is SDK-only (over CodeSandbox's
 internal Pitcher transport), so this provider never fabricates an exec call.
-It best-effort creates a preview sandbox from the PR's git repo/ref via the
-define endpoint (sending the SDK-style git-source shape), records
-``sandbox_url`` when one comes back, best-effort DELETEs the sandbox, then
-falls through to the review-only logic attributed to ``codesandbox`` with
-``cpu_seconds=0.0`` (preview creation is not billed as review CPU) and
-status ``completed_fallback`` when the review completed. It never raises
-and never logs the token.
+Git import is likewise SDK-only: the REST define endpoint takes a ``files``
+map, not a git source, so posting a git-source payload there would either be
+rejected or create a sandbox that does not contain the PR — this provider
+therefore does **not** call define and never reports a preview URL. It
+validates the repo/ref, logs that preview creation is skipped, and falls
+through to the review-only logic attributed to ``codesandbox`` with
+``cpu_seconds=0.0`` and status ``completed_fallback`` when the review
+completed. It never raises and never logs the token.
 """
 from __future__ import annotations
 
 import logging
 import os
 from typing import Any
-
-import httpx
 
 from .safety import safe_git_ref, safe_repo
 
@@ -83,36 +82,6 @@ def _build_create_payload(repo: object, sha: object, team_id: str | None = None)
     return payload
 
 
-def _sandbox_id(data: Any) -> str:
-    if not isinstance(data, dict):
-        return ""
-    for key in ("sandbox_id", "sandboxId", "id"):
-        value = data.get(key)
-        if value:
-            return str(value)
-    nested = data.get("sandbox")
-    if isinstance(nested, dict):
-        return _sandbox_id(nested)
-    return ""
-
-
-def _sandbox_url(data: Any) -> str:
-    """Extract a sandbox editor URL defensively; ``""`` when none is present."""
-    if not isinstance(data, dict):
-        return ""
-    for key in ("sandboxUrl", "sandbox_url", "url", "editorUrl", "editor_url"):
-        value = data.get(key)
-        if isinstance(value, str) and value.strip().startswith(("http://", "https://")):
-            return value.strip()
-    nested = data.get("sandbox")
-    if isinstance(nested, dict):
-        nested_url = _sandbox_url(nested)
-        if nested_url:
-            return nested_url
-    sandbox_id = _sandbox_id(data)
-    return f"https://codesandbox.io/s/{sandbox_id}" if sandbox_id else ""
-
-
 class CodeSandboxProvider:
     provider_name = "codesandbox"
 
@@ -123,67 +92,33 @@ class CodeSandboxProvider:
             logs.append("codesandbox: CODESANDBOX_API_TOKEN missing — review fallback.")
             return await self._review_fallback(agent_config, pr_context, logs)
 
-        sandbox_url = ""
         try:
-            # Validate/build first so bad webhook input never reaches the API.
-            payload = _build_create_payload(
+            # Validate/build first so bad webhook input is rejected before
+            # anything else — the payload is validation-only (see docstring).
+            _build_create_payload(
                 pr_context.get("repo", ""), pr_context.get("sha", ""), codesandbox_team_id()
             )
-            sandbox_url = await self._create_preview(token, payload, logs)
         except Exception as exc:
-            logs.append(f"codesandbox: API error ({type(exc).__name__}) — review fallback.")
-            return await self._review_fallback(agent_config, pr_context, logs, sandbox_url=sandbox_url)
+            logs.append(f"codesandbox: invalid repo/ref ({type(exc).__name__}) — review fallback.")
+            return await self._review_fallback(agent_config, pr_context, logs)
 
         logs.append(
-            "codesandbox: CodeSandbox REST API has no documented remote-exec "
-            "endpoint (SDK-only commands.run) — review fallback for the actual review."
+            "codesandbox: preview creation skipped — the CodeSandbox define API "
+            "is files-based and cannot import this repo at a commit (git import "
+            "and exec are SDK-only), so no preview sandbox was created. "
+            "Review fallback for the actual review."
         )
-        return await self._review_fallback(agent_config, pr_context, logs, sandbox_url=sandbox_url)
-
-    async def _create_preview(self, token: str, payload: dict, logs: list[str]) -> str:
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        api_base = codesandbox_api_base()
-        sandbox_id = ""
-        sandbox_url = ""
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{api_base}/sandboxes/define?json=1", headers=headers, json=payload
-            )
-            if resp.status_code not in (200, 201, 202):
-                logs.append(f"codesandbox: create failed HTTP {resp.status_code}.")
-                raise RuntimeError(f"sandbox create HTTP {resp.status_code}")
-            data = resp.json() if resp.content else {}
-            sandbox_id = _sandbox_id(data)
-            sandbox_url = _sandbox_url(data)
-            logs.append(
-                f"codesandbox: preview sandbox created id={sandbox_id[:12] or '?'}"
-                + (f" url={sandbox_url}" if sandbox_url else "")
-                + "."
-            )
-            # Best-effort teardown: no REST delete is documented for the
-            # define API (the SDK exposes sandboxes.delete), so failures
-            # here are logged and swallowed rather than trusted.
-            if sandbox_id:
-                await self._try_teardown(client, api_base, sandbox_id, headers, logs)
-        return sandbox_url
-
-    async def _try_teardown(self, client: Any, api_base: str, sandbox_id: str,
-                            headers: dict, logs: list[str]) -> None:
-        try:
-            r = await client.delete(f"{api_base}/sandboxes/{sandbox_id}", headers=headers)
-            logs.append(f"codesandbox: teardown HTTP {r.status_code}.")
-        except Exception as exc:
-            logs.append(f"codesandbox: teardown error ({type(exc).__name__}).")
+        return await self._review_fallback(agent_config, pr_context, logs)
 
     async def _review_fallback(self, agent_config: dict, pr_context: dict,
-                               logs: list[str], *, sandbox_url: str = "") -> dict:
+                               logs: list[str]) -> dict:
         try:
             from .providers_review import ReviewOnlyProvider
 
             review = ReviewOnlyProvider()
             result = await review.run(agent_config, pr_context)
         except Exception as exc:
-            result = {
+            return {
                 "provider": "codesandbox",
                 "status": "failed",
                 "logs": logs + [f"codesandbox: review fallback error ({type(exc).__name__})."],
@@ -191,15 +126,10 @@ class CodeSandboxProvider:
                 "cpu_seconds": 0.0,
                 "pr_comment_posted": False,
             }
-            if sandbox_url:
-                result["sandbox_url"] = sandbox_url
-            return result
         result["provider"] = "codesandbox"
-        # Preview creation is not review execution: never bill quota here.
+        # No sandbox execution happened: never bill quota here.
         result["cpu_seconds"] = 0.0
         result["logs"] = logs + result.get("logs", [])
         if result.get("status") == "completed":
             result["status"] = "completed_fallback"
-        if sandbox_url:
-            result["sandbox_url"] = sandbox_url
         return result

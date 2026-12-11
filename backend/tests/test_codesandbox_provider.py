@@ -1,11 +1,11 @@
-"""CodeSandbox provider: fallback without token/REST exec, payload + URL helpers."""
+"""CodeSandbox provider: no REST exec/preview-import; honest review fallback."""
 import asyncio
 
 import pytest
 
 import sandboxes.providers_codesandbox as csb
 import sandboxes.providers_review as review_mod
-from sandboxes.providers_codesandbox import CodeSandboxProvider, _build_create_payload, _sandbox_url
+from sandboxes.providers_codesandbox import CodeSandboxProvider, _build_create_payload
 from sandboxes.safety import UnsafeSandboxInput
 
 AGENT = {"id": "reviewer", "name": "Reviewer"}
@@ -70,17 +70,6 @@ def test_build_create_payload_rejects_unsafe_input(repo, sha):
         _build_create_payload(repo, sha, None)
 
 
-def test_sandbox_url_extraction():
-    assert _sandbox_url({"sandbox_id": "abc123"}) == "https://codesandbox.io/s/abc123"
-    assert _sandbox_url({"sandboxId": "xyz", "sandboxUrl": "https://codesandbox.io/s/xyz?x=1"}) \
-        == "https://codesandbox.io/s/xyz?x=1"
-    assert _sandbox_url({"id": "m1", "url": "https://example.com/s/m1"}) == "https://example.com/s/m1"
-    assert _sandbox_url({"sandbox": {"id": "nested1"}}) == "https://codesandbox.io/s/nested1"
-    assert _sandbox_url({}) == ""
-    assert _sandbox_url(None) == ""
-    assert _sandbox_url("nope") == ""
-
-
 class _Resp:
     def __init__(self, status, data=None):
         self.status_code = status
@@ -122,34 +111,21 @@ _FakeClient.fail = False
 def fake_httpx(monkeypatch):
     _FakeClient.calls = []
     _FakeClient.fail = False
-    monkeypatch.setattr(csb.httpx, "AsyncClient", _FakeClient)
     monkeypatch.setenv("CODESANDBOX_API_TOKEN", "sekret-token-123")
     return _FakeClient
 
 
-def test_create_failure_falls_back(fake_review, fake_httpx):
-    fake_httpx.fail = True
+def test_preview_skipped_no_api_call_then_review_fallback(fake_review, fake_httpx):
     result = asyncio.run(CodeSandboxProvider().run(AGENT, CTX))
     assert result["provider"] == "codesandbox"
-    assert result["cpu_seconds"] == 0.0
     assert result["status"] == "completed_fallback"
+    assert result["cpu_seconds"] == 0.0
+    # The files-based define API cannot import the repo, so no preview is
+    # created and no URL is reported.
     assert "sandbox_url" not in result
-    assert fake_httpx.calls[0][0] == "POST"
+    assert fake_httpx.calls == []
+    assert any("preview creation skipped" in line for line in result["logs"])
     assert "sekret-token-123" not in " ".join(result["logs"])
-
-
-def test_create_success_returns_sandbox_url_then_review_fallback(fake_review, fake_httpx):
-    result = asyncio.run(CodeSandboxProvider().run(AGENT, CTX))
-    assert result["provider"] == "codesandbox"
-    assert result["status"] == "completed_fallback"
-    assert result["cpu_seconds"] == 0.0
-    assert result["sandbox_url"] == "https://codesandbox.io/s/csb1234567890"
-    methods = [c[0] for c in fake_httpx.calls]
-    assert methods == ["POST", "DELETE"]  # create, then best-effort teardown
-    assert "/sandboxes/define?json=1" in fake_httpx.calls[0][1]
-    assert fake_httpx.calls[0][2]["Authorization"] == "Bearer sekret-token-123"
-    assert "sekret-token-123" not in " ".join(result["logs"])
-    assert any("no documented remote-exec" in line for line in result["logs"])
 
 
 def test_invalid_repo_never_calls_api(fake_review, fake_httpx):

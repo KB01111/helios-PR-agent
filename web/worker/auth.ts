@@ -107,10 +107,13 @@ export function roleFromClaims(claims: JWTPayload, orgId: string | null): Role {
     (v): v is string => typeof v === "string" && v.trim() !== "",
   );
   if (!raw) return "member";
-  const v = raw.toLowerCase();
-  if (v.includes("admin")) return "admin";
-  if (v.includes("viewer") || v.includes("guest")) return "viewer";
-  return "member";
+  // Exact matching only (mirrors backend normalize_role): substring tests
+  // would promote custom roles like org:billing_admin / org:non_admin to
+  // admin. Unknown custom roles fail closed to viewer.
+  const v = raw.trim().toLowerCase().replace(/^org:/, "");
+  if (v === "admin") return "admin";
+  if (v === "member") return "member";
+  return "viewer";
 }
 
 export function isAllowed(env: AuthEnv, userId: string, orgId: string | null): boolean {

@@ -158,13 +158,19 @@ def _clean_value(key: str, raw: str) -> str:
         if value not in {"auto", "vercel", "box", "codesandbox", "review_only"}:
             raise SettingsError("SANDBOX_DEFAULT_PROVIDER must be one of: auto, vercel, box, codesandbox, review_only")
     elif key == "CODESANDBOX_API_BASE":
-        parsed = urlparse(value)
-        is_localhost_http = parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        try:
+            parsed = urlparse(value)
+            _hostname = parsed.hostname
+            _username = parsed.username
+            _password = parsed.password
+        except ValueError:
+            raise SettingsError("CODESANDBOX_API_BASE must be an https:// URL without credentials (http://localhost allowed for tests)")
+        is_localhost_http = parsed.scheme == "http" and _hostname in {"localhost", "127.0.0.1", "::1"}
         if (
             (parsed.scheme != "https" and not is_localhost_http)
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
+            or not _hostname
+            or _username
+            or _password
             or parsed.query
             or parsed.fragment
         ):

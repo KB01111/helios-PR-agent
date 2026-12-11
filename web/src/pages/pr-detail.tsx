@@ -33,10 +33,11 @@ import {
   cn,
   relTime,
   useAction,
+  useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Finding, type FixRun, type PrDetail as PrDetailData, type Walkthrough } from "@/lib/api";
 import { navigate, useLocation } from "@/lib/router";
-import { useReviewSettled } from "@/lib/review-tracker";
+import { trackReviewRun, useReviewSettled } from "@/lib/review-tracker";
 import { AiFixDialog, BAND } from "./inbox";
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
@@ -93,6 +94,7 @@ export default function PrDetailPage() {
   const { path } = useLocation();
   const api = useApi();
   const { busy, run } = useAction();
+  const toast = useToast();
   const parsed = useMemo(() => parsePath(path), [path]);
   const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
   const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);
@@ -154,7 +156,7 @@ export default function PrDetailPage() {
   const resolvedCount = findings.filter((f) => f.state === "resolved").length;
   const dismissedCount = findings.filter((f) => f.state === "dismissed").length;
   const shownFindings = findings.filter((f) => (findingFilter === "all" ? true : f.state === findingFilter));
-  const fixes: FixRun[] = detail.fixes?.length ? detail.fixes : (fixesQ.data?.items ?? []);
+  const fixes: FixRun[] = fixesQ.data?.items?.length ? fixesQ.data.items : (detail.fixes ?? []);
   const wt = detail.walkthrough ?? null;
   const walkDiagram = typeof wt?.diagram === "string" && wt.diagram.trim() ? wt.diagram : typeof wt?.sequence_diagram === "string" && wt.sequence_diagram.trim() ? wt.sequence_diagram : null;
   const effort = effortBadge(wt);
@@ -169,6 +171,19 @@ export default function PrDetailPage() {
   const reloadDetail = async () => {
     await q.reload();
     void fixesQ.reload();
+  };
+
+  const startReview = async (forceFull: boolean) => {
+    const out = await run(
+      forceFull ? "full" : "review",
+      () => api.review(repo, prNumber, forceFull),
+      forceFull ? "Full re-review queued" : "Review queued",
+    );
+    if (!out) return;
+    if (out.run_id) {
+      trackReviewRun(api, out.run_id, `${repo}#${prNumber}`, toast, () => void reloadDetail(), forceFull);
+    }
+    void reloadDetail();
   };
 
   return (
@@ -203,10 +218,10 @@ export default function PrDetailPage() {
           }
           actions={
             <>
-              <Button variant="outline" size="sm" busy={busy === "review"} onClick={async () => (await run("review", () => api.review(repo, prNumber, false), "Review queued")) && void reloadDetail()}>
+              <Button variant="outline" size="sm" busy={busy === "review"} onClick={() => void startReview(false)}>
                 <Sparkle /> Run review
               </Button>
-              <Button variant="ghost" size="sm" busy={busy === "full"} onClick={async () => (await run("full", () => api.review(repo, prNumber, true), "Full re-review queued")) && void reloadDetail()}>
+              <Button variant="ghost" size="sm" busy={busy === "full"} onClick={() => void startReview(true)}>
                 Full re-review
               </Button>
               {pr?.url && (
@@ -313,7 +328,7 @@ export default function PrDetailPage() {
             ))}
           </div>
         ) : (
-          <Empty title="No walkthrough yet — run a review" icon={<Sparkle className="size-5" />} action={<Button busy={busy === "review"} onClick={async () => (await run("review", () => api.review(repo, prNumber, false), "Review queued")) && void reloadDetail()}><Sparkle /> Run review</Button>}>
+          <Empty title="No walkthrough yet — run a review" icon={<Sparkle className="size-5" />} action={<Button busy={busy === "review"} onClick={() => void startReview(false)}><Sparkle /> Run review</Button>}>
             The walkthrough summary, effort estimate and per-file changes will appear here after the review finishes.
           </Empty>
         )}
@@ -496,9 +511,10 @@ export default function PrDetailPage() {
           pending={fixPending}
           onPendingChange={setFixPending}
           onClose={() => setFixTarget(null)}
-          onResult={async (out) => {
-            await fixesQ.reload();
-            if (out.status === "completed") await q.reload();
+          onResult={async () => {
+            // Every fix attempt is persisted (preview/failed/no-change too):
+            // refresh both the detail payload and the fix history.
+            await reloadDetail();
           }}
         />
       )}

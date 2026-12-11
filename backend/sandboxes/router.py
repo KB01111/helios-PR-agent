@@ -130,7 +130,11 @@ class SandboxRouter:
         elif choice == "box":
             desired = "upstash_box"
         elif choice == "codesandbox":
-            desired = "codesandbox"
+            # The design capture path supports vercel/box sandboxes only;
+            # CodeSandbox has no screenshot-capture runtime here (its REST
+            # API cannot import/exec), so degrade honestly to text review.
+            desired = "review_only"
+            logs.append("router: design sandbox=codesandbox has no capture path; text-only design review.")
         else:
             desired = MODE_TO_PROVIDER.get(mode, "review_only")
         provider = desired if settings.screenshots else "review_only"
@@ -237,7 +241,10 @@ class SandboxRouter:
         # there, so the later slot de-duplicates); when the preference is
         # unset/auto the historical branch below runs unchanged.
         provider = requested
-        if requested == "vercel_sandbox" and preference in ("codesandbox", "vercel_sandbox", "upstash_box"):
+        if requested == "vercel_sandbox" and preference == "review_only":
+            provider = "review_only"
+            logs.append("router: SANDBOX_DEFAULT_PROVIDER=review_only -> ephemeral runs stay review-only (0 CPU).")
+        elif requested == "vercel_sandbox" and preference in ("codesandbox", "vercel_sandbox", "upstash_box"):
             usage_by_provider = {
                 "upstash_box": box_usage,
                 "vercel_sandbox": vercel_usage,

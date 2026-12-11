@@ -76,19 +76,25 @@ def sanitize_tenant_id(raw: Any) -> str:
 
 
 def normalize_role(raw: Any) -> Role:
-    """Map a free-form role string to ``admin``/``member``/``viewer``.
+    """Map a role string to ``admin``/``member``/``viewer`` by exact match.
 
-    Contains ``admin`` -> admin; contains ``viewer``/``guest``/``read`` ->
-    viewer; anything else (including empty) -> member.
+    The ``org:`` prefix is stripped, then only exact ``admin``/``member`` map
+    to those roles; explicit viewer names (``viewer``, ``guest``, ``read_only``,
+    ``readonly``, ``read``) and every unknown custom role fail closed to
+    ``viewer``. Substring matching is deliberately avoided: ``org:billing_admin``
+    or ``org:non_admin`` must not become admin. Empty/missing stays ``member``
+    (the Worker assigns it only when an org session carries no role claim).
     """
     text = str(raw or "").strip().lower()
     if not text:
         return "member"
-    if "admin" in text:
+    if text.startswith("org:"):
+        text = text[4:]
+    if text == "admin":
         return "admin"
-    if "viewer" in text or "guest" in text or "read" in text:
-        return "viewer"
-    return "member"
+    if text == "member":
+        return "member"
+    return "viewer"
 
 
 @dataclass
@@ -337,26 +343,24 @@ def owns_agent(ctx: TenantContext, cfg: Any) -> bool:
     return agent_tenant(cfg) == ctx.tenant_id
 
 
-def tenant_repo_union(agents_for_tenant: Iterable[Any]) -> set[str] | None:
-    """Union of ``target_repos`` (lowercased) across ``agents_for_tenant``.
+def tenant_repo_union(agents_for_tenant: Iterable[Any]) -> set[str]:
+    """Explicit ``target_repos`` (lowercased) across ``agents_for_tenant``.
 
-    ``None`` means unrestricted: some agent covers every repo (targets ``"*"``
-    or has an empty target list, which matches all repos). An **empty set**
-    means deny-all: the tenant has no agents yet, so it has enabled nothing.
+    Fail-closed access derivation for restricted tenants: only explicit
+    repository names grant access. ``"*"`` and empty target lists contribute
+    nothing (they mean match-all for *webhook routing* in legacy mode, but must
+    never widen a restricted tenant's read scope), and no agents means deny-all.
     """
-    agents = [cfg for cfg in (agents_for_tenant or []) if isinstance(cfg, dict)]
-    if not agents:
-        return set()
     union: set[str] = set()
-    for cfg in agents:
-        targets = [
-            repo.strip().lower()
-            for repo in (cfg.get("target_repos") or [])
-            if isinstance(repo, str) and repo.strip()
-        ]
-        if not targets or "*" in targets:
-            return None
-        union.update(targets)
+    for cfg in agents_for_tenant or []:
+        if not isinstance(cfg, dict):
+            continue
+        for repo in cfg.get("target_repos") or []:
+            if not isinstance(repo, str):
+                continue
+            clean = repo.strip().lower()
+            if clean and clean != "*":
+                union.add(clean)
     return union
 
 
@@ -364,7 +368,4 @@ def repo_allowed(ctx: TenantContext, repo: Any, agents: Iterable[Any]) -> bool:
     """Whether ``ctx`` may act on ``repo`` given its visible ``agents``."""
     if getattr(ctx, "legacy", False) or getattr(ctx, "tenant_id", DEFAULT_TENANT) == DEFAULT_TENANT:
         return True
-    union = tenant_repo_union(agents)
-    if union is None:
-        return True
-    return str(repo or "").strip().lower() in union
+    return str(repo or "").strip().lower() in tenant_repo_union(agents)
