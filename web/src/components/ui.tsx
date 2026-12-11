@@ -1,6 +1,6 @@
 // Design system UI primitives styled with Tailwind v4 semantic tokens.
 import { clsx, type ClassValue } from "clsx";
-import { Check, CheckCircle, CircleNotch, Copy, Sparkle, WarningCircle, X } from "@phosphor-icons/react";
+import { Check, CheckCircle, CircleNotch, Copy, WarningCircle, X } from "@phosphor-icons/react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { twMerge } from "tailwind-merge";
 
@@ -9,13 +9,13 @@ export const cn = (...c: ClassValue[]) => twMerge(clsx(c));
 export type BtnVariant = "primary" | "secondary" | "outline" | "ghost" | "destructive" | "subtle";
 const BTN: Record<BtnVariant, string> = {
   primary:
-    "bg-primary text-primary-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.22),0_1px_2px_0_rgba(0,0,0,0.16)] hover:bg-primary/92 active:scale-[0.99]",
+    "bg-primary text-primary-foreground hover:bg-primary/90",
   secondary: "bg-secondary text-secondary-foreground border border-border/60 hover:bg-secondary/80",
   outline: "border border-border bg-card text-foreground shadow-2xs hover:bg-accent hover:text-accent-foreground hover:border-border/90",
   ghost: "text-foreground/85 hover:bg-accent hover:text-accent-foreground",
   subtle: "bg-primary/10 text-primary-ink border border-primary/20 hover:bg-primary/16",
   destructive:
-    "bg-destructive text-white shadow-[inset_0_1px_0_0_rgba(255,255,255,0.18),0_1px_2px_0_rgba(0,0,0,0.18)] hover:bg-destructive/92 active:scale-[0.99]",
+    "bg-destructive text-white hover:bg-destructive/90",
 };
 
 /** Button styling shared by <Button> and button-styled anchors (single interactive element). */
@@ -288,7 +288,6 @@ export function FeaturePreviewBadge({
         className,
       )}
     >
-      <Sparkle className="size-2.5 shrink-0" />
       {label}
     </span>
   );
@@ -787,7 +786,7 @@ export function Dialog({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-[3px] sm:p-10"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 sm:p-10"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
