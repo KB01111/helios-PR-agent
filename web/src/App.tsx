@@ -13,7 +13,6 @@ import {
   Moon,
   PlayCircle,
   Robot,
-  ShieldCheck,
   ShieldWarning,
   Sparkle,
   SquaresFour,
@@ -28,14 +27,11 @@ import {
   Badge,
   Button,
   Card,
-  CodeChip,
   CopyButton,
   ErrorBox,
   FeaturePreviewBadge,
-  ScoreRing,
   Select,
   Spinner,
-  StatusPill,
   cn,
 } from "./components/ui";
 import { getSelectedBackend, selectBackend, useApi, useQuery, type BackendId, type Me } from "./lib/api";
@@ -97,7 +93,7 @@ function BrandMark({ size = "sm" }: { size?: "sm" | "lg" }) {
   return (
     <div
       className={cn(
-        "relative flex shrink-0 items-center justify-center bg-primary text-primary-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.28),0_2px_8px_-2px_color-mix(in_oklch,var(--primary)_55%,transparent)]",
+        "relative flex shrink-0 items-center justify-center bg-primary text-primary-foreground",
         dim,
       )}
       aria-hidden="true"
@@ -120,7 +116,7 @@ function Brand({ large }: { large?: boolean }) {
       <BrandMark size={large ? "lg" : "sm"} />
       <div className="leading-tight">
         <span className={cn("block font-semibold tracking-tight text-foreground", large ? "text-xl" : "text-sm")}>PR Agent</span>
-        <span className="block text-[11px] text-muted-foreground">{large ? "Code Review & Repo Intelligence" : "Control plane"}</span>
+        {!large && <span className="block text-[11px] text-muted-foreground">Control plane</span>}
       </div>
     </div>
   );
@@ -130,17 +126,14 @@ function SignedOutLanding() {
   const [theme, setTheme] = useTheme();
   const pillars = [
     {
-      icon: ShieldCheck,
       title: "Automated Reviews",
       description: "Line-level diffs, static security scanning, and configurable merge readiness gates on every commit.",
     },
     {
-      icon: BookOpen,
       title: "AI Repo Wiki",
       description: "Architecture docs, module guides, and system diagrams automatically kept in sync with merged PRs.",
     },
     {
-      icon: Brain,
       title: "Adaptive Memory",
       description: "Persistent team rules, path-scoped learnings, and dismissed-pattern suppression across repositories.",
     },
@@ -148,7 +141,7 @@ function SignedOutLanding() {
 
   return (
     <div className="relative grid min-h-full bg-background lg:grid-cols-[1.15fr_0.85fr]">
-      <div className="auth-showcase-glow relative flex flex-col justify-between border-b border-border/80 px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
+      <div className="relative flex flex-col justify-between border-b border-border px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
         <div className="flex items-center justify-between gap-4">
           <Brand large />
           <div className="lg:hidden">
@@ -157,77 +150,45 @@ function SignedOutLanding() {
         </div>
 
         <div className="my-10 max-w-xl">
-          <StatusPill tone="accent" className="mb-4">
-            Autonomous code intelligence
-          </StatusPill>
-          <h1 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl sm:leading-[1.14]">
+          <h1 className="text-3xl font-semibold tracking-tight text-balance text-foreground sm:text-4xl sm:leading-[1.14]">
             Code review intelligence built for high-velocity teams.
           </h1>
           <p className="mt-4 max-w-lg text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
             Catch production bugs before merge, keep repository documentation alive automatically, and compound your team’s review standards over time.
           </p>
 
-          {/* Grounded preview panel illustrating real product artifacts */}
-          <div className="surface-panel mt-7 overflow-hidden rounded-xl border border-border bg-card">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-surface-subtle/60 px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <GitPullRequest className="size-3.5 text-primary" />
-                <span className="font-mono text-xs font-medium text-foreground">acme/payments-api#418</span>
-                <Badge tone="warning">1 major</Badge>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-muted-foreground">Readiness</span>
-                <ScoreRing score={91} size={34} stroke={3} />
-              </div>
+          <div className="mt-8 overflow-hidden rounded-lg border border-border bg-card">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+              <span className="font-mono text-xs font-medium text-foreground">acme/payments-api#418</span>
+              <Badge tone="warning">1 major</Badge>
             </div>
-            <div className="grid gap-3 p-4">
-              <div className="rounded-lg border border-border/70 bg-surface-subtle p-3 font-mono text-xs leading-relaxed">
-                <div className="text-muted-foreground">src/webhooks/stripe.ts:84</div>
-                <div className="mt-1 rounded bg-destructive/10 px-2 py-0.5 text-destructive">
-                  - if (sig !== expectedSig) return c.text(&quot;bad&quot;, 401);
-                </div>
-                <div className="mt-0.5 rounded bg-success/10 px-2 py-0.5 text-success">
-                  + if (!timingSafeEqual(sig, expectedSig)) return c.text(&quot;bad&quot;, 401);
-                </div>
+            <div className="p-4 font-mono text-xs leading-relaxed">
+              <div className="text-muted-foreground">src/webhooks/stripe.ts:84</div>
+              <div className="mt-2 rounded bg-destructive/10 px-2 py-0.5 text-destructive">
+                - if (sig !== expectedSig) return c.text(&quot;bad&quot;, 401);
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-muted-foreground">Matched team rule from Memory + linked Wiki section</span>
-                <div className="flex items-center gap-1.5">
-                  <CodeChip tone="info">wiki/webhooks</CodeChip>
-                  <CodeChip tone="accent">mem:auth-timing</CodeChip>
-                </div>
+              <div className="mt-0.5 rounded bg-success/10 px-2 py-0.5 text-success">
+                + if (!timingSafeEqual(sig, expectedSig)) return c.text(&quot;bad&quot;, 401);
               </div>
             </div>
           </div>
 
-          <div className="mt-7 grid gap-4 sm:grid-cols-3">
-            {pillars.map(({ icon: Icon, title, description }) => (
-              <div key={title} className="grid content-start gap-1.5">
-                <div className="flex items-center gap-2 text-foreground">
-                  <Icon className="size-4 text-primary" />
-                  <span className="text-sm font-semibold tracking-tight">{title}</span>
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">{description}</p>
+          <dl className="mt-8 divide-y divide-border border-y border-border text-sm">
+            {pillars.map(({ title, description }) => (
+              <div key={title} className="grid gap-1 py-3 sm:grid-cols-[10rem_1fr] sm:gap-6">
+                <dt className="font-medium text-foreground">{title}</dt>
+                <dd className="text-muted-foreground">{description}</dd>
               </div>
             ))}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-5 text-xs text-muted-foreground">
-          <span>GitHub App + Webhook control plane</span>
-          <span className="font-mono">Structured reviews · Wiki · Memory</span>
+          </dl>
         </div>
       </div>
 
-      <div className="relative flex flex-col items-center justify-center bg-surface-subtle/40 px-6 py-10 sm:px-10">
+      <div className="relative flex flex-col items-center justify-center bg-background px-6 py-10 sm:px-10">
         <div className="absolute top-6 right-6 hidden lg:block">
           <ThemeToggle theme={theme} setTheme={setTheme} />
         </div>
         <div className="grid w-full max-w-md justify-items-center gap-5">
-          <div className="text-center">
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">Sign in to your control plane</h2>
-            <p className="mt-1 text-xs text-muted-foreground">Access your repositories, review runs, wiki, and adaptive memory.</p>
-          </div>
           <SignIn routing="hash" />
         </div>
       </div>
@@ -400,7 +361,7 @@ function Shell({ me }: { me: Me }) {
   const badgeFor = (key: NavKey): { count: number; tone: string } | null => {
     if (key === "inbox" && blockedPrs > 0) return { count: blockedPrs, tone: "bg-destructive/15 text-destructive ring-1 ring-destructive/25" };
     if (key === "runs" && queuedRuns > 0) return { count: queuedRuns, tone: "bg-warning/15 text-warning ring-1 ring-warning/25" };
-    if (key === "memory" && pendingMem > 0) return { count: pendingMem, tone: "bg-primary/15 text-primary ring-1 ring-primary/25" };
+    if (key === "memory" && pendingMem > 0) return { count: pendingMem, tone: "bg-primary/15 text-primary-ink ring-1 ring-primary/25" };
     return null;
   };
 
@@ -434,7 +395,7 @@ function Shell({ me }: { me: Me }) {
                     )}
                   >
                     {isActive && <span className="absolute top-2 bottom-2 left-0 w-0.5 rounded-full bg-primary" aria-hidden="true" />}
-                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} />
+                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:text-foreground")} />
                     <span className="flex-1 truncate">{label}</span>
                     {pill && <FeaturePreviewBadge label={pill} className="px-1.5 py-0 text-[10px]" />}
                     {b && (
@@ -463,7 +424,6 @@ function Shell({ me }: { me: Me }) {
           title={modelName}
         >
           <span className="relative flex size-2 shrink-0">
-            {healthOk && <span className="absolute inline-flex size-full animate-ping rounded-full bg-success opacity-50" />}
             <span className={cn("relative inline-flex size-2 rounded-full", healthOk ? "bg-success" : "bg-destructive")} />
           </span>
           <span className="min-w-0 flex-1 truncate font-mono text-foreground/85">{modelName || "backend online"}</span>
@@ -506,7 +466,7 @@ function Shell({ me }: { me: Me }) {
 
       {/* Mobile Slide-Over Drawer */}
       {open && (
-        <div className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] md:hidden" onClick={() => setOpen(false)}>
+        <div className="fixed inset-0 z-40 bg-black/60 md:hidden" onClick={() => setOpen(false)}>
           <aside className="flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar" onClick={(e) => e.stopPropagation()}>
             <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
               <Brand />
@@ -521,9 +481,9 @@ function Shell({ me }: { me: Me }) {
       )}
 
       {/* Main Column */}
-      <div className="ambient-canvas-glow flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Utility Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md sm:px-6">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background px-4 sm:px-6">
           <Button variant="ghost" size="xs" className="md:hidden" aria-label="Open menu" onClick={() => setOpen(true)}>
             <List />
           </Button>

@@ -90,7 +90,7 @@ function DesignRunDetails({ run }: { run: Run }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">Design review</h3>
         {run.design_comment_url?.startsWith("https://github.com/") && (
-          <a className="inline-flex items-center gap-1 text-xs font-medium text-primary underline" href={run.design_comment_url} target="_blank" rel="noreferrer">
+          <a className="inline-flex items-center gap-1 text-xs font-medium text-primary-ink underline" href={run.design_comment_url} target="_blank" rel="noreferrer">
             Open PR comment <ArrowSquareOut />
           </a>
         )}
@@ -373,7 +373,7 @@ export default function RunsPage() {
                             href={`https://github.com/${r.repo}/pull/${r.pr_number}`}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-foreground hover:text-primary hover:underline"
+                            className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-foreground hover:text-primary-ink hover:underline"
                           >
                             <span>
                               {r.repo}#{r.pr_number}

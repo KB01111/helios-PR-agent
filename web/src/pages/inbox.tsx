@@ -82,7 +82,7 @@ function PatchPreview({ patch }: { patch: string }) {
     <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
       <div className="flex items-center justify-between border-b border-border/80 bg-card/60 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
-          <FileCode className="size-3.5 text-primary" />
+          <FileCode className="size-3.5 text-primary-ink" />
           Suggested fix
         </span>
         <CopyButton text={patch} label="Copy fix" size="xs" variant="ghost" />
@@ -480,7 +480,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
         <div className="grid h-fit gap-4">
           <div className="surface-panel rounded-xl border border-border bg-card p-4">
             <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-              <ShieldCheck className="size-4 text-primary" /> Before you merge
+              <ShieldCheck className="size-4 text-primary-ink" /> Before you merge
             </h3>
             {report?.items.length ? (
               <ul className="space-y-2.5 text-sm">
@@ -504,7 +504,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                         {it.kind.replace("_", " ")}
                       </Badge>
                       {it.url ? (
-                        <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary hover:underline">
+                        <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary-ink hover:underline">
                           {it.text}
                         </a>
                       ) : (
@@ -559,7 +559,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <CodeChip tone="info">#{iss.number}</CodeChip>
                         {iss.url ? (
-                          <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary hover:underline">
+                          <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary-ink hover:underline">
                             {iss.title}
                           </a>
                         ) : (
@@ -580,7 +580,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           {(fixesQ.data?.items?.length ?? 0) > 0 && (
             <div className="surface-panel rounded-xl border border-border bg-card p-4">
               <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold tracking-tight text-foreground">
-                <Wrench className="size-4 text-primary" /> AI coding agent fixes
+                <Wrench className="size-4 text-primary-ink" /> AI coding agent fixes
               </h3>
               <ul className="space-y-2 text-xs">
                 {(fixesQ.data?.items ?? []).slice(0, 5).map((fx) => (
@@ -621,7 +621,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                           href={fx.pr_url}
                           target="_blank"
                           rel="noreferrer"
-                          className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                          className="ml-auto inline-flex items-center gap-1 font-medium text-primary-ink hover:underline"
                         >
                           Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" />
                         </a>
@@ -777,7 +777,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                     className={cn(
                       "cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors",
                       selected
-                        ? "border-primary/45 bg-primary/12 text-primary"
+                        ? "border-primary/45 bg-primary/12 text-primary-ink"
                         : "border-border bg-surface-subtle text-foreground/85 hover:border-ring/40 hover:bg-accent",
                     )}
                   >
@@ -959,7 +959,7 @@ export function AiFixDialog({
                   href={result.pr_url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                  className="inline-flex items-center gap-1 font-medium text-primary-ink hover:underline"
                 >
                   Open stacked PR #{result.pr_number_created ?? ""} <ArrowSquareOut className="size-3.5" />
                 </a>

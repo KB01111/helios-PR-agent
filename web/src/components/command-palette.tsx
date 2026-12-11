@@ -177,7 +177,7 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[11vh] backdrop-blur-[3px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[11vh]"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
@@ -187,7 +187,7 @@ export function CommandPalette({
         className="animate-dialog-in surface-elevated-shadow w-full max-w-xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
       >
         <div className="flex items-center gap-2.5 border-b border-border/80 px-4 py-3">
-          <MagnifyingGlass className="size-4 shrink-0 text-primary" />
+          <MagnifyingGlass className="size-4 shrink-0 text-primary-ink" />
           <input
             ref={inputRef}
             value={query}
@@ -238,7 +238,7 @@ export function CommandPalette({
                             className={cn(
                               "flex size-6 shrink-0 items-center justify-center rounded-md border transition-colors",
                               active
-                                ? "border-primary/35 bg-primary/12 text-primary"
+                                ? "border-primary/35 bg-primary/12 text-primary-ink"
                                 : "border-border/70 bg-surface-subtle text-muted-foreground",
                             )}
                           >

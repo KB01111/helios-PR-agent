@@ -639,7 +639,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
         <div className="border-b border-border/80 bg-surface-subtle/50 px-6 py-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-3.5">
-              <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
+              <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary-ink">
                 <BookOpen className="size-5" />
               </div>
               <div>
@@ -1124,7 +1124,7 @@ function WikiWorkspaceContent({
                           )}
                         >
                           {active && <span className="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-primary" />}
-                          <Icon className={cn("size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} />
+                          <Icon className={cn("size-3.5 shrink-0", active ? "text-primary-ink" : "text-muted-foreground group-hover:text-foreground")} />
                           <span className="min-w-0 flex-1 truncate">{item.shortTitle}</span>
                           {matchCount !== undefined ? (
                             <Badge tone="accent" className="px-1.5 py-0 text-[10px]">
@@ -1525,7 +1525,7 @@ function WikiWorkspaceContent({
                                   strokeDasharray={node.isPreview ? "5 4" : undefined}
                                   className={cn(
                                     "transition-all duration-200",
-                                    isSelected ? "text-primary" : "text-border",
+                                    isSelected ? "text-primary-ink" : "text-border",
                                   )}
                                 />
                                 <circle
@@ -1843,7 +1843,7 @@ function WikiWorkspaceContent({
             <Card className="overflow-hidden">
               <div className="flex items-start justify-between gap-2 border-b border-border/80 bg-surface-subtle/60 px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <ChatText className="size-4 text-primary" />
+                  <ChatText className="size-4 text-primary-ink" />
                   <h3 className="text-xs font-semibold text-foreground">Ask Repo Wiki</h3>
                 </div>
                 <FeaturePreviewBadge label="Preview" />
@@ -1905,7 +1905,7 @@ function WikiWorkspaceContent({
                                 className="cursor-pointer rounded-md border border-border/70 bg-card p-2 text-left transition-colors hover:border-primary/40"
                               >
                                 <div className="flex items-center justify-between gap-1.5">
-                                  <span className="truncate font-mono text-[11px] font-medium text-primary">{m.label}</span>
+                                  <span className="truncate font-mono text-[11px] font-medium text-primary-ink">{m.label}</span>
                                   {m.badge && <Badge className="px-1.5 py-0 text-[10px]">{m.badge}</Badge>}
                                 </div>
                                 <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-foreground/85">{m.detail}</p>
@@ -2437,7 +2437,7 @@ function ChangelogSection({
     <div className="grid gap-5">
       <Card id="wiki-chg-sync" className="flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex min-w-0 items-start gap-3">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
             <Sparkle className="size-4" />
           </div>
           <div className="min-w-0">
@@ -2520,7 +2520,7 @@ function ChangelogSection({
                             key={secId}
                             type="button"
                             onClick={() => onJumpSection(secId)}
-                            className="cursor-pointer rounded-md border border-border/80 bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                            className="cursor-pointer rounded-md border border-border/80 bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary-ink"
                           >
                             {meta.shortTitle}
                           </button>

@@ -213,10 +213,10 @@ export default function AgentsPage() {
                   className="group flex cursor-pointer flex-col gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/45 hover:bg-surface-elevated"
                 >
                   <div className="flex items-center gap-2.5">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
                       <Icon className="size-4" />
                     </span>
-                    <span className="text-sm font-semibold text-foreground group-hover:text-primary">{tpl.label}</span>
+                    <span className="text-sm font-semibold text-foreground group-hover:text-primary-ink">{tpl.label}</span>
                   </div>
                   <p className="text-xs leading-relaxed text-muted-foreground">{tpl.desc}</p>
                   <div className="mt-auto flex flex-wrap gap-1 pt-1">
@@ -264,7 +264,7 @@ export default function AgentsPage() {
                 <Card key={a.id} className="flex flex-col overflow-hidden transition-colors hover:border-border/90">
                   <div className="flex items-start justify-between gap-3 px-5 pt-5">
                     <div className="flex min-w-0 items-start gap-3">
-                      <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+                      <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
                         <Robot className="size-4" />
                       </span>
                       <div className="min-w-0">
@@ -532,7 +532,7 @@ function AgentEditor({
                     className="flex cursor-pointer flex-col gap-1 rounded-lg border border-border bg-surface-subtle/60 px-3 py-2.5 text-left text-xs transition-colors hover:border-primary/45 hover:bg-surface-elevated"
                   >
                     <span className="flex items-center gap-1.5 font-semibold text-foreground">
-                      <Icon className="size-3.5 text-primary" /> {tpl.label}
+                      <Icon className="size-3.5 text-primary-ink" /> {tpl.label}
                     </span>
                     <span className="line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">{tpl.desc}</span>
                   </button>
@@ -646,7 +646,7 @@ function AgentEditor({
                   className={cn(
                     "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                     active
-                      ? "border-primary/60 bg-primary/12 text-primary"
+                      ? "border-primary/60 bg-primary/12 text-primary-ink"
                       : "border-border bg-surface-subtle/60 text-muted-foreground hover:border-border/90 hover:text-foreground",
                   )}
                 >
@@ -677,7 +677,7 @@ function AgentEditor({
                     className={cn(
                       "cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors",
                       active
-                        ? "border-primary/60 bg-primary/12 text-primary"
+                        ? "border-primary/60 bg-primary/12 text-primary-ink"
                         : "border-border bg-card text-muted-foreground hover:text-foreground",
                     )}
                   >

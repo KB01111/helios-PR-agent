@@ -171,7 +171,7 @@ export function ReviewPrDialog({
               </span>
               {loadingPulls ? (
                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <CircleNotch className="size-3 animate-spin text-primary" /> Loading…
+                  <CircleNotch className="size-3 animate-spin text-primary-ink" /> Loading…
                 </span>
               ) : (
                 <span className="font-mono text-[11px] text-muted-foreground">{pulls.length} open</span>
@@ -197,10 +197,10 @@ export function ReviewPrDialog({
                           active ? "bg-primary/10 text-foreground" : "hover:bg-accent/60",
                         )}
                       >
-                        <GitPullRequest className={cn("size-4 shrink-0", active ? "text-primary" : "text-muted-foreground")} />
+                        <GitPullRequest className={cn("size-4 shrink-0", active ? "text-primary-ink" : "text-muted-foreground")} />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-primary">#{p.number}</span>
+                            <span className="font-mono text-xs font-semibold text-primary-ink">#{p.number}</span>
                             <span className="truncate font-medium">{p.title}</span>
                           </span>
                           <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
