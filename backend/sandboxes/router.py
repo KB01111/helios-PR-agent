@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import time
 from typing import Any
 
@@ -17,6 +18,29 @@ MODE_TO_PROVIDER = {
     "ephemeral": "vercel_sandbox",
     "review_only": "review_only",
 }
+
+
+_PREFERENCE_ALIASES = {
+    "vercel": "vercel_sandbox",
+    "vercel_sandbox": "vercel_sandbox",
+    "box": "upstash_box",
+    "upstash_box": "upstash_box",
+    "codesandbox": "codesandbox",
+    "review_only": "review_only",
+}
+
+
+def _provider_preference() -> str | None:
+    """Configured default sandbox provider, or ``None`` for auto/unset/unknown.
+
+    Reads ``SANDBOX_DEFAULT_PROVIDER`` (short ``vercel``/``box`` and long
+    provider names accepted). ``auto``/unset means: preserve the historical
+    requested-mode-first routing exactly.
+    """
+    raw = (os.environ.get("SANDBOX_DEFAULT_PROVIDER") or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    return _PREFERENCE_ALIASES.get(raw)
 
 
 def _month_key(provider: str) -> str:
@@ -94,6 +118,8 @@ class SandboxRouter:
             desired = "vercel_sandbox"
         elif choice == "box":
             desired = "upstash_box"
+        elif choice == "codesandbox":
+            desired = "codesandbox"
         else:
             desired = MODE_TO_PROVIDER.get(mode, "review_only")
         provider = desired if settings.screenshots else "review_only"
@@ -144,7 +170,12 @@ class SandboxRouter:
         logs: list[str] = []
         settings = settings_from(agent_config)
         provider = auto_scan_provider(agent_config, settings)
-        if provider in ("vercel_sandbox", "upstash_box") and self._get_usage(provider) >= self.failover_cutoff:
+        if provider == "codesandbox":
+            # ImpeccableReviewProvider/run_scan support only vercel/box/local
+            # (CodeSandbox exec is SDK-only, with no REST runtime here).
+            logs.append("router: impeccable codesandbox scan is not supported by the scan runner; falling back to local.")
+            provider = "local"
+        if provider in ("vercel_sandbox", "upstash_box", "codesandbox") and self._get_usage(provider) >= self.failover_cutoff:
             logs.append(f"router: {provider} reached the quota threshold. Impeccable scan runs locally.")
             provider = "local"
         logs.append(f"router: impeccable agent -> scan={provider} (sandbox={settings.sandbox}).")
@@ -157,7 +188,7 @@ class SandboxRouter:
                 "diff": "", "cpu_seconds": 0.0, "pr_comment_posted": False,
             }
         cpu = float(result.get("cpu_seconds") or 0.0)
-        used_sandbox = provider in ("vercel_sandbox", "upstash_box") and cpu > 0 and result.get("capture_attempted")
+        used_sandbox = provider in ("vercel_sandbox", "upstash_box", "codesandbox") and cpu > 0 and result.get("capture_attempted")
         if used_sandbox:
             self._add_usage(provider, cpu)
         result["logs"] = logs + result.get("logs", [])
@@ -173,6 +204,7 @@ class SandboxRouter:
             return await self._run_design(agent_config, pr_context)
 
         from .providers_box import UpstashBoxProvider
+        from .providers_codesandbox import CodeSandboxProvider
         from .providers_review import ReviewOnlyProvider
         from .providers_vercel import VercelSandboxProvider
 
@@ -182,10 +214,54 @@ class SandboxRouter:
 
         box_usage = self._get_usage("upstash_box")
         vercel_usage = self._get_usage("vercel_sandbox")
+        codesandbox_usage = self._get_usage("codesandbox")
+        preference = _provider_preference()
 
         # Failover: 90%+ usage reroutes to the other provider; both full -> review_only.
+        # Preferred-provider chain (ephemeral runs only, when
+        # SANDBOX_DEFAULT_PROVIDER names a sandbox): [primary, the other of
+        # vercel_sandbox/upstash_box, codesandbox, review_only], skipping
+        # duplicates and any provider at/above the 90% cutoff. Codesandbox
+        # joins the chain only when the preference names it (as primary
+        # there, so the later slot de-duplicates); when the preference is
+        # unset/auto the historical branch below runs unchanged.
         provider = requested
-        if requested == "upstash_box" and box_usage >= self.failover_cutoff:
+        if requested == "vercel_sandbox" and preference in ("codesandbox", "vercel_sandbox", "upstash_box"):
+            usage_by_provider = {
+                "upstash_box": box_usage,
+                "vercel_sandbox": vercel_usage,
+                "codesandbox": codesandbox_usage,
+            }
+            chain: list[str] = []
+
+            def _add_to_chain(name: str) -> None:
+                if name != "review_only" and name not in chain:
+                    chain.append(name)
+
+            _add_to_chain(preference)
+            _add_to_chain("upstash_box" if preference == "vercel_sandbox" else "vercel_sandbox")
+            if preference == "codesandbox":
+                _add_to_chain("codesandbox")
+            provider = "review_only"
+            for candidate in chain:
+                usage = usage_by_provider.get(candidate, 0.0)
+                if usage >= self.failover_cutoff:
+                    logs.append(
+                        f"router: {candidate} quota {usage:.0f}/{self.limit} >= 90% "
+                        "-> failover."
+                    )
+                    continue
+                provider = candidate
+                break
+            if provider == "review_only":
+                logs.append("router: preferred chain exhausted at >= 90% -> fallback review_only (0 CPU).")
+            else:
+                logs.append(
+                    f"router: mode={mode} preference={preference} -> {provider} "
+                    f"(box {box_usage:.0f}/{self.limit}, vercel {vercel_usage:.0f}/{self.limit}, "
+                    f"codesandbox {codesandbox_usage:.0f}/{self.limit})."
+                )
+        elif requested == "upstash_box" and box_usage >= self.failover_cutoff:
             if vercel_usage < self.failover_cutoff:
                 provider = "vercel_sandbox"
                 logs.append(
@@ -214,6 +290,7 @@ class SandboxRouter:
         instances = {
             "upstash_box": UpstashBoxProvider(),
             "vercel_sandbox": VercelSandboxProvider(),
+            "codesandbox": CodeSandboxProvider(),
             "review_only": ReviewOnlyProvider(),
         }
 
@@ -261,7 +338,7 @@ class SandboxRouter:
         cpu = float(result.get("cpu_seconds") or 0.0)
         _status = str(result.get("status", ""))
         if (
-            result.get("provider") in ("upstash_box", "vercel_sandbox")
+            result.get("provider") in ("upstash_box", "vercel_sandbox", "codesandbox")
             and cpu > 0
             and _status == "completed"
         ):

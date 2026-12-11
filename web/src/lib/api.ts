@@ -113,6 +113,10 @@ function makeApi(getToken: TokenGetter) {
     inbox: (repo?: string, state = "open") =>
       get<{ items: InboxPR[] }>(`/prs/inbox?state=${state}${repo ? `&repo=${encodeURIComponent(repo)}` : ""}`),
     readiness: (repo: string, pr: number) => get<PullReadiness>(`${repoPath(repo)}/pulls/${pr}/readiness`),
+    prDetail: (repo: string, pr: number) => get<PrDetail>(`${repoPath(repo)}/pulls/${pr}/detail`),
+    tenancyMe: async (): Promise<TenancyMe> => normalizeTenancyMe(await get<TenancyMeRaw>("/tenancy/me")),
+    tenancyMembers: () => get<{ items?: MemberEntry[]; members?: MemberEntry[] } & Partial<Record<string, unknown>>>("/tenancy/members"),
+    tenancyAudit: (limit = 100) => get<{ items?: AuditEntry[]; entries?: AuditEntry[]; audit?: AuditEntry[] } & Partial<Record<string, unknown>>>(`/tenancy/audit?limit=${limit}`),
     recompute: (repo: string, pr: number) => send<{ report: ReadinessReport }>("POST", `${repoPath(repo)}/pulls/${pr}/readiness/recompute`),
     review: (repo: string, pr: number, force_full = false) =>
       send<ManualReview>("POST", `${repoPath(repo)}/pulls/${pr}/review`, { force_full, queued: true }),
@@ -233,6 +237,9 @@ export interface Me {
   backends?: BackendInfo[];
   defaultBackend?: BackendId | null;
   webhookBase?: string | null;
+  tenantId?: string | null;
+  role?: string | null;
+  selfServe?: boolean;
 }
 
 export interface Health {
@@ -279,6 +286,10 @@ export interface AppHealth {
   html_url?: string;
   webhook_url?: string;
   installations?: { id: number; account: string; repository_selection: string; suspended: boolean }[];
+  mode?: string | null;
+  public?: boolean;
+  hosted_slug?: string | null;
+  install_url?: string | null;
 }
 
 export interface AppRepo {
@@ -678,4 +689,124 @@ export interface FixRun {
   error?: string | null;
   author?: string | null;
   created_at: string;
+}
+
+/* ---------------------------------------------------------- PR detail / walkthrough */
+
+export interface WalkthroughFileRow {
+  path?: string;
+  file?: string;
+  description?: string;
+  change_summary?: string;
+  summary?: string;
+  additions?: number;
+  deletions?: number;
+  changes?: number;
+  status?: string;
+  [k: string]: unknown;
+}
+
+/** Defensive: backend currently stores {summary, effort, file_table:[{file,change_summary}], sequence_diagram};
+ *  the detail contract may also use effort_score/diagram/file_table:[{path,description,…}]. All optional. */
+export interface Walkthrough {
+  summary?: string;
+  effort?: number | string;
+  effort_score?: number | string;
+  highlights?: string[];
+  file_table?: WalkthroughFileRow[];
+  diagram?: string | null;
+  sequence_diagram?: string | null;
+  reviewed_sha?: string;
+  scope?: string;
+  generated_at?: string;
+  [k: string]: unknown;
+}
+
+export interface PrDetailPr {
+  title?: string;
+  author?: string;
+  state?: string;
+  draft?: boolean;
+  head_ref?: string;
+  base_ref?: string;
+  head_sha?: string;
+  url?: string;
+  created_at?: string;
+  updated_at?: string;
+  [k: string]: unknown;
+}
+
+export interface PrDetail {
+  repo: string;
+  pr_number: number;
+  pr?: PrDetailPr | null;
+  readiness?: PullReadiness | null;
+  walkthrough?: Walkthrough | null;
+  latest_design_run?: Run | null;
+  fixes?: FixRun[];
+  activity?: unknown[];
+  [k: string]: unknown;
+}
+
+/* ---------------------------------------------------------------- tenancy */
+
+export interface TenancyMeRaw {
+  tenant_id?: string;
+  tenantId?: string;
+  user_id?: string;
+  userId?: string;
+  role?: string;
+  legacy?: boolean;
+  members_count?: number;
+  membersCount?: number;
+  tenant?: { tenant_id?: string; tenantId?: string; id?: string; [k: string]: unknown } | null;
+  [k: string]: unknown;
+}
+
+export interface TenancyMe {
+  tenantId: string;
+  userId: string;
+  role: string;
+  legacy: boolean;
+  membersCount?: number;
+  tenant?: { tenantId?: string; id?: string; [k: string]: unknown } | null;
+}
+
+export function normalizeTenancyMe(raw: TenancyMeRaw | null | undefined): TenancyMe {
+  const r = raw ?? {};
+  const tenantObj = r.tenant ?? null;
+  const tenantId = String(r.tenantId ?? r.tenant_id ?? tenantObj?.tenantId ?? tenantObj?.tenant_id ?? tenantObj?.id ?? "");
+  return {
+    tenantId,
+    userId: String(r.userId ?? r.user_id ?? ""),
+    role: String(r.role ?? ""),
+    legacy: !!r.legacy,
+    membersCount: typeof r.membersCount === "number" ? r.membersCount : typeof r.members_count === "number" ? r.members_count : undefined,
+    tenant: tenantObj
+      ? { ...tenantObj, tenantId: String(tenantObj.tenantId ?? tenantObj.tenant_id ?? tenantObj.id ?? tenantId) }
+      : null,
+  };
+}
+
+export interface MemberEntry {
+  user_id?: string;
+  userId?: string;
+  role?: string;
+  updated_at?: string;
+  [k: string]: unknown;
+}
+
+export interface AuditEntry {
+  ts?: string;
+  timestamp?: string;
+  created_at?: string;
+  action?: string;
+  target?: string;
+  user_id?: string;
+  user?: string;
+  userId?: string;
+  role?: string;
+  tenant_id?: string;
+  tenantId?: string;
+  [k: string]: unknown;
 }

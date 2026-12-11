@@ -71,6 +71,7 @@ try:
     import merge as merge_mod  # merge-readiness scorer, publisher & PR inbox
     import review as review_mod  # structured multi-pass review engine
     import runtime_settings  # provider/model/keys saved from the desktop app (cloud, Redis-backed)
+    import tenancy  # multi-tenancy: tenant/role context, RBAC matrix, audit log
     import wiki as wiki_mod  # opt-in per-repo Repo Wiki indexing & Q&A
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import autofix as autofix_mod  # type: ignore[no-redef]
@@ -84,6 +85,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import merge as merge_mod  # type: ignore[no-redef]
     from backend import review as review_mod  # type: ignore[no-redef]
     from backend import runtime_settings as runtime_settings  # type: ignore[no-redef]
+    from backend import tenancy as tenancy  # type: ignore[no-redef]
     from backend import wiki as wiki_mod  # type: ignore[no-redef]
 
 try:
@@ -247,6 +249,7 @@ def _valid_agent_id(value: str) -> bool:
 # Agents stored before they existed read back with these defaults.
 AGENT_V2_DEFAULTS: dict[str, Any] = {
     "schema_version": 2,
+    "tenant_id": "default",
     "profile": "chill",
     "memory_enabled": True,
     "merge_gate": "advisory",
@@ -271,6 +274,7 @@ class AgentConfig(BaseModel):
     runtime_mode: Literal["review_only", "interactive", "ephemeral"] = "review_only"
     # --- v2: review engine / memory / merge readiness ---
     schema_version: int = 2
+    tenant_id: str = Field(default="default", description="Owning tenant (Clerk org id); stamped from tenant headers on create")
     profile: Literal["chill", "assertive"] = Field(
         default="chill", description="chill = fewer, higher-confidence comments")
     memory_enabled: bool = Field(default=True, description="Use and grow repo-specific memory")
@@ -386,6 +390,56 @@ def _lightweight_only() -> bool:
 async def limit_lightweight_runtime(request: Request, call_next):
     if _lightweight_only() and (request.method not in {"GET", "HEAD"} or request.url.path not in {"/", "/health"}):
         return JSONResponse({"detail": "Review operations run on the Dokploy backend."}, status_code=503)
+    return await call_next(request)
+
+
+def _tenant_ctx(request: Request) -> tenancy.TenantContext:
+    return tenancy.context_from_headers(request.headers)
+
+
+def _tenant_restricted(ctx: tenancy.TenantContext) -> bool:
+    return not ctx.legacy and ctx.tenant_id != "default"
+
+
+def _visible_agents_sync(ctx: tenancy.TenantContext) -> list[dict[str, Any]]:
+    keys = store.rkeys(_AGENT_KEY_PATTERN)
+    configs = [c for c in store.rget_json_many(keys) if isinstance(c, dict)]
+    return tenancy.visible_agents(ctx, [_agent_v2(c) for c in configs])
+
+
+@app.middleware("http")
+async def tenancy_guard(request: Request, call_next):
+    """Defense-in-depth multi-tenancy enforcement for dashboard-proxied calls.
+
+    The web Worker authenticates the user (Clerk), enforces the same RBAC
+    matrix, and forwards X-PR-Agent-Tenant/-Role/-User with the server-side
+    BACKEND_API_TOKEN. Headers are trusted only when that token check passes
+    (or no token is configured, i.e. local dev). Requests without tenant
+    headers (desktop app, webhooks, tests, internal durable callbacks) keep
+    the legacy single-operator behavior untouched.
+    """
+    ctx = _tenant_ctx(request)
+    if ctx.legacy:
+        return await call_next(request)
+    if _get_api_token() and not _auth_ok(request):
+        return await call_next(request)  # endpoint produces the 401; never trust headers here
+    if _tenant_restricted(ctx) and not tenancy.can_access(ctx.role, request.method, request.url.path):
+        return JSONResponse(
+            {"detail": f"role {ctx.role} may not perform this action"},
+            status_code=403,
+        )
+    try:
+        await asyncio.to_thread(tenancy.ensure_tenant, ctx.tenant_id)
+        if ctx.user_id:
+            await asyncio.to_thread(tenancy.upsert_member, ctx.tenant_id, ctx.user_id, ctx.role)
+        if request.method not in ("GET", "HEAD"):
+            await asyncio.to_thread(
+                tenancy.record_audit, ctx,
+                f"{request.method} {request.url.path}",
+                request.url.path,
+            )
+    except Exception as exc:  # audit/registry must never break a review
+        log.warning("tenancy guard bookkeeping failed (%s)", type(exc).__name__)
     return await call_next(request)
 
 app.add_middleware(
@@ -971,6 +1025,7 @@ async def _run_manual_review_for_pr(
     record: dict[str, Any] = {
         "run_id": run_id,
         "agent_id": cfg.get("id") or "manual",
+        "tenant_id": tenancy.agent_tenant(cfg),
         "repo": repo,
         "pr_number": int(pr_number),
         "sha": "",
@@ -1806,6 +1861,7 @@ async def _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, t
             "run_id": run_id,
             "agent_id": agent_cfg.get("id"),
             "agent_kind": agent_cfg.get("agent_kind", "code"),
+            "tenant_id": tenancy.agent_tenant(agent_cfg),
             "repo": repo,
             "pr_number": pr_number,
             "sha": sha,
@@ -1871,6 +1927,9 @@ async def _dispatch_agents(agents: list[dict[str, Any]], pr: dict[str, Any], ext
 def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
     _require_auth(request)
     data = agent.model_dump()
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy:
+        data["tenant_id"] = ctx.tenant_id  # server-stamped: clients cannot spoof another tenant
     # Atomic create-if-absent (nx) so concurrent creates never overwrite.
     if data["id"]:
         if not store.rset_json(f"agent:{data['id']}", data, nx=True):
@@ -1887,9 +1946,8 @@ def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
 @app.get("/agents")
 def list_agents(request: Request) -> list[dict[str, Any]]:
     _require_auth(request)
-    keys = store.rkeys(_AGENT_KEY_PATTERN)
-    configs = store.rget_json_many(keys)
-    out = [_agent_v2(cfg) for cfg in configs if isinstance(cfg, dict)]
+    ctx = _tenant_ctx(request)
+    out = _visible_agents_sync(ctx)
     out.sort(key=lambda a: str(a.get("id")))
     return out
 
@@ -1902,6 +1960,8 @@ def get_agent(agent_id: str, request: Request) -> dict[str, Any]:
     cfg = store.rget_json(f"agent:{agent_id}")
     if not isinstance(cfg, dict):
         raise HTTPException(status_code=404, detail="agent not found")
+    if not tenancy.owns_agent(_tenant_ctx(request), _agent_v2(cfg)):
+        raise HTTPException(status_code=404, detail="agent not found")
     return _agent_v2(cfg)
 
 
@@ -1913,7 +1973,12 @@ def update_agent(agent_id: str, agent: AgentConfig, request: Request) -> dict[st
     existing = store.rget_json(f"agent:{agent_id}")
     if not isinstance(existing, dict):
         raise HTTPException(status_code=404, detail="agent not found")
+    ctx = _tenant_ctx(request)
+    if not tenancy.owns_agent(ctx, _agent_v2(existing)):
+        raise HTTPException(status_code=404, detail="agent not found")
     data = agent.model_dump()
+    if not ctx.legacy:
+        data["tenant_id"] = ctx.tenant_id  # tenant ownership is immutable via API
     # Clients that predate the v2 settings send only the v1 fields: keep the
     # stored v2 values instead of silently resetting them to defaults.
     for key in AGENT_V2_DEFAULTS:
@@ -1929,6 +1994,9 @@ def delete_agent(agent_id: str, request: Request) -> dict[str, Any]:
     _require_auth(request)
     if not _valid_agent_id(agent_id):
         raise HTTPException(status_code=400, detail="invalid agent id")
+    existing = store.rget_json(f"agent:{agent_id}")
+    if isinstance(existing, dict) and not tenancy.owns_agent(_tenant_ctx(request), _agent_v2(existing)):
+        raise HTTPException(status_code=404, detail="agent not found")
     if store.rdelete(f"agent:{agent_id}") == 0:
         # Memory fallback returns 1/0; SDK/REST path too. Missing -> 404.
         if not isinstance(store.rget_json(f"agent:{agent_id}"), dict):
@@ -1941,12 +2009,27 @@ def delete_agent(agent_id: str, request: Request) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _run_visible(ctx: tenancy.TenantContext, rec: dict[str, Any], tenant_agents: list[dict[str, Any]]) -> bool:
+    if not _tenant_restricted(ctx):
+        return True
+    owner = str(rec.get("tenant_id") or "")
+    if owner:
+        return owner == ctx.tenant_id
+    # Legacy runs predate tenant stamping: visible only when the repo is
+    # enabled for this tenant (or the tenant has no repo restrictions yet).
+    return tenancy.repo_allowed(ctx, str(rec.get("repo") or ""), tenant_agents)
+
+
 @app.get("/runs")
 def list_runs(request: Request, limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
     _require_auth(request)
+    ctx = _tenant_ctx(request)
     keys = store.rkeys("run:*")
     records = store.rget_json_many(keys)
     out = [rec for rec in records if isinstance(rec, dict)]
+    if _tenant_restricted(ctx):
+        agents = _visible_agents_sync(ctx)
+        out = [rec for rec in out if _run_visible(ctx, rec, agents)]
     out.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
     return out[:limit]
 
@@ -1957,6 +2040,9 @@ def get_run(run_id: str, request: Request) -> dict[str, Any]:
     rec = store.rget_json(f"run:{run_id}")
     if not isinstance(rec, dict):
         raise HTTPException(status_code=404, detail="run not found")
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx) and not _run_visible(ctx, rec, _visible_agents_sync(ctx)):
+        raise HTTPException(status_code=404, detail="run not found")
     return rec
 
 
@@ -1965,6 +2051,9 @@ def approve_run(run_id: str, request: Request, body: ApproveBody = Body(default_
     _require_auth(request)
     rec = store.rget_json(f"run:{run_id}")
     if not isinstance(rec, dict):
+        raise HTTPException(status_code=404, detail="run not found")
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx) and not _run_visible(ctx, rec, _visible_agents_sync(ctx)):
         raise HTTPException(status_code=404, detail="run not found")
     if rec.get("status") != "queued":
         raise HTTPException(status_code=409, detail="only queued runs can be approved")
@@ -2009,7 +2098,7 @@ def pr_activity(
 
 class ConfigTestBody(BaseModel):
     provider: str = Field(
-        description="One of: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go"
+        description="One of: github, redis, vercel, upstash_box, codesandbox, openrouter, commandcode, opencode_go"
     )
 
 
@@ -2052,6 +2141,13 @@ def config_status(request: Request) -> dict[str, Any]:
             "configured": _configured(vercel_token, min_len=8),
             "team_set": _configured(os.getenv("VERCEL_TEAM_ID", "")),
         },
+        "codesandbox": {
+            "configured": _configured(
+                os.getenv("CODESANDBOX_API_TOKEN", "") or os.getenv("CODESANDBOX_TOKEN", ""), min_len=8
+            ),
+            "team_set": _configured(os.getenv("CODESANDBOX_TEAM_ID", "")),
+        },
+        "sandbox_default_provider": (os.getenv("SANDBOX_DEFAULT_PROVIDER", "") or "auto").strip().lower(),
         "openrouter": {
             "configured": _configured(os.getenv("OPENROUTER_API_KEY", ""), min_len=8),
         },
@@ -2282,6 +2378,66 @@ async def _test_upstash_box() -> dict[str, Any]:
         "provider": "upstash_box", "ok": False, "configured": True,
         "details": "key present (format ok); Box API not reachable from here — "
         "run Status on the Upstash Box card for a live check",
+        "reachable": False,
+    }
+
+
+async def _test_codesandbox() -> dict[str, Any]:
+    """CodeSandbox connectivity check.
+
+    CodeSandbox has no documented lightweight REST "whoami" endpoint (exec and
+    user APIs are SDK-only), so this mirrors the Upstash Box probe: a token
+    missing/short is reported unconfigured; otherwise a non-destructive GET
+    probe decides. Only a 2xx proves the token works; 401/403 means rejected;
+    any other answer means reachable-but-unconfirmed (never healthy by guess).
+    """
+    import httpx
+
+    try:
+        from sandboxes.providers_codesandbox import codesandbox_api_base, codesandbox_token
+    except ImportError:  # pragma: no cover - repo-root layout
+        from backend.sandboxes.providers_codesandbox import codesandbox_api_base, codesandbox_token  # type: ignore[no-redef]
+
+    token = codesandbox_token()
+    if not _configured(token, min_len=8):
+        return {
+            "provider": "codesandbox", "ok": False, "configured": False,
+            "details": "CODESANDBOX_API_TOKEN missing — add it in Settings → External sandboxes",
+        }
+    base = codesandbox_api_base()
+    last_status: int | None = None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for url in (f"{base}/sandboxes", f"{base}/users/me"):
+            resp = None
+            try:
+                resp = await client.get(url, headers=headers)
+            except Exception as exc:
+                log.debug("codesandbox probe %s failed: %s", url, exc)
+            if resp is None:
+                continue
+            last_status = resp.status_code
+            if 200 <= resp.status_code < 300:
+                return {
+                    "provider": "codesandbox", "ok": True, "configured": True,
+                    "details": f"CodeSandbox API reachable ({url} HTTP {resp.status_code}), token accepted",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "provider": "codesandbox", "ok": False, "configured": True,
+                    "details": "CodeSandbox API rejected the token (HTTP 401/403) — check/rotate it",
+                }
+    if last_status is not None:
+        return {
+            "provider": "codesandbox", "ok": False, "configured": True,
+            "details": f"CodeSandbox API answered HTTP {last_status} but no probe endpoint "
+            "confirmed the token (CodeSandbox exposes no REST whoami); sandbox creation is "
+            "verified on first use",
+            "reachable": True,
+        }
+    return {
+        "provider": "codesandbox", "ok": False, "configured": True,
+        "details": "token present (format ok); CodeSandbox API not reachable from here",
         "reachable": False,
     }
 
@@ -2532,6 +2688,8 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
         return await _test_vercel()
     if provider in ("upstash_box", "upstash-box", "box"):
         return await _test_upstash_box()
+    if provider in ("codesandbox", "code-sandbox"):
+        return await _test_codesandbox()
     if provider == "openrouter":
         return await _test_openrouter()
     if provider == "commandcode":
@@ -2540,7 +2698,7 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
         return await _test_opencode_go()
     raise HTTPException(
         status_code=400,
-        detail="unknown provider (use: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go)",
+        detail="unknown provider (use: github, redis, vercel, upstash_box, codesandbox, openrouter, commandcode, opencode_go)",
     )
 
 
@@ -2655,10 +2813,12 @@ def quota(request: Request) -> dict[str, Any]:
 
     ub = _used(f"quota:upstash_box:{ym}")
     vs = _used(f"quota:vercel_sandbox:{ym}")
+    cs = _used(f"quota:codesandbox:{ym}")
     return {
         "upstash_box": {"used": ub, "limit": limit, "remaining": max(0, limit - ub)},
         "vercel_sandbox": {"used": vs, "limit": limit, "remaining": max(0, limit - vs)},
-        "total_limit": limit * 2,
+        "codesandbox": {"used": cs, "limit": limit, "remaining": max(0, limit - cs)},
+        "total_limit": limit * 3,
     }
 
 
@@ -2975,6 +3135,10 @@ def get_pr_inbox(
     if clean_repo is not None and not dm.valid_repo(clean_repo):
         raise HTTPException(status_code=400, detail="invalid repository name")
     items = merge_mod.list_inbox_prs(repo=clean_repo, state=state or "open", band=band or None)
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx):
+        agents = _visible_agents_sync(ctx)
+        items = [it for it in items if tenancy.repo_allowed(ctx, str(it.get("repo") or ""), agents)]
     return {"items": items}
 
 
@@ -2983,6 +3147,7 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
     return {
         "report": merge_mod.get_stored_readiness(repo, pr_num),
@@ -2993,11 +3158,149 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
     }
 
 
+def _require_tenant_repo(request: Request, repo: str) -> None:
+    """403 when a restricted tenant tries to read a repo it has not enabled."""
+    ctx = _tenant_ctx(request)
+    if not _tenant_restricted(ctx):
+        return
+    if not tenancy.repo_allowed(ctx, repo, _visible_agents_sync(ctx)):
+        raise HTTPException(status_code=403, detail="repository is not enabled for your organization")
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/detail")
+async def get_pull_detail(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    """Aggregate everything the web PR-detail page needs in one read.
+
+    PR metadata (best-effort GitHub snapshot), readiness report + findings +
+    pre-merge checks, the latest walkthrough-bearing run, the latest design
+    run (screenshots/verdict), AI-fix history, and recent PR activity.
+    """
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
+    readiness = {
+        "report": merge_mod.get_stored_readiness(repo, pr_num),
+        "findings": review_mod.list_pr_findings(repo, pr_num),
+        "activity_stale": events.is_dirty(repo, pr_num),
+        "pre_merge_checks": checks_rec.get("checks") or [],
+        "linked_issues": checks_rec.get("linked_issues") or [],
+    }
+    pr_meta: dict[str, Any] | None = None
+    snapshot = await _fetch_pr_snapshot(repo, pr_num)
+    if isinstance(snapshot, dict):
+        head = snapshot.get("head") if isinstance(snapshot.get("head"), dict) else {}
+        base = snapshot.get("base") if isinstance(snapshot.get("base"), dict) else {}
+        user = snapshot.get("user") if isinstance(snapshot.get("user"), dict) else {}
+        pr_meta = {
+            "title": snapshot.get("title") or "",
+            "author": user.get("login") or "",
+            "state": snapshot.get("state") or "",
+            "draft": bool(snapshot.get("draft")),
+            "head_ref": head.get("ref") or "",
+            "base_ref": base.get("ref") or "",
+            "head_sha": head.get("sha") or "",
+            "url": snapshot.get("html_url") or "",
+            "created_at": snapshot.get("created_at") or "",
+            "updated_at": snapshot.get("updated_at") or "",
+        }
+    # Latest runs for this PR: walkthrough (code review) + design add-on.
+    walkthrough: dict[str, Any] | None = None
+    latest_design_run: dict[str, Any] | None = None
+    try:
+        keys = await store.arkeys("run:*")
+        records = [r for r in await store.arget_json_many(keys) if isinstance(r, dict)]
+    except Exception:
+        records = []
+    pr_runs = [
+        r for r in records
+        if str(r.get("repo") or "").lower() == repo.lower() and int(r.get("pr_number") or 0) == pr_num
+    ]
+    pr_runs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+    for rec in pr_runs:
+        if walkthrough is None and isinstance(rec.get("walkthrough"), dict):
+            walkthrough = rec["walkthrough"]
+        if latest_design_run is None and (
+            str(rec.get("agent_kind") or "").lower() == "design"
+            or isinstance(rec.get("design_review"), dict)
+            or rec.get("screenshots")
+        ):
+            latest_design_run = rec
+        if walkthrough is not None and latest_design_run is not None:
+            break
+    try:
+        fixes = autofix_mod.list_fix_runs(repo, pr_num)
+    except Exception:
+        fixes = []
+    try:
+        activity = events.pr_activity(repo, pr_num, limit=20)
+    except Exception:
+        activity = []
+    return {
+        "repo": repo,
+        "pr_number": pr_num,
+        "pr": pr_meta,
+        "readiness": readiness,
+        "walkthrough": walkthrough,
+        "latest_design_run": latest_design_run,
+        "latest_run": pr_runs[0] if pr_runs else None,
+        "fixes": fixes,
+        "activity": activity,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-tenancy: tenant identity, members, audit log (dashboard-proxied)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/tenancy/me")
+def get_tenancy_me(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    tenant = None
+    if not ctx.legacy:
+        try:
+            tenant = tenancy.get_tenant(ctx.tenant_id)
+        except Exception:
+            tenant = None
+    return {
+        "tenantId": ctx.tenant_id,
+        "tenant_id": ctx.tenant_id,
+        "userId": ctx.user_id,
+        "user_id": ctx.user_id,
+        "role": ctx.role,
+        "legacy": ctx.legacy,
+        "tenant": tenant,
+    }
+
+
+@app.get("/tenancy/members")
+def get_tenancy_members(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    items = tenancy.list_members(ctx.tenant_id) if not ctx.legacy else []
+    return {"tenantId": ctx.tenant_id, "items": items}
+
+
+@app.get("/tenancy/audit")
+def get_tenancy_audit(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    items = [] if ctx.legacy else tenancy.list_audit(ctx.tenant_id, limit=limit)
+    return {"tenantId": ctx.tenant_id, "items": items}
+
+
 @app.post("/repos/{owner}/{name}/pulls/{pr_number}/readiness/recompute")
 async def recompute_pull_readiness(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
     merged_cfg, pr_snapshot = await _resolve_readiness_inputs(repo, pr_num)
     raw_weights = merged_cfg.get("weights")
@@ -3029,6 +3332,7 @@ def get_pull_findings(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     return {
         "repo": repo,
         "pr_number": pr_num,
@@ -3049,6 +3353,7 @@ async def update_pull_finding_state(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     if not dm._FINGERPRINT_RE.fullmatch(fingerprint):
         raise HTTPException(status_code=400, detail="invalid fingerprint")
     fkey = dm.finding_key(repo, pr_num, fingerprint)
@@ -3104,11 +3409,14 @@ async def trigger_manual_pr_review(
         _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
     if body.queued:
         run_id = _new_id("rev-")
+        _ctx = _tenant_ctx(request)
         record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
+            "tenant_id": "default" if _ctx.legacy else _ctx.tenant_id,
             "status": "queued", "created_at": _now_iso(), "logs": [],
         }
         if durable.enabled():
@@ -3528,6 +3836,7 @@ async def run_pull_ai_fix(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
 
     resolved_mode: dm.FixMode
@@ -3558,6 +3867,7 @@ def list_pull_ai_fixes(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     return {"repo": repo, "pr_number": pr_num, "items": autofix_mod.list_fix_runs(repo, pr_num)}
 
 

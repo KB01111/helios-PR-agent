@@ -211,8 +211,8 @@ class DesignSettings(BaseModel):
     )
     screenshots: bool = Field(
         default=True, description="Capture preview screenshots in a sandbox and embed them in the PR comment")
-    sandbox: Literal["auto", "vercel", "box", "none"] = Field(
-        default="auto", description="auto = follow runtime_mode; none = force text-only review")
+    sandbox: Literal["auto", "vercel", "box", "codesandbox", "none"] = Field(
+        default="auto", description="auto = follow runtime_mode; vercel/box/codesandbox = pin a sandbox provider (CodeSandbox for preview sandboxes); none = force text-only review")
     preview_url: str = Field(
         default="http://localhost:5173", max_length=500,
         description="Base URL of the running preview (dev server) inside the sandbox")
@@ -283,9 +283,9 @@ class ImpeccableSettings(BaseModel):
         max_length=40,
         description="Globs treated as UI surface (in addition to common UI file suffixes)",
     )
-    sandbox: Literal["auto", "vercel", "box", "local", "none"] = Field(
+    sandbox: Literal["auto", "vercel", "box", "codesandbox", "local", "none"] = Field(
         default="auto",
-        description="auto = follow runtime_mode, falling back to a local npx scan; local = run npx on the backend host; none = skip")
+        description="auto = follow runtime_mode, falling back to a local npx scan; local = run npx on the backend host; codesandbox = CodeSandbox (scan falls back to local: no REST exec); none = skip")
     scope: list[str] = Field(
         default_factory=list, max_length=4,
         description="Limit checks to design domains (e.g. type, layout). Empty = all")

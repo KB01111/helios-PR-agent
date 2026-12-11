@@ -22,6 +22,7 @@ import {
   ErrorBox,
   Field,
   Input,
+  Select,
   Spinner,
   StatusPill,
   cn,
@@ -51,7 +52,7 @@ function randomId(bytes = 16): string {
 }
 
 /** Posts the manifest to GitHub in a normal form submit (GitHub requires a browser POST). */
-export function startManifest(opts: { name?: string; org?: string; webhookBase: string }) {
+export function startManifest(opts: { name?: string; org?: string; webhookBase: string; public?: boolean }) {
   const state = randomId();
   try {
     sessionStorage.setItem(STATE_KEY, state);
@@ -65,7 +66,7 @@ export function startManifest(opts: { name?: string; org?: string; webhookBase: 
     hook_attributes: { url: `${opts.webhookBase}/webhooks/github`, active: true },
     redirect_url: `${location.origin}${CALLBACK}`,
     setup_url: `${location.origin}/repos?installed=1`,
-    public: false,
+    public: !!opts.public,
     default_permissions: PERMISSIONS,
     default_events: EVENTS,
   };
@@ -107,6 +108,7 @@ const SETUP_STEPS = [
 export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
   const [name, setName] = useState(() => `Helios PR Agent ${randomId(2)}`);
   const [org, setOrg] = useState("");
+  const [isPublic, setIsPublic] = useState(false);
   const [showCustom, setShowCustom] = useState(false);
 
   const webhookUrl = webhookBase ? `${webhookBase}/webhooks/github` : null;
@@ -123,7 +125,7 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
         className="grid gap-5 p-5"
         onSubmit={(e) => {
           e.preventDefault();
-          if (webhookBase) startManifest({ name: name.trim(), org, webhookBase });
+          if (webhookBase) startManifest({ name: name.trim(), org, webhookBase, public: isPublic });
         }}
       >
         <div className="grid gap-3 md:grid-cols-3">
@@ -178,6 +180,19 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
             </Field>
             <Field label="Organization" hint="Leave empty to register under your personal GitHub account.">
               <Input value={org} onChange={(e) => setOrg(e.target.value)} placeholder="my-org" className="font-mono" />
+            </Field>
+            <Field
+              label="App visibility"
+              hint={
+                isPublic
+                  ? "Public apps can be installed by any GitHub user — use this for the hosted shared app."
+                  : "Private apps can only be installed on your own account/organization."
+              }
+            >
+              <Select value={isPublic ? "public" : "private"} onChange={(e) => setIsPublic(e.target.value === "public")}>
+                <option value="private">Private — bring your own app (default)</option>
+                <option value="public">Public — hosted shared app</option>
+              </Select>
             </Field>
           </div>
         )}

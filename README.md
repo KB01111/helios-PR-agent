@@ -35,7 +35,7 @@ The installers are unsigned, so Windows SmartScreen may ask for confirmation.
 | `src-tauri/` | Rust backend: config/workflow read-write, local review runner, Windows DPAPI encrypted local secret vault (`src-tauri/src/vault.rs`), repo config/memory commit commands (`github_read_repo_file`, `github_commit_repo_file`), 1-click repo setup & GitHub App manifest flow, auto-review workflow generator with `.pr-agent/memory.md` bridge (`src-tauri/src/autoreview.rs`), local decision daemon (`daemon.rs`), and PR commands |
 | `backend/` | FastAPI cloud control plane: native structured review engine (`backend/review/`), repo-specific memory (`backend/memory/`), deterministic merge-readiness scorer & PR inbox (`backend/merge/`), `@pr-agent` PR chat (`backend/chat.py`), GitHub App & event router, calibrated decider, sandbox runners, and Redis-backed shared state |
 | `cloudflare-worker/` | Free-tier edge receiver + cron for the cloud fallback (timing-safe dual-secret HMAC-SHA256 verification for `GITHUB_WEBHOOK_SECRET` + `GITHUB_APP_WEBHOOK_SECRET`, forwarding all 11 GitHub App events, KV retry queue, deferred-event sweep) |
-| `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, runs, memory and settings, and enable the agent on more repositories. The Worker verifies the Clerk session and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
+| `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, full PR-detail/walkthrough pages, runs, memory, team & audit, and settings (incl. external sandboxes), and enable the agent on more repositories. The Worker verifies the Clerk session, enforces per-tenant RBAC, and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
 | `durable/` | Optional [Pi Durable](https://earendil.com/posts/pi-durable/) worker (Node, SQLite): crash-safe delivery of review runs so a backend restart or deploy no longer loses queued runs. Off unless `PI_DURABLE_URL` is set. See [`durable/README.md`](durable/README.md) |
 | `upstash-box/` | Node provisioner + Python cron script that auto-reviews open PRs on a schedule (runs on Upstash Box free tier) |
 | `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model + `openrouter/free` fallback) |
@@ -152,6 +152,53 @@ private repos, the GitHub token needs `repo` scope.
   securely on this PC"* persists desktop session tokens (`backend_api_token`,
   `github_token`, LLM API keys) encrypted via Windows DPAPI (current-user scope +
   app-specific entropy) at `%APPDATA%\com.pragent.control\vault.bin`.
+
+## Hosted app, multi-tenancy & external sandboxes
+
+There is **no billing/seats code** — instead the hosted deployment is
+tenant-isolated and you connect your own external sandbox providers.
+
+- **Hosted/shared GitHub App** — an operator creates ONE public App once
+  (Settings → *App visibility: Public (hosted)*, or manually on GitHub) and sets
+  `HOSTED_GITHUB_APP_SLUG` on the backend. Every organization then just installs
+  it (*Settings → GitHub App → Install hosted app*); credentials live only in the
+  backend env and the webhook already points at the hosted backend. Without
+  `HOSTED_GITHUB_APP_SLUG`/`HOSTED_MODE=1`/`GITHUB_APP_PUBLIC=1` the existing
+  per-deployment private BYO-App manifest flow is unchanged. `GET /github-app/health`
+  reports `mode` (`hosted`/`byo`), `public`, `hosted_slug` and `install_url`.
+- **Multi-tenancy (web dashboard)** — the tenant is the user's Clerk
+  organization (`tenantId = orgId`, or `default` for the legacy single-operator
+  allowlist). The Worker derives the org role from the Clerk session
+  (`admin`/`member`/`viewer`) and enforces it before proxying: viewers are
+  read-only, members can review/fix/edit memory, and settings, agents, GitHub
+  App and approvals are admin-only. Tenant + role + user are forwarded to the
+  backend (`X-PR-Agent-Tenant/-Role/-User`, trusted only behind
+  `BACKEND_API_TOKEN`); the backend stamps `tenant_id` on agents and runs,
+  filters lists per tenant, 404s cross-tenant agent/run access, restricts
+  repo-scoped reads to repos the tenant enabled, and appends mutating calls to
+  a per-tenant audit log (`GET /tenancy/me|members|audit`, **Team & access**
+  page). Invites, SSO/SAML/OIDC and SCIM stay in Clerk organization settings
+  (rendered on the Team page) — the app consumes the resulting roles. Set
+  `SELF_SERVE_ORGS=1` on the Worker for hosted self-serve (any user with an
+  active org gets in with their org role; no allowlist redeploy); leave it off
+  for single-operator allowlist deployments. Desktop/webhook calls without
+  tenant headers keep the legacy behavior exactly.
+- **External sandboxes (Settings → External sandboxes)** — connect
+  **CodeSandbox** (`CODESANDBOX_API_TOKEN`, optional `CODESANDBOX_TEAM_ID`),
+  **Vercel Sandbox** (`VERCEL_TOKEN` + team/project) and **Upstash Box**
+  (`UPSTASH_BOX_API_KEY`) with per-provider connectivity tests
+  (`POST /config/test {provider: "codesandbox"|"vercel"|"upstash_box"}`), and
+  pick a default for ephemeral runs (`SANDBOX_DEFAULT_PROVIDER`:
+  `auto|vercel|box|codesandbox`). CodeSandbox has no REST exec API (SDK-only),
+  so its provider best-effort creates a preview sandbox, records
+  `sandbox_url`, then falls back to review-only with 0 CPU billed — never a
+  fabricated success. Design/Impeccable agents accept `sandbox: "codesandbox"`
+  (design degrades to text-only, Impeccable to a local scan, both logged).
+- **Web PR-detail page** — `/pulls/{owner}/{repo}/{n}` (from *PR inbox →
+  Detail*): walkthrough summary + effort + file table + sequence diagram,
+  readiness checklist, pre-merge checks, linked issues, findings with
+  dismiss/resolve/AI-fix, design screenshots, fix history — backed by
+  `GET /repos/{owner}/{name}/pulls/{pr}/detail`.
 
 ## Impeccable UI scan add-on
 
@@ -673,6 +720,9 @@ defaults.
 | `REDIS_URL` **or** `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | shared state (agents, runs, quota). `REDIS_URL` wins when both are set; FastAPI Cloud injects it from the Redis Cloud integration | unset = in-memory fallback |
 | `UPSTASH_BOX_API_KEY` | interactive (warm-box) runs | — |
 | `VERCEL_TOKEN` (or `VERCEL_API_TOKEN`), `VERCEL_TEAM_ID` | ephemeral sandbox runs | — |
+| `CODESANDBOX_API_TOKEN` (alias `CODESANDBOX_TOKEN`), `CODESANDBOX_TEAM_ID`, `CODESANDBOX_API_BASE` | CodeSandbox preview sandboxes (best-effort create + review fallback; no REST exec) | — |
+| `SANDBOX_DEFAULT_PROVIDER` | preferred sandbox for ephemeral runs: `auto` \| `vercel` \| `box` \| `codesandbox` \| `review_only` | `auto` |
+| `HOSTED_GITHUB_APP_SLUG` / `HOSTED_MODE=1` / `GITHUB_APP_PUBLIC=1` | hosted/shared public GitHub App mode (one operator App every org installs) | unset = BYO private App |
 | `BACKEND_API_TOKEN` | Bearer auth on agent/run/quota/config + `/config/test` + `/config/settings` + `/github-app/*` endpoints. Also the default key for encrypting secrets saved from the app | empty = open (local dev only; secrets cannot be saved from the app) |
 | `SETTINGS_ENCRYPTION_KEY` | Optional separate secret for encrypting settings saved from the app (so rotating the API token does not orphan them) | falls back to `BACKEND_API_TOKEN` |
 | `ALLOWED_ORIGINS` | CORS allowlist, comma-separated. Desktop dev: `tauri://localhost,http://tauri.localhost,http://localhost:1420`. Browsers need their origin listed. Most app calls go through the Rust proxy, but the live SSE stream opens directly from the webview and needs its origin here | `[]` (no cross-origin; set `*` only for local dev) |

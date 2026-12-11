@@ -11,6 +11,39 @@ const FP = "[A-Za-z0-9_-]{1,128}";
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
+export type Role = "admin" | "member" | "viewer";
+
+/**
+ * Authorization matrix (mirrored by the backend):
+ * - viewer: only GET/HEAD.
+ * - admin: everything.
+ * - member: everything except the admin-only operations below.
+ * `path` is without the /api prefix and without a query string.
+ */
+const ADMIN_ONLY: { method: string; re: RegExp }[] = [
+  { method: "PUT", re: /^\/config\/settings$/ },
+  { method: "POST", re: /^\/config\/test$/ },
+  { method: "POST", re: /^\/github-app(?:\/.*)?$/ },
+  { method: "POST", re: /^\/agents$/ },
+  { method: "PUT", re: /^\/agents\/[^/]+$/ },
+  { method: "DELETE", re: /^\/agents\/[^/]+$/ },
+  { method: "DELETE", re: /\/memory\/[^/]+$/ },
+  { method: "POST", re: /\/memory\/[^/]+\/approve$/ },
+  { method: "POST", re: /\/memory\/merge$/ },
+  { method: "POST", re: /\/memory\/decay$/ },
+  { method: "DELETE", re: /\/wiki\/index$/ },
+  { method: "POST", re: /^\/runs\/[^/]+\/approve$/ },
+];
+
+export function canAccess(role: Role, method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  const p = path.split("?")[0];
+  if (role === "admin") return true;
+  if (role === "viewer") return m === "GET" || m === "HEAD";
+  if (role !== "member") return m === "GET" || m === "HEAD"; // unknown role: fail closed to read-only
+  return !ADMIN_ONLY.some((rule) => rule.method === m && rule.re.test(p));
+}
+
 const RULES: [Method, string][] = [
   ["GET", "/health"],
   ["GET", "/quota"],
@@ -55,6 +88,10 @@ const RULES: [Method, string][] = [
   ["POST", `${REPO}/wiki/index`],
   ["DELETE", `${REPO}/wiki/index`],
   ["POST", `${REPO}/wiki/ask`],
+  ["GET", `${PR}/detail`],
+  ["GET", "/tenancy/me"],
+  ["GET", "/tenancy/members"],
+  ["GET", "/tenancy/audit"],
   ["GET", `${PR}/readiness`],
   ["POST", `${PR}/readiness/recompute`],
   ["GET", `${PR}/findings`],
