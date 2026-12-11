@@ -31,6 +31,7 @@ try:  # cwd=backend
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         llm_chat_request,
         llm_key_for,
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
+        adapt_llm_payload,
         _glob_matches,
         llm_chat_request,
         llm_key_for,
@@ -371,7 +373,7 @@ async def _synthesize_llm_overview(
             resp = await http.post(
                 llm_url,
                 headers=req_headers,
-                json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
+                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
             )
             text = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
             if (
@@ -769,7 +771,7 @@ async def ask_wiki(
                 resp = await http.post(
                     llm_url,
                     headers=req_headers,
-                    json={"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})},
+                    json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
                 )
                 if resp.status_code == 200:
                     answer_text = _extract_choice_content(resp.json()).strip()
