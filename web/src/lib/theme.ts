@@ -23,7 +23,7 @@ export function applyThemeMode(mode: ThemeMode): void {
   document.documentElement.classList.toggle("dark", isDark);
   document.documentElement.style.colorScheme = resolved;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", isDark ? "#0a1030" : "#f4f6fb");
+  if (meta) meta.setAttribute("content", isDark ? "#212121" : "#ffffff");
 }
 
 export function initTheme(): void {
