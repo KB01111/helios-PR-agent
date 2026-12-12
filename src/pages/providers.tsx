@@ -9,7 +9,7 @@ type Provider = "pr-agent" | "openrabbit";
 
 export function ProvidersPage({ active }: { active: boolean }) {
   const [paOut, setPaOut] = React.useState("Needs repo secret OPENROUTER_API_KEY.");
-  const [orOut, setOrOut] = React.useState("Model pinned: thinkingmachines/inkling-2-small:free (review_mode: both).");
+  const [orOut, setOrOut] = React.useState("Model pinned: meta/muse-ember-1.1:free (review_mode: both).");
 
   const check = async () => {
     setPaOut("Checking…");

@@ -65,7 +65,7 @@ export function ReviewPage({ active }: { active: boolean }) {
       llmProvider: id,
       modelChoice: defaultModelFor(id),
       customModel: "",
-      fallbacks: id === "openrouter" ? "openrouter/free" : defaultModelFor(id),
+      fallbacks: id === "openrouter" ? "openrouter/thinkingmachines/inkling-2-small:free" : defaultModelFor(id),
     });
 
   const runLocal = async () => {
