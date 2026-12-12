@@ -1,11 +1,11 @@
 name: Deploy PR Agent dashboard
 
+# Production (https://dashboard.kbhelios.dpdns.org) is always the latest main.
+# Every push to main deploys; no path filter, so the live Worker never lags main.
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - "web/**"
-      - ".github/workflows/deploy-dashboard.yml"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.ref_name == vars.PR_AGENT_DASHBOARD_DEPLOY_BRANCH
+    # Only main can reach production, including manual runs. Other branches never ship to live.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     defaults:
       run:
