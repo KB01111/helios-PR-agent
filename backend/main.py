@@ -3159,6 +3159,10 @@ def quota(request: Request) -> dict[str, Any]:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    # Provider/model saved from the dashboard live in the shared settings doc and are only
+    # overlaid onto os.environ by refresh() (rate limited, never raises). Without this the
+    # sidebar kept showing the process-start LLM_MODEL (e.g. openrouter/free) after a switch.
+    runtime_settings.refresh()
     return {
         "ok": True,
         "store": store.backend_mode(),

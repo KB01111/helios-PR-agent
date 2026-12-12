@@ -9,7 +9,7 @@ export const cn = (...c: ClassValue[]) => twMerge(clsx(c));
 export type BtnVariant = "primary" | "secondary" | "outline" | "ghost" | "destructive" | "subtle";
 const BTN: Record<BtnVariant, string> = {
   primary:
-    "bg-primary text-primary-foreground hover:bg-primary/90",
+    "bg-primary text-primary-foreground shadow-[inset_0_1px_0_rgb(255_255_255/0.18),0_1px_2px_rgb(0_0_0/0.2)] hover:bg-primary/90 hover:shadow-[inset_0_1px_0_rgb(255_255_255/0.22),0_4px_12px_-4px_color-mix(in_oklab,var(--primary)_70%,transparent)]",
   secondary: "bg-secondary text-secondary-foreground border border-border/60 hover:bg-secondary/80",
   outline: "border border-border bg-card text-foreground shadow-2xs hover:bg-accent hover:text-accent-foreground hover:border-border/90",
   ghost: "text-foreground/85 hover:bg-accent hover:text-accent-foreground",
@@ -21,7 +21,7 @@ const BTN: Record<BtnVariant, string> = {
 /** Button styling shared by <Button> and button-styled anchors (single interactive element). */
 export function buttonClasses(variant: BtnVariant = "primary", size: "xs" | "sm" | "md" | "lg" = "md", className?: string): string {
   return cn(
-    "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
+    "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
     size === "xs"
       ? "h-7 px-2 text-xs [&_svg]:size-3.5"
       : size === "sm"
@@ -188,7 +188,7 @@ export function Switch({
     >
       <span
         className={cn(
-          "inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
+          "inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.34,1.4,0.64,1)]",
           checked ? "translate-x-4.5" : "translate-x-0.5",
         )}
       />
@@ -617,7 +617,7 @@ export function SegmentedControl<T extends string>({
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-lg bg-muted/75", className)} />;
+  return <div className={cn("skeleton rounded-lg bg-muted/75", className)} />;
 }
 
 export function PageSkeleton({ cards = 4 }: { cards?: number }) {
@@ -699,7 +699,7 @@ export function Empty({ title, icon, action, children }: { title: string; icon?:
   return (
     <div className="flex flex-col items-center px-6 py-12 text-center">
       {icon && (
-        <div className="mb-3.5 flex size-11 items-center justify-center rounded-xl border border-border bg-surface-subtle text-muted-foreground [&_svg]:size-5">
+        <div className="animate-rise-in mb-3.5 flex size-11 items-center justify-center rounded-xl border border-border bg-surface-subtle text-muted-foreground [&_svg]:size-5">
           {icon}
         </div>
       )}
@@ -777,7 +777,7 @@ export function Dialog({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 sm:p-10"
+      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-[2px] sm:p-10"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
