@@ -25,6 +25,9 @@ def _in_memory_store(monkeypatch):
     import github_app
 
     github_app.clear_token_cache()
+    import gh_http
+
+    gh_http.reset_state()
     import runtime_settings
 
     runtime_settings.reset_for_tests()

@@ -13,6 +13,12 @@ from typing import Any
 
 import httpx
 
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
 from .safety import safe_label, safe_repo
 
 try:  # cwd=backend
@@ -582,7 +588,7 @@ class ReviewOnlyProvider:
         diff = ""
         fallback_notes: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with gh_http.client(timeout=30.0) as client:
                 resp = await client.get(
                     f"{GITHUB_API}/repos/{repo}/pulls/{pr_number}",
                     headers={
@@ -641,7 +647,7 @@ class ReviewOnlyProvider:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ]
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with gh_http.client(timeout=120.0) as client:
                 resp = await client.post(
                     llm_url,
                     headers=req_headers,
@@ -689,7 +695,7 @@ class ReviewOnlyProvider:
                 "Accept": "application/vnd.github+json",
             }
             comments_url = f"{GITHUB_API}/repos/{repo}/issues/{pr_number}/comments"
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with gh_http.client(timeout=30.0) as client:
                 existing_id = await _find_previous_review(client, comments_url, headers, marker)
                 if existing_id:
                     resp = await client.patch(
@@ -752,7 +758,7 @@ async def _head_moved(repo: str, pr_number: int, sha: Any, token: str) -> bool:
     if not sha:
         return False
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with gh_http.client(timeout=30.0) as client:
             resp = await client.get(
                 f"{GITHUB_API}/repos/{repo}/pulls/{pr_number}",
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},

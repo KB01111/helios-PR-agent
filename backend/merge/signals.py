@@ -16,6 +16,12 @@ import urllib.parse
 from typing import Any
 
 import httpx
+
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
 from pydantic import BaseModel, Field
 
 try:  # cwd=backend
@@ -622,7 +628,7 @@ async def collect_signals(
     own_client = client is None
     if token:
         headers = _gh_headers(token)
-        http = client or httpx.AsyncClient(timeout=20.0)
+        http = client or gh_http.client(timeout=20.0)
         try:
             if not pr:
                 fetched_pr = await _gh_get_json(

@@ -29,6 +29,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import datamodel as dm
     import events
     import github_app
@@ -1403,7 +1409,7 @@ async def publish_readiness(
                 )
 
                 own_client = client is None
-                http = client or httpx.AsyncClient(timeout=20.0)
+                http = client or gh_http.client(timeout=20.0)
                 try:
                     if resolved_kind == "app":
                         check_result = await _publish_check_run(

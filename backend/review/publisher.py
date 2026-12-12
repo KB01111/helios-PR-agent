@@ -24,6 +24,12 @@ from typing import Any, Iterable, Sequence
 
 import httpx
 
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
     import github_app
@@ -921,7 +927,7 @@ async def publish_review(
     summary_error: str | None = None
 
     own = client is None
-    http_client = client or httpx.AsyncClient(timeout=30.0)
+    http_client = client or gh_http.client(timeout=30.0)
     try:
         # 1. Post ONE PR review with inline comments when there are new findings
         if findings_list and not allow_inline:
@@ -1521,7 +1527,7 @@ async def run_structured_review(
     action = str(pr_context.get("action") or "").strip()
 
     own_gh = github_client is None
-    gh = github_client or httpx.AsyncClient(timeout=30.0)
+    gh = github_client or gh_http.client(timeout=30.0)
     publication = AsyncExitStack()
     try:
         # Best-effort metadata hydration if base_ref or head_sha missing

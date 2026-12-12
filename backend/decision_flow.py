@@ -28,6 +28,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Literal
 
 import httpx
+
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
@@ -189,7 +195,7 @@ async def fetch_facts(repo: str, pr_number: int, title: str) -> dict[str, Any] |
     truncated = False
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"}
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with gh_http.client(timeout=20.0) as client:
             for page in range(1, 4):
                 resp = await client.get(
                     f"https://api.github.com/repos/{repo}/pulls/{pr_number}/files",

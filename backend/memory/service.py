@@ -22,6 +22,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
 from pydantic import ValidationError
 
 try:  # Python 3.11+
@@ -1555,9 +1561,31 @@ async def bootstrap_repo(
     absent: set[str] = set()
     fetch_errors: dict[str, str] = {}
     contents_access_confirmed = False
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=20.0)
     async with client_cm as http:
-        for path in BOOTSTRAP_FILES:
+        # One root listing tells us which bootstrap files exist (and proves
+        # Contents access), so absent files cost no request. If the listing
+        # is unavailable, every file is requested as before.
+        to_fetch: tuple[str, ...] = BOOTSTRAP_FILES
+        try:
+            listing = await http.get(f"{GITHUB_API}/repos/{repo}/contents", headers=headers)
+            entries = listing.json() if listing.status_code == 200 else None
+        except Exception as exc:
+            log.debug("memory.bootstrap: root listing for %s failed (%s)", repo, type(exc).__name__)
+            entries = None
+        if isinstance(entries, list):
+            present = {
+                str(e.get("path") or e.get("name") or "")
+                for e in entries
+                if isinstance(e, dict) and e.get("type") == "file"
+            }
+            contents_access_confirmed = True
+            # GitHub caps directory listings at 1,000 entries. At the cap,
+            # fetch unlisted files individually before declaring them absent.
+            if len(entries) < 1_000:
+                absent.update(path for path in BOOTSTRAP_FILES if path not in present)
+                to_fetch = tuple(path for path in BOOTSTRAP_FILES if path in present)
+        for path in to_fetch:
             try:
                 resp = await http.get(
                     f"{GITHUB_API}/repos/{repo}/contents/{path}",

@@ -23,6 +23,12 @@ from typing import Any, Callable
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import datamodel as dm
     import events
     import github_app
@@ -497,7 +503,7 @@ async def _answer_question(
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=60.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=60.0)
     async with client_cm as http:
         pr_title, diff_snippet = await _fetch_pr_context(http, repo, pr_number, token)
 
@@ -615,7 +621,7 @@ async def _post_github_reply(
         "X-GitHub-Api-Version": "2022-11-28",
     }
     tagged_body = body if SELF_MARKER_PREFIX in body else f"{body}\n\n{CHAT_REPLY_MARKER}"
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=30.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=30.0)
     async with client_cm as http:
         reply_target = in_reply_to or comment_id
         if is_review_comment and reply_target:
@@ -936,7 +942,7 @@ async def handle_pr_mention(
         result["describe"] = meta
         updated_pr = False
         if apply_body and meta.get("ok") and token:
-            client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=30.0)
+            client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=30.0)
             async with client_cm as http:
                 try:
                     presp = await http.patch(
@@ -981,7 +987,7 @@ async def handle_pr_mention(
                 except ImportError:
                     from backend.review.diff import parse_unified_diff  # type: ignore[no-redef]
                     from backend.review.scanner import scan_parsed_diff  # type: ignore[no-redef]
-                client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=30.0)
+                client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=30.0)
                 async with client_cm as http:
                     _, raw_diff = await _fetch_pr_context(http, repo, pr_num, token)
                 if raw_diff:
@@ -1037,7 +1043,7 @@ async def handle_pr_mention(
         if effective_mode in ("push", "stacked"):
             # Association alone does not prove repository write access; a
             # read-only collaborator must not be able to modify the PR branch.
-            if not await events._actor_has_write_permission(repo, clean_author):
+            if not await events._actor_has_write_permission(repo, clean_author, fresh=True):
                 effective_mode = "preview"
                 permission_downgraded = True
 
