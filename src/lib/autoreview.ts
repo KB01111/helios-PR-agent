@@ -20,7 +20,7 @@ export interface WorkflowOptions {
 
 export const DEFAULT_OPTIONS: WorkflowOptions = {
   model: DEFAULT_MODEL,
-  fallback_models: ["openrouter/free"],
+  fallback_models: ["openrouter/thinkingmachines/inkling-2-small:free"],
   max_tokens: 200000,
   reasoning_effort: "low",
   auto_review: true,

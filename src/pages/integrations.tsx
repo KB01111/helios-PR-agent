@@ -20,6 +20,7 @@ import {
   AsyncButton,
   ButtonRow,
   Console,
+  CopyButton,
   Field,
   FieldGrid,
   Hint,
@@ -72,7 +73,7 @@ import { toastErr, toastOk } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 type Dot = "ok" | "warn" | "err" | "idle";
-type ProviderKey = "github" | "vercel" | "upstash_box" | "redis" | "openrouter" | "commandcode" | "opencode_go";
+type ProviderKey = "github" | "vercel" | "upstash_box" | "codesandbox" | "redis" | "openrouter" | "commandcode" | "opencode_go";
 
 /* ------------------------------------------------------------------ */
 /* Connections                                                         */
@@ -116,6 +117,8 @@ const EMPTY_DRAFTS = {
   vercelClientId: "",
   vercelClientSecret: "",
   boxKey: "",
+  csKey: "",
+  csTeam: "",
   redisConn: "",
   redisUrl: "",
   redisToken: "",
@@ -164,6 +167,7 @@ function ConnectionsCard({
     github: "warn",
     vercel: "warn",
     upstash_box: "warn",
+    codesandbox: "warn",
     redis: "warn",
     openrouter: "warn",
     commandcode: "warn",
@@ -229,6 +233,7 @@ function ConnectionsCard({
       ),
       vercel: !!vercel.configured,
       box: !!(data && data.upstash_box && data.upstash_box.configured),
+      codesandbox: !!(data && data.codesandbox && data.codesandbox.configured),
       redis: !!redis.configured,
       openrouter: !!(data && data.openrouter && data.openrouter.configured),
       commandcode: !!(data && data.commandcode && data.commandcode.configured),
@@ -238,14 +243,15 @@ function ConnectionsCard({
       github: ok.githubFull ? "ok" : "warn",
       vercel: ok.vercel ? "ok" : "warn",
       upstash_box: ok.box ? "ok" : "warn",
+      codesandbox: ok.codesandbox ? "ok" : "warn",
       redis: ok.redis ? "ok" : "warn",
       openrouter: ok.openrouter ? "ok" : "warn",
       commandcode: ok.commandcode ? "ok" : "warn",
       opencode_go: ok.opencodeGo ? "ok" : "warn",
     });
-    const all = [ok.githubFull, ok.vercel, ok.box, ok.redis, ok.openrouter, ok.commandcode, ok.opencodeGo];
+    const all = [ok.githubFull, ok.vercel, ok.box, ok.codesandbox, ok.redis, ok.openrouter, ok.commandcode, ok.opencodeGo];
     const n = all.filter(Boolean).length;
-    setBadge({ text: `${n}/7 connected`, tone: n === 7 ? "success" : "outline" });
+    setBadge({ text: `${n}/8 connected`, tone: n === 8 ? "success" : "outline" });
     setRedisSummary(
       ok.redis
         ? `${redis.mode || "redis"} via ${redis.source || "env"}`
@@ -281,6 +287,7 @@ function ConnectionsCard({
         }`,
         `vercel: ${ok.vercel ? "configured" + (vercel.team_set ? " (team scoped)" : "") : "not configured"}`,
         `upstash_box: ${ok.box ? "configured" : "not configured"}`,
+        `codesandbox: ${ok.codesandbox ? "configured" : "not configured"}`,
         `redis: ${
           ok.redis
             ? `configured (mode=${redis.mode || "?"}, source=${redis.source || "?"})`
@@ -1124,6 +1131,46 @@ function ConnectionsCard({
           </ButtonRow>
         </div>
 
+        {/* CodeSandbox */}
+        <div className="bg-card/50 grid content-start gap-3 rounded-lg border p-4">
+          <ConnectionHead name="CodeSandbox" hint="External sandbox previews (codesandbox.io)" dot={dots.codesandbox} onTest={test("codesandbox")} />
+          <Field label="CodeSandbox API token" htmlFor="int-cs-key">
+            <SecretInput
+              id="int-cs-key"
+              value={drafts.csKey}
+              placeholder="cs_… / sandbox token"
+              onChange={(e) => patch({ csKey: e.target.value })}
+            />
+          </Field>
+          <Field label="Team ID (optional)" htmlFor="int-cs-team" hint="Scope sandboxes to a CodeSandbox team/workspace.">
+            <Input
+              id="int-cs-team"
+              value={drafts.csTeam}
+              placeholder="team_…"
+              autoComplete="off"
+              onChange={(e) => patch({ csTeam: e.target.value })}
+            />
+          </Field>
+          <ButtonRow>
+            <AsyncButton
+              size="sm"
+              onClick={save(
+                [
+                  ["CODESANDBOX_API_TOKEN", "csKey"],
+                  ["CODESANDBOX_TEAM_ID", "csTeam"],
+                ],
+                "CodeSandbox",
+                ["csTeam"],
+              )}
+            >
+              <Plug /> Save CodeSandbox token
+            </AsyncButton>
+            <Button type="button" variant="ghost" size="sm" onClick={() => openUrl("https://codesandbox.io")}>
+              <ExternalLink /> Open CodeSandbox
+            </Button>
+          </ButtonRow>
+        </div>
+
         {/* Redis */}
         <div className="bg-card/50 grid content-start gap-3 rounded-lg border p-4">
           <ConnectionHead
@@ -1420,6 +1467,7 @@ function RepoSetupCard({ orKeyDraft }: { orKeyDraft: string }) {
               variant="link"
               size="xs"
               className="h-auto px-0"
+              aria-expanded={switchOpen}
               onClick={() => setSwitchOpen((v) => !v)}
             >
               {switchOpen ? "Hide sign-in" : "Switch account"}
@@ -1614,16 +1662,6 @@ function WebhookCard() {
   const base = resolvePublicWebhookBase(cloudBase, backend);
   const url = base ? base + "/webhooks/github" : "https://<cloud-app>/webhooks/github";
 
-  const copy = async () => {
-    if (!base) return toastErr("Webhook URL", "Enter a public HTTPS base URL first.");
-    try {
-      await navigator.clipboard.writeText(url);
-      toastOk("Copied", url);
-    } catch {
-      toastErr("Copy failed", url);
-    }
-  };
-
   return (
     <Section
       title="GitHub webhook URL"
@@ -1635,9 +1673,13 @@ function WebhookCard() {
       }
       action={<Badge variant="outline">copy-paste</Badge>}
       footer={
-        <Button type="button" variant="outline" size="sm" onClick={copy}>
-          <ClipboardCopy /> Copy webhook URL
-        </Button>
+        base ? (
+          <CopyButton value={url} label="Copy webhook URL" toastTitle={url} />
+        ) : (
+          <Button type="button" variant="outline" size="sm" disabled title="Enter a public HTTPS base URL first.">
+            <ClipboardCopy /> Copy webhook URL
+          </Button>
+        )
       }
     >
       <Field

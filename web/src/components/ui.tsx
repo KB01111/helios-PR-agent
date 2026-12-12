@@ -1,6 +1,6 @@
 // Design system UI primitives styled with Tailwind v4 semantic tokens.
 import { clsx, type ClassValue } from "clsx";
-import { Check, CheckCircle, CircleNotch, Copy, Sparkle, WarningCircle, X } from "@phosphor-icons/react";
+import { Check, CheckCircle, CircleNotch, Copy, WarningCircle, X } from "@phosphor-icons/react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { twMerge } from "tailwind-merge";
 
@@ -9,14 +9,30 @@ export const cn = (...c: ClassValue[]) => twMerge(clsx(c));
 export type BtnVariant = "primary" | "secondary" | "outline" | "ghost" | "destructive" | "subtle";
 const BTN: Record<BtnVariant, string> = {
   primary:
-    "bg-primary text-primary-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.22),0_1px_2px_0_rgba(0,0,0,0.16)] hover:bg-primary/92 active:scale-[0.99]",
+    "bg-primary text-primary-foreground shadow-[inset_0_1px_0_rgb(255_255_255/0.18),0_1px_2px_rgb(0_0_0/0.2)] hover:bg-primary/90 hover:shadow-[inset_0_1px_0_rgb(255_255_255/0.22),0_4px_12px_-4px_color-mix(in_oklab,var(--primary)_70%,transparent)]",
   secondary: "bg-secondary text-secondary-foreground border border-border/60 hover:bg-secondary/80",
   outline: "border border-border bg-card text-foreground shadow-2xs hover:bg-accent hover:text-accent-foreground hover:border-border/90",
   ghost: "text-foreground/85 hover:bg-accent hover:text-accent-foreground",
-  subtle: "bg-primary/10 text-primary border border-primary/20 hover:bg-primary/16",
+  subtle: "bg-primary/10 text-primary-ink border border-primary/20 hover:bg-primary/16",
   destructive:
-    "bg-destructive text-white shadow-[inset_0_1px_0_0_rgba(255,255,255,0.18),0_1px_2px_0_rgba(0,0,0,0.18)] hover:bg-destructive/92 active:scale-[0.99]",
+    "bg-destructive text-white hover:bg-destructive/90",
 };
+
+/** Button styling shared by <Button> and button-styled anchors (single interactive element). */
+export function buttonClasses(variant: BtnVariant = "primary", size: "xs" | "sm" | "md" | "lg" = "md", className?: string): string {
+  return cn(
+    "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
+    size === "xs"
+      ? "h-7 px-2 text-xs [&_svg]:size-3.5"
+      : size === "sm"
+        ? "h-8 px-2.5 text-xs [&_svg]:size-3.5"
+        : size === "lg"
+          ? "h-10 px-4 text-sm [&_svg]:size-4"
+          : "h-9 px-3.5 text-sm [&_svg]:size-4",
+    BTN[variant],
+    className,
+  );
+}
 
 export function Button({
   variant = "primary",
@@ -28,22 +44,7 @@ export function Button({
   ...p
 }: ComponentProps<"button"> & { variant?: BtnVariant; size?: "xs" | "sm" | "md" | "lg"; busy?: boolean }) {
   return (
-    <button
-      {...p}
-      disabled={disabled || busy}
-      className={cn(
-        "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-all focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:shrink-0",
-        size === "xs"
-          ? "h-7 px-2 text-xs [&_svg]:size-3.5"
-          : size === "sm"
-            ? "h-8 px-2.5 text-xs [&_svg]:size-3.5"
-            : size === "lg"
-              ? "h-10 px-4 text-sm [&_svg]:size-4"
-              : "h-9 px-3.5 text-sm [&_svg]:size-4",
-        BTN[variant],
-        className,
-      )}
-    >
+    <button {...p} disabled={disabled || busy} className={buttonClasses(variant, size, className)}>
       {busy && <CircleNotch className="animate-spin" />}
       {children}
     </button>
@@ -70,16 +71,12 @@ export function CardHeader({
   className?: string;
 }) {
   return (
-    <div className={cn("flex flex-wrap items-start justify-between gap-3 border-b border-border/80 px-5 py-4", className)}>
+    <div className={cn("flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/60 px-5 py-3.5", className)}>
       <div className="flex min-w-0 items-start gap-2.5">
-        {icon && (
-          <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-surface-subtle text-muted-foreground [&_svg]:size-4">
-            {icon}
-          </div>
-        )}
+        {icon && <div className="mt-[3px] shrink-0 text-muted-foreground [&_svg]:size-4">{icon}</div>}
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{title}</h2>
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>
             {badge}
           </div>
           {description && <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</p>}
@@ -124,7 +121,7 @@ export function Input({ className, ...p }: ComponentProps<"input">) {
     <input
       {...p}
       className={cn(
-        "h-9 w-full min-w-0 rounded-lg border border-input bg-surface-subtle/80 px-3 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring/25 aria-[invalid=true]:border-destructive",
+        "h-9 w-full min-w-0 rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 aria-[invalid=true]:border-destructive",
         className,
       )}
     />
@@ -136,7 +133,7 @@ export function Textarea({ className, ...p }: ComponentProps<"textarea">) {
     <textarea
       {...p}
       className={cn(
-        "min-h-20 w-full rounded-lg border border-input bg-surface-subtle/80 px-3 py-2 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring/25",
+        "min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
         className,
       )}
     />
@@ -148,7 +145,7 @@ export function Select({ className, ...p }: ComponentProps<"select">) {
     <select
       {...p}
       className={cn(
-        "h-9 rounded-lg border border-input bg-card px-2.5 text-sm text-foreground shadow-2xs transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
+        "h-9 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground shadow-2xs transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
         className,
       )}
     />
@@ -191,7 +188,7 @@ export function Switch({
     >
       <span
         className={cn(
-          "inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
+          "inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.34,1.4,0.64,1)]",
           checked ? "translate-x-4.5" : "translate-x-0.5",
         )}
       />
@@ -206,7 +203,7 @@ const TONE: Record<Tone, string> = {
   warning: "bg-warning/12 text-warning ring-1 ring-inset ring-warning/25",
   danger: "bg-destructive/12 text-destructive ring-1 ring-inset ring-destructive/25",
   info: "bg-info/12 text-info ring-1 ring-inset ring-info/25",
-  accent: "bg-primary/12 text-primary ring-1 ring-inset ring-primary/25",
+  accent: "bg-primary/12 text-primary-ink ring-1 ring-inset ring-primary/25",
 };
 
 const DOT_TONE: Record<Tone, string> = {
@@ -282,12 +279,11 @@ export function FeaturePreviewBadge({
       className={cn(
         "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ring-1 ring-inset",
         tone === "accent"
-          ? "bg-primary/12 text-primary ring-primary/30"
+          ? "bg-primary/12 text-primary-ink ring-primary/30"
           : "bg-info/12 text-info ring-info/30",
         className,
       )}
     >
-      <Sparkle className="size-2.5 shrink-0" />
       {label}
     </span>
   );
@@ -301,6 +297,7 @@ export function KpiCard({
   icon,
   tone = "neutral",
   onClick,
+  selected,
   className,
 }: {
   label: string;
@@ -310,32 +307,30 @@ export function KpiCard({
   icon?: ReactNode;
   tone?: Tone;
   onClick?: () => void;
+  /** Marks a clickable KPI as the active filter (announced + washed in a strip). */
+  selected?: boolean;
   className?: string;
 }) {
   const iconTone: Record<Tone, string> = {
-    neutral: "bg-surface-subtle text-muted-foreground border-border/80",
-    success: "bg-success/10 text-success border-success/20",
-    warning: "bg-warning/10 text-warning border-warning/20",
-    danger: "bg-destructive/10 text-destructive border-destructive/20",
-    info: "bg-info/10 text-info border-info/20",
-    accent: "bg-primary/10 text-primary border-primary/20",
+    neutral: "text-muted-foreground",
+    success: "text-success",
+    warning: "text-warning",
+    danger: "text-destructive",
+    info: "text-info",
+    accent: "text-primary-ink",
   };
 
   const inner = (
     <>
-      <div className="flex items-start justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{label}</span>
-        {icon && (
-          <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border [&_svg]:size-3.5", iconTone[tone])}>
-            {icon}
-          </span>
-        )}
+      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        {icon && <span className={cn("shrink-0 [&_svg]:size-3.5", iconTone[tone])}>{icon}</span>}
+        <span className="truncate">{label}</span>
       </div>
-      <div className="mt-2 flex items-baseline justify-between gap-2">
-        <div className="font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</div>
+      <div className="mt-2 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+        <div className="text-[1.7rem] leading-none font-semibold tracking-tight tabular-nums text-foreground">{value}</div>
         {delta && <Badge tone={delta.tone ?? "neutral"}>{delta.label}</Badge>}
       </div>
-      {hint && <p className="mt-1.5 text-xs text-muted-foreground">{hint}</p>}
+      {hint && <p className="mt-2 text-xs leading-snug text-muted-foreground">{hint}</p>}
     </>
   );
 
@@ -344,8 +339,9 @@ export function KpiCard({
       <button
         type="button"
         onClick={onClick}
+        aria-pressed={selected}
         className={cn(
-          "surface-panel group w-full cursor-pointer rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/40 hover:bg-surface-elevated focus-visible:ring-2 focus-visible:ring-ring/60",
+          "surface-panel group w-full cursor-pointer rounded-xl border border-border bg-card p-4 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring/60",
           className,
         )}
       >
@@ -361,12 +357,7 @@ export const StatCard = KpiCard;
 
 export function FilterBar({ children, actions, className }: { children: ReactNode; actions?: ReactNode; className?: string }) {
   return (
-    <div
-      className={cn(
-        "flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-surface-subtle/60 px-3 py-2.5",
-        className,
-      )}
-    >
+    <div className={cn("flex flex-wrap items-center justify-between gap-2.5", className)}>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{children}</div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
@@ -392,7 +383,7 @@ export function CodeChip({
   const toast = useToast();
   const toneCls =
     tone === "accent"
-      ? "border-primary/25 bg-primary/8 text-primary"
+      ? "border-primary/25 bg-primary/8 text-primary-ink"
       : tone === "info"
         ? "border-info/25 bg-info/8 text-info"
         : "border-border/80 bg-surface-subtle text-foreground/90";
@@ -626,7 +617,7 @@ export function SegmentedControl<T extends string>({
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-lg bg-muted/75", className)} />;
+  return <div className={cn("skeleton rounded-lg bg-muted/75", className)} />;
 }
 
 export function PageSkeleton({ cards = 4 }: { cards?: number }) {
@@ -682,7 +673,7 @@ export function CopyButton({
 export function Spinner({ label = "Loading…" }: { label?: string }) {
   return (
     <div className="flex items-center gap-2.5 p-6 text-sm text-muted-foreground">
-      <CircleNotch className="size-4 animate-spin text-primary" />
+      <CircleNotch className="size-4 animate-spin text-primary-ink" />
       <span>{label}</span>
     </div>
   );
@@ -708,7 +699,7 @@ export function Empty({ title, icon, action, children }: { title: string; icon?:
   return (
     <div className="flex flex-col items-center px-6 py-12 text-center">
       {icon && (
-        <div className="mb-3.5 flex size-11 items-center justify-center rounded-xl border border-border bg-surface-subtle text-muted-foreground [&_svg]:size-5">
+        <div className="animate-rise-in mb-3.5 flex size-11 items-center justify-center rounded-xl border border-border bg-surface-subtle text-muted-foreground [&_svg]:size-5">
           {icon}
         </div>
       )}
@@ -786,7 +777,7 @@ export function Dialog({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-[3px] sm:p-10"
+      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-[2px] sm:p-10"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
@@ -851,17 +842,18 @@ export function ConfirmDialog({
 
 /* ------------------------------------------------------------- toasts */
 
-type Toast = { id: number; text: string; tone: "success" | "error" };
-const ToastCtx = createContext<(text: string, tone?: Toast["tone"]) => void>(() => {});
+type ToastAction = { label: string; run: () => void };
+type Toast = { id: number; text: string; tone: "success" | "error"; action?: ToastAction };
+const ToastCtx = createContext<(text: string, tone?: Toast["tone"], action?: ToastAction) => void>(() => {});
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<Toast[]>([]);
   const dismiss = useCallback((id: number) => setItems((xs) => xs.filter((x) => x.id !== id)), []);
   const push = useCallback(
-    (text: string, tone: Toast["tone"] = "success") => {
+    (text: string, tone: Toast["tone"] = "success", action?: ToastAction) => {
       const id = Date.now() + Math.random();
-      setItems((xs) => [...xs.slice(-4), { id, text, tone }]);
-      setTimeout(() => dismiss(id), tone === "error" ? 7000 : 3500);
+      setItems((xs) => [...xs.slice(-4), { id, text, tone, action }]);
+      if (!action) setTimeout(() => dismiss(id), tone === "error" ? 7000 : 3500);
     },
     [dismiss],
   );
@@ -883,6 +875,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               <CheckCircle className="mt-0.5 size-4 shrink-0 text-success" />
             )}
             <span className="min-w-0 flex-1 break-words">{t.text}</span>
+            {t.action && (
+              <button
+                type="button"
+                className="shrink-0 cursor-pointer font-medium underline"
+                onClick={() => {
+                  dismiss(t.id);
+                  t.action?.run();
+                }}
+              >
+                {t.action.label}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => dismiss(t.id)}

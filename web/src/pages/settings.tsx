@@ -18,6 +18,7 @@ import { PageTitle } from "@/components/page";
 import {
   Badge,
   Button,
+  buttonClasses,
   CodeChip,
   ErrorBox,
   Field,
@@ -40,8 +41,8 @@ const PROVIDERS = [
     label: "OpenRouter",
     key: "OPENROUTER_API_KEY",
     presets: [
-      { id: "thinkingmachines/inkling-2-small:free", label: "Inkling 2 Small (free default)" },
-      { id: "openrouter/free", label: "OpenRouter Auto Free" },
+      { id: "meta/muse-ember-1.1:free", label: "Muse Ember 1.1 Free (default)" },
+      { id: "thinkingmachines/inkling-2-small:free", label: "Inkling 2 Small (free fallback)" },
       { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
       { id: "openai/gpt-4.1-mini", label: "GPT-4.1 Mini" },
     ],
@@ -83,6 +84,7 @@ const SECRET_LABELS: Record<string, string> = {
   GITHUB_APP_WEBHOOK_SECRET: "GitHub App webhook secret",
   UPSTASH_BOX_API_KEY: "Upstash Box API key",
   VERCEL_TOKEN: "Vercel token",
+  CODESANDBOX_API_TOKEN: "CodeSandbox API token",
 };
 
 const TESTS: { id: string; label: string; group: string }[] = [
@@ -94,6 +96,7 @@ const TESTS: { id: string; label: string; group: string }[] = [
   { id: "opencode_zen", label: "OpenCode Zen", group: "LLM" },
   { id: "vercel", label: "Vercel Sandbox", group: "Runtime" },
   { id: "upstash_box", label: "Upstash Box", group: "Runtime" },
+  { id: "codesandbox", label: "CodeSandbox", group: "Runtime" },
 ];
 
 export default function SettingsPage() {
@@ -107,6 +110,16 @@ export default function SettingsPage() {
   const [model, setModel] = useState("");
   const [appId, setAppId] = useState("");
   const [appSlug, setAppSlug] = useState("");
+  const [vercelTeamDraft, setVercelTeamDraft] = useState<string | null>(null);
+  const [vercelProjectDraft, setVercelProjectDraft] = useState<string | null>(null);
+  const vercelTeam = vercelTeamDraft ?? q.data?.values.VERCEL_TEAM_ID ?? "";
+  const vercelProject = vercelProjectDraft ?? q.data?.values.VERCEL_PROJECT_ID ?? "";
+  const [csTeamDraft, setCsTeamDraft] = useState<string | null>(null);
+  const [csBaseDraft, setCsBaseDraft] = useState<string | null>(null);
+  const csTeam = csTeamDraft ?? q.data?.values.CODESANDBOX_TEAM_ID ?? "";
+  const csBase = csBaseDraft ?? q.data?.values.CODESANDBOX_API_BASE ?? "";
+  const [sandboxProviderDraft, setSandboxProviderDraft] = useState<string | null>(null);
+  const sandboxProvider = sandboxProviderDraft ?? q.data?.values.SANDBOX_DEFAULT_PROVIDER ?? "auto";
   const [secret, setSecret] = useState({ key: "OPENROUTER_API_KEY", value: "" });
   const [zenKey, setZenKey] = useState("");
   const [hookBase, setHookBase] = useState("");
@@ -253,21 +266,21 @@ export default function SettingsPage() {
         >
           <ol className="grid gap-3 text-sm text-muted-foreground sm:grid-cols-3">
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">1</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">1</span>
               <span>
                 Create a free key at{" "}
-                <a className="font-medium text-primary underline-offset-2 hover:underline" href="https://opencode.ai/auth" target="_blank" rel="noreferrer">
+                <a className="font-medium text-primary-ink underline-offset-2 hover:underline" href="https://opencode.ai/auth" target="_blank" rel="noreferrer">
                   opencode.ai/auth <ArrowSquareOut className="inline size-3" />
                 </a>
                 . Your existing OpenCode key works too.
               </span>
             </li>
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">2</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">2</span>
               <span>Paste it below. It is stored encrypted and never shown again.</span>
             </li>
             <li className="flex gap-2.5">
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">3</span>
+              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary-ink">3</span>
               <span>Press <strong className="font-semibold text-foreground">Activate &amp; test</strong>. We switch the model and run a live check.</span>
             </li>
           </ol>
@@ -365,7 +378,7 @@ export default function SettingsPage() {
                       className={cn(
                         "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                         active
-                          ? "border-primary/60 bg-primary/12 text-primary"
+                          ? "border-primary/60 bg-primary/12 text-primary-ink"
                           : "border-border bg-surface-subtle/60 text-muted-foreground hover:border-border/90 hover:text-foreground",
                       )}
                     >
@@ -389,13 +402,114 @@ export default function SettingsPage() {
           </form>
         </SectionCard>
 
-        {/* 2. Encrypted Secrets Vault */}
+        <div className="grid gap-5">
+          <SectionCard
+            icon={<HardDrives />}
+            title="External sandboxes"
+            description="Runtime providers for design previews and fix execution. Tokens live in Encrypted secrets."
+          >
+            <form
+              className="mb-4 grid gap-3 border-b border-border/70 pb-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void save({ SANDBOX_DEFAULT_PROVIDER: sandboxProvider || "auto" }, "Default sandbox provider saved").then((ok) => {
+                  if (ok) setSandboxProviderDraft(null);
+                });
+              }}
+            >
+              <Field label="Default sandbox provider" hint="Auto preserves each agent's runtime-mode routing (ephemeral → Vercel Sandbox, interactive → Upstash Box); if Vercel has no token but CodeSandbox does, ephemeral runs use CodeSandbox. Choosing a provider overrides the ephemeral choice.">
+                <div className="flex gap-2">
+                  <Select value={sandboxProvider} onChange={(e) => setSandboxProviderDraft(e.target.value)} className="flex-1">
+                    <option value="auto">Auto</option>
+                    <option value="vercel">Vercel Sandbox</option>
+                    <option value="box">Upstash Box</option>
+                    <option value="codesandbox">CodeSandbox</option>
+                    <option value="review_only">Review only</option>
+                  </Select>
+                  <Button type="submit" size="sm" variant="outline" busy={busy === "save"}>Save provider</Button>
+                </div>
+              </Field>
+            </form>
+            <form className="grid gap-3" onSubmit={(e) => {
+              e.preventDefault();
+              void save({
+                VERCEL_TEAM_ID: vercelTeam.trim() || null,
+                VERCEL_PROJECT_ID: vercelProject.trim() || null,
+              }, "Vercel sandbox settings saved").then((ok) => {
+                if (ok) {
+                  setVercelTeamDraft(null);
+                  setVercelProjectDraft(null);
+                }
+              });
+            }}>
+              <h3 className="text-sm font-semibold text-foreground">Vercel Sandbox</h3>
+              <Field label="Team ID">
+                <Input value={vercelTeam} onChange={(e) => setVercelTeamDraft(e.target.value)} placeholder="team_…" />
+              </Field>
+              <Field label="Project ID">
+                <Input value={vercelProject} onChange={(e) => setVercelProjectDraft(e.target.value)} placeholder="prj_…" />
+              </Field>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" busy={busy === "save"}>Save sandbox settings</Button>
+                <Button type="button" variant="outline" onClick={() => focusSecret("VERCEL_TOKEN")}>Edit access token</Button>
+                {s.secrets.VERCEL_TOKEN?.set && <StatusPill tone="success">Token set</StatusPill>}
+              </div>
+            </form>
+          </SectionCard>
+
+          <SectionCard
+            icon={<HardDrives />}
+            title="CodeSandbox"
+            description="CodeSandbox API token. Note: CodeSandbox has no REST exec/import API (SDK-only), so runs fall back to review-only — no preview execution yet."
+            badge={s.secrets.CODESANDBOX_API_TOKEN?.set ? <StatusPill tone="success">Token set</StatusPill> : <StatusPill tone="warning">No token</StatusPill>}
+          >
+            <form className="grid gap-3" onSubmit={(e) => {
+              e.preventDefault();
+              void save({
+                CODESANDBOX_TEAM_ID: csTeam.trim() || null,
+                CODESANDBOX_API_BASE: csBase.trim() || null,
+              }, "CodeSandbox settings saved").then((ok) => {
+                if (ok) {
+                  setCsTeamDraft(null);
+                  setCsBaseDraft(null);
+                }
+              });
+            }}>
+              <Field label="Team ID">
+                <Input value={csTeam} onChange={(e) => setCsTeamDraft(e.target.value)} placeholder="team_…" className="font-mono" />
+              </Field>
+              <Field label="API base (optional)" hint="Defaults to https://codesandbox.io/api/v1">
+                <Input value={csBase} onChange={(e) => setCsBaseDraft(e.target.value)} placeholder="https://codesandbox.io/api/v1" inputMode="url" className="font-mono text-xs" />
+              </Field>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" busy={busy === "save"}>Save CodeSandbox settings</Button>
+                <Button type="button" variant="outline" onClick={() => focusSecret("CODESANDBOX_API_TOKEN")}>Edit token</Button>
+              </div>
+            </form>
+          </SectionCard>
+
+          <SectionCard
+            icon={<HardDrives />}
+            title="Upstash Box"
+            description="Warm box per repository for fast, repeatable preview and agent sessions."
+            badge={s.secrets.UPSTASH_BOX_API_KEY?.set ? <StatusPill tone="success">Token set</StatusPill> : <StatusPill tone="warning">No token</StatusPill>}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
+                {s.secrets.UPSTASH_BOX_API_KEY?.set ? "API key is configured. Boxes are provisioned per repo on demand." : "Add the Upstash Box API key in Encrypted secrets to enable warm boxes."}
+              </p>
+              <Button type="button" variant="outline" onClick={() => focusSecret("UPSTASH_BOX_API_KEY")}>Edit token</Button>
+            </div>
+          </SectionCard>
+        </div>
+
+        {/* Encrypted Secrets Vault */}
         <SectionCard
           icon={<Key />}
           title="Encrypted secrets"
           description="Write-only (Fernet-encrypted in Redis). Click any row to set or update."
           badge={
-            <Badge tone="neutral" className="font-mono tabular-nums">
+            <Badge tone="neutral" className="tabular-nums">
               {secretsConfiguredCount}/{secretEntries.length} set
             </Badge>
           }
@@ -528,6 +642,26 @@ export default function SettingsPage() {
           }
         >
           <div className="grid gap-4">
+            {(app.data?.mode === "hosted" || app.data?.hosted_slug) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-info/35 bg-info/10 px-3.5 py-2.5 text-xs text-info">
+                <span className="flex items-center gap-2 font-medium">
+                  <CheckCircle className="size-4 shrink-0" />
+                  Hosted shared app {app.data.hosted_slug ? `@${app.data.hosted_slug}` : ""} — install it on your repositories instead of creating your own app.
+                </span>
+                {(app.data.install_url || app.data.hosted_slug) ? (
+                  <a
+                    href={app.data.install_url ?? `https://github.com/apps/${app.data.hosted_slug}/installations/new`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={buttonClasses("outline", "sm")}
+                  >
+                    Install app <ArrowSquareOut />
+                  </a>
+                ) : (
+                  <span className="font-medium">Shared app slug not configured on the backend yet.</span>
+                )}
+              </div>
+            )}
             {app.loading && !app.data ? (
               <Spinner label="Checking GitHub App health…" />
             ) : app.data?.ok ? (
@@ -615,7 +749,7 @@ export default function SettingsPage() {
           description="Run live checks from the backend without exposing secrets."
           badge={
             testedValues.length > 0 ? (
-              <Badge tone={passedTests === testedValues.length ? "success" : "warning"} className="font-mono tabular-nums">
+              <Badge tone={passedTests === testedValues.length ? "success" : "warning"} className="tabular-nums">
                 {passedTests}/{testedValues.length} passed
               </Badge>
             ) : undefined

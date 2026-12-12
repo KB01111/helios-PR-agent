@@ -71,9 +71,13 @@ interface BackendAgent {
   [k: string]: unknown;
 }
 
+// Design agents are not code reviewers. `createWithDesignAgents` keeps
+// auto-setup from silently starting wildcard code reviews on a design-only
+// backend, while manifest completion still creates the promised default reviewer.
 async function ensureDefaultAgent(
   backend: Backend,
   fetchFn: typeof fetch,
+  createWithDesignAgents = true,
 ): Promise<{ agent: BackendAgent | null; created: boolean; agents: BackendAgent[] }> {
   const headers = {
     Accept: "application/json",
@@ -82,6 +86,7 @@ async function ensureDefaultAgent(
     ...accessHeaders(backend),
   };
   let agents: BackendAgent[] = [];
+  let hasDesignAgent = false;
   try {
     const listResp = await fetchFn(`${backend.url}/agents`, {
       method: "GET",
@@ -90,7 +95,11 @@ async function ensureDefaultAgent(
     });
     if (listResp.ok) {
       const parsed = (await listResp.json()) as unknown;
-      if (Array.isArray(parsed)) agents = parsed as BackendAgent[];
+      if (Array.isArray(parsed)) {
+        const allAgents = parsed as BackendAgent[];
+        agents = allAgents.filter((agent) => agent.agent_kind !== "design");
+        hasDesignAgent = allAgents.length > agents.length;
+      }
     }
   } catch {
     return { agent: null, created: false, agents: [] };
@@ -98,6 +107,10 @@ async function ensureDefaultAgent(
 
   if (agents.length > 0) {
     return { agent: agents[0], created: false, agents };
+  }
+
+  if (hasDesignAgent && !createWithDesignAgents) {
+    return { agent: null, created: false, agents };
   }
 
   try {
@@ -296,15 +309,15 @@ export async function autoConfigureGitHubApp(
     problems.push("could not reach backend to list repositories");
   }
 
-  // 4. Ensure a default agent exists and attach any non-archived installed repos not yet covered
-  const ensured = await ensureDefaultAgent(backend, fetchFn);
+  // 4. Ensure a code reviewer when appropriate and attach eligible repositories on opt-in.
+  const shouldEnable = opts.enableRepos === true;
+  const ensured = await ensureDefaultAgent(backend, fetchFn, shouldEnable);
   const coveredLower = new Set<string>();
   for (const ag of ensured.agents) {
     for (const r of ag.target_repos ?? []) coveredLower.add(r.toLowerCase());
   }
 
   const newlyEnabled: string[] = [];
-  const shouldEnable = opts.enableRepos === true;
   if (shouldEnable && ensured.agent && installedRepos.length > 0) {
     const missing = installedRepos
       .filter((r) => !r.archived && r.full_name && !coveredLower.has(r.full_name.toLowerCase()))

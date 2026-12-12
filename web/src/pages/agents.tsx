@@ -3,6 +3,7 @@ import {
   Copy,
   GitFork,
   Lightning,
+  Palette,
   PencilSimple,
   Plus,
   Robot,
@@ -15,6 +16,7 @@ import {
 } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
+import { DEFAULT_DESIGN_SETTINGS, DesignSettingsFields, normalizeMaxScreenshots } from "@/components/design-settings";
 import {
   Badge,
   Button,
@@ -53,6 +55,7 @@ const BLANK: Agent = {
   tools: ["security"],
   chat_enabled: true,
   autofix: "suggest",
+  agent_kind: "code",
 };
 
 const TEMPLATES: { label: string; desc: string; icon: typeof Robot; tags: string[]; patch: Partial<Agent> }[] = [
@@ -84,6 +87,13 @@ const TEMPLATES: { label: string; desc: string; icon: typeof Robot; tags: string
     tags: ["label: ai-review", "assertive", "advisory ≥80"],
     patch: { name: "On-demand reviewer", trigger: "on_label", trigger_label: "ai-review", profile: "assertive", merge_gate: "advisory", score_threshold: 80, tools: ["security"] },
   },
+  {
+    label: "Design add-on",
+    desc: "Review visual changes, themes, and responsive layouts. Connect a sandbox for screenshots.",
+    icon: Palette,
+    tags: ["UI", "advisory"],
+    patch: { name: "Design review", agent_kind: "design", merge_gate: "off", tools: [], chat_enabled: false, memory_enabled: false, autofix: "off" },
+  },
 ];
 
 const BUILTIN_TOOLS = [
@@ -110,6 +120,15 @@ const TRIGGER_LABEL = (a: Agent) => {
   if (a.trigger === "on_commit") return "Every push";
   return "Manual only";
 };
+
+function designSandboxLabel(agent: Agent) {
+  const design = agent.design;
+  if (design?.enabled === false) return "Paused";
+  if (!design?.screenshots || design.sandbox === "none") return "Diff only";
+  if (design.sandbox === "vercel") return "Vercel Sandbox";
+  if (design.sandbox === "box") return "Upstash Box";
+  return RUNTIME_LABEL[agent.runtime_mode];
+}
 
 export default function AgentsPage() {
   const api = useApi();
@@ -156,11 +175,11 @@ export default function AgentsPage() {
         badge={
           q.data ? (
             <StatusPill tone={stats.total > 0 ? "accent" : "neutral"}>
-              <span className="font-mono tabular-nums">{stats.total}</span> configured
+              <span className="tabular-nums">{stats.total}</span> configured
             </StatusPill>
           ) : undefined
         }
-        description="Configure autonomous PR reviewers with custom review profiles, triggers, static security scanners, path rules, and merge gates."
+        description="Configure code reviewers and design add-ons for your pull requests."
         actions={
           <Button onClick={() => setEditing({ ...BLANK })}>
             <Plus /> New agent
@@ -194,10 +213,10 @@ export default function AgentsPage() {
                   className="group flex cursor-pointer flex-col gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/45 hover:bg-surface-elevated"
                 >
                   <div className="flex items-center gap-2.5">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
+                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
                       <Icon className="size-4" />
                     </span>
-                    <span className="text-sm font-semibold text-foreground group-hover:text-primary">{tpl.label}</span>
+                    <span className="text-sm font-semibold text-foreground group-hover:text-primary-ink">{tpl.label}</span>
                   </div>
                   <p className="text-xs leading-relaxed text-muted-foreground">{tpl.desc}</p>
                   <div className="mt-auto flex flex-wrap gap-1 pt-1">
@@ -214,7 +233,7 @@ export default function AgentsPage() {
         </Card>
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="kpi-strip grid sm:grid-cols-3">
             <KpiCard
               label="Active fleet"
               value={stats.total}
@@ -245,9 +264,7 @@ export default function AgentsPage() {
                 <Card key={a.id} className="flex flex-col overflow-hidden transition-colors hover:border-border/90">
                   <div className="flex items-start justify-between gap-3 px-5 pt-5">
                     <div className="flex min-w-0 items-start gap-3">
-                      <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
-                        <Robot className="size-4" />
-                      </span>
+                      <Robot className="mt-[3px] size-4 shrink-0 text-primary-ink" />
                       <div className="min-w-0">
                         <h2 className="truncate text-[15px] font-semibold tracking-tight text-foreground">{a.name}</h2>
                         <div className="mt-1">
@@ -277,30 +294,30 @@ export default function AgentsPage() {
                   </div>
 
                   {/* Structured Policy Strip */}
-                  <div className="mx-5 mt-4 grid grid-cols-3 divide-x divide-border/80 rounded-lg border border-border/80 bg-surface-subtle/60">
-                    <div className="px-3 py-2">
+                  <div className="mx-5 mt-4 grid grid-cols-3 gap-x-4 border-t border-border/60 pt-3">
+                    <div className="min-w-0">
                       <span className="block text-[11px] text-muted-foreground">Trigger</span>
                       <span className="mt-0.5 block truncate text-xs font-medium text-foreground">{TRIGGER_LABEL(a)}</span>
                     </div>
-                    <div className="px-3 py-2">
-                      <span className="block text-[11px] text-muted-foreground">Merge gate</span>
-                      <span className="mt-0.5 flex items-center gap-1 font-mono text-xs font-medium tabular-nums">
+                    <div className="min-w-0">
+                      <span className="block text-[11px] text-muted-foreground">{a.agent_kind === "design" ? "Agent type" : "Merge gate"}</span>
+                      <span className="mt-0.5 flex items-center gap-1 text-xs font-medium tabular-nums">
                         <Badge tone={gateTone} dot className="px-1.5 py-0 text-[11px]">
-                          {a.merge_gate}
-                          {a.merge_gate !== "off" ? ` ≥${a.score_threshold}` : ""}
+                          {a.agent_kind === "design" ? "Design add-on" : a.merge_gate}
+                          {a.agent_kind !== "design" && a.merge_gate !== "off" ? ` ≥${a.score_threshold}` : ""}
                         </Badge>
                       </span>
                     </div>
-                    <div className="px-3 py-2">
-                      <span className="block text-[11px] text-muted-foreground">Profile / runtime</span>
+                    <div className="min-w-0">
+                      <span className="block text-[11px] text-muted-foreground">{a.agent_kind === "design" ? "Capture" : "Profile / runtime"}</span>
                       <span className="mt-0.5 block truncate text-xs font-medium text-foreground">
-                        {a.profile} ({RUNTIME_LABEL[a.runtime_mode]})
+                        {a.agent_kind === "design" ? designSandboxLabel(a) : `${a.profile} (${RUNTIME_LABEL[a.runtime_mode]})`}
                       </span>
                     </div>
                   </div>
 
                   {/* Capabilities & tools */}
-                  <div className="mt-3.5 flex flex-wrap gap-1.5 px-5">
+                  {a.agent_kind !== "design" && <div className="mt-3.5 flex flex-wrap gap-1.5 px-5">
                     {a.memory_enabled && <Badge tone="info">memory</Badge>}
                     {a.chat_enabled && (
                       <Badge>
@@ -322,17 +339,17 @@ export default function AgentsPage() {
                         </Badge>
                       ))}
                     {a.tools.filter((t) => t !== "security").length > 3 && (
-                      <Badge className="font-mono">+{a.tools.filter((t) => t !== "security").length - 3} tools</Badge>
+                      <Badge>+{a.tools.filter((t) => t !== "security").length - 3} tools</Badge>
                     )}
                     {a.path_instructions.length > 0 && (
-                      <Badge className="font-mono tabular-nums">
+                      <Badge className="tabular-nums">
                         {a.path_instructions.length} path rule{a.path_instructions.length > 1 ? "s" : ""}
                       </Badge>
                     )}
-                  </div>
+                  </div>}
 
                   {a.system_prompt && (
-                    <div className="mx-5 mt-3 rounded-lg border border-border/70 bg-surface-subtle/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                    <div className="mx-5 mt-3 text-xs leading-relaxed text-muted-foreground">
                       <p className="line-clamp-2">“{a.system_prompt}”</p>
                     </div>
                   )}
@@ -342,7 +359,7 @@ export default function AgentsPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-surface-subtle/35 px-5 py-3 text-xs">
                       {a.target_repos.length ? (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono font-medium tabular-nums text-foreground">
+                          <span className="font-medium tabular-nums text-foreground">
                             {a.target_repos.length} repo{a.target_repos.length > 1 ? "s" : ""}
                           </span>
                           {a.target_repos.slice(0, 4).map((r) => (
@@ -351,7 +368,7 @@ export default function AgentsPage() {
                             </CodeChip>
                           ))}
                           {a.target_repos.length > 4 && (
-                            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">+{a.target_repos.length - 4} more</span>
+                            <span className="text-[11px] tabular-nums text-muted-foreground">+{a.target_repos.length - 4} more</span>
                           )}
                         </div>
                       ) : (
@@ -409,9 +426,11 @@ function AgentEditor({
   const { busy, run } = useAction();
   const [a, setA] = useState<Agent>(() => ({
     ...initial,
+    trigger: initial.agent_kind === "design" && initial.trigger === "manual" ? "on_commit" : initial.trigger,
     tools: initial.tools.filter((t) => BUILTIN_TOOL_IDS.has(t)),
   }));
   const [repos, setRepos] = useState(initial.target_repos.join("\n"));
+  const [design, setDesign] = useState(() => ({ ...DEFAULT_DESIGN_SETTINGS, ...initial.design }));
   const [customTools, setCustomTools] = useState(() =>
     initial.tools.filter((t) => !BUILTIN_TOOL_IDS.has(t)).join(", "),
   );
@@ -424,6 +443,7 @@ function AgentEditor({
   const repoSet = new Set(repoList.map((r) => r.toLowerCase()));
   const badRepos = repoList.filter((r) => !isValidRepo(r));
   const isNew = !initial.id;
+  const isDesign = a.agent_kind === "design";
   const valid = Boolean(a.name.trim()) && !badRepos.length && (a.trigger !== "on_label" || Boolean(a.trigger_label?.trim()));
 
   const toggleInstalledRepo = (name: string) => {
@@ -451,6 +471,20 @@ function AgentEditor({
       trigger_label: a.trigger === "on_label" ? (a.trigger_label ?? "").trim() : null,
       path_instructions: a.path_instructions.filter((p) => p.path.trim() && p.instructions.trim()),
     };
+    if (isDesign) {
+      body.design = {
+        ...design,
+        max_screenshots: normalizeMaxScreenshots(design.max_screenshots),
+        routes: design.routes.map((route) => route.trim()).filter(Boolean),
+        ui_globs: design.ui_globs.map((glob) => glob.trim()).filter(Boolean),
+        preview_url: design.preview_url.trim() || DEFAULT_DESIGN_SETTINGS.preview_url,
+      };
+      body.merge_gate = "off";
+      body.autofix = "off";
+      body.chat_enabled = false;
+      body.memory_enabled = false;
+      body.tools = [];
+    }
     const out = await run("save", () => (isNew ? api.createAgent(body) : api.updateAgent(body)), isNew ? "Agent created" : "Agent saved");
     if (out) onSaved();
   };
@@ -460,7 +494,7 @@ function AgentEditor({
       open
       onClose={onClose}
       title={isNew ? "New agent" : `Edit ${initial.name}`}
-      description="Define trigger rules, readiness thresholds, static scanners, and repository targeting."
+      description={isDesign ? "Design add-ons post an advisory review on UI changes." : undefined}
       wide
     >
       <form
@@ -484,7 +518,9 @@ function AgentEditor({
                       const patchTools = tpl.patch.tools;
                       setA((prev) => ({
                         ...prev,
+                        agent_kind: "code",
                         ...tpl.patch,
+                        ...(tpl.patch.agent_kind === "design" && prev.trigger === "manual" ? { trigger: "on_commit" } : {}),
                         ...(patchTools ? { tools: patchTools.filter((t) => BUILTIN_TOOL_IDS.has(t)) } : {}),
                       }));
                       if (patchTools) {
@@ -494,7 +530,7 @@ function AgentEditor({
                     className="flex cursor-pointer flex-col gap-1 rounded-lg border border-border bg-surface-subtle/60 px-3 py-2.5 text-left text-xs transition-colors hover:border-primary/45 hover:bg-surface-elevated"
                   >
                     <span className="flex items-center gap-1.5 font-semibold text-foreground">
-                      <Icon className="size-3.5 text-primary" /> {tpl.label}
+                      <Icon className="size-3.5 text-primary-ink" /> {tpl.label}
                     </span>
                     <span className="line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">{tpl.desc}</span>
                   </button>
@@ -508,11 +544,26 @@ function AgentEditor({
           <Field label="Agent name">
             <Input value={a.name} onChange={(e) => set("name", e.target.value)} placeholder="Core reviewer" required maxLength={80} />
           </Field>
+          {isNew && (
+            <Field label="Agent type">
+              <Select value={a.agent_kind ?? "code"} onChange={(e) => {
+                const kind = e.target.value as Agent["agent_kind"];
+                setA((previous) => ({
+                  ...previous,
+                  agent_kind: kind,
+                  trigger: kind === "design" && previous.trigger === "manual" ? "on_commit" : previous.trigger,
+                }));
+              }}>
+                <option value="code">Code reviewer</option>
+                <option value="design">Design add-on</option>
+              </Select>
+            </Field>
+          )}
           <Field label="Trigger">
             <Select value={a.trigger} onChange={(e) => set("trigger", e.target.value as Agent["trigger"])}>
               <option value="on_commit">Every push to a PR</option>
               <option value="on_label">When a label is added</option>
-              <option value="manual">Manual only</option>
+              {!isDesign && <option value="manual">Manual only</option>}
             </Select>
           </Field>
           {a.trigger === "on_label" && (
@@ -520,6 +571,7 @@ function AgentEditor({
               <Input value={a.trigger_label ?? ""} onChange={(e) => set("trigger_label", e.target.value)} placeholder="ai-review" className="font-mono" />
             </Field>
           )}
+          {!isDesign && <>
           <Field label="Review profile" hint="chill = fewer, high-confidence comments · assertive = thorough">
             <Select value={a.profile} onChange={(e) => set("profile", e.target.value as Agent["profile"])}>
               <option value="chill">chill (recommended)</option>
@@ -561,8 +613,12 @@ function AgentEditor({
               <option value="ephemeral">ephemeral (Vercel Sandbox)</option>
             </Select>
           </Field>
+          </>}
         </div>
 
+        {isDesign && <DesignSettingsFields value={design} onChange={setDesign} />}
+
+        {!isDesign && <>
         <div className="flex flex-wrap gap-x-6 gap-y-3 rounded-lg border border-border/80 bg-surface-subtle/60 px-4 py-3 text-sm">
           <label className="flex cursor-pointer items-center gap-2 text-foreground">
             <Switch checked={a.memory_enabled} onChange={(v) => set("memory_enabled", v)} label="Repo memory" /> Repo memory
@@ -588,7 +644,7 @@ function AgentEditor({
                   className={cn(
                     "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                     active
-                      ? "border-primary/60 bg-primary/12 text-primary"
+                      ? "border-primary/60 bg-primary/12 text-primary-ink"
                       : "border-border bg-surface-subtle/60 text-muted-foreground hover:border-border/90 hover:text-foreground",
                   )}
                 >
@@ -600,6 +656,7 @@ function AgentEditor({
           </div>
           <Input value={customTools} onChange={(e) => setCustomTools(e.target.value)} placeholder="Other custom tools (comma-separated)…" className="mt-1 font-mono" />
         </div>
+        </>}
 
         <div className="grid gap-2">
           <div className="flex items-center justify-between gap-2">
@@ -618,7 +675,7 @@ function AgentEditor({
                     className={cn(
                       "cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors",
                       active
-                        ? "border-primary/60 bg-primary/12 text-primary"
+                        ? "border-primary/60 bg-primary/12 text-primary-ink"
                         : "border-border bg-card text-muted-foreground hover:text-foreground",
                     )}
                   >
@@ -629,11 +686,12 @@ function AgentEditor({
               })}
             </div>
           )}
-          <Field label="" hint={badRepos.length ? <span className="text-destructive">Invalid: {badRepos.join(", ")}</span> : "owner/name, one per line"}>
+          <Field label="" hint={badRepos.length ? <span className="text-destructive">Invalid: {badRepos.join(", ")}</span> : "Enter owner/name, one per line. Leave empty to target all repositories."}>
             <Textarea value={repos} onChange={(e) => setRepos(e.target.value)} placeholder="octo/api" className="font-mono text-xs" />
           </Field>
         </div>
 
+        {!isDesign && <>
         <Field label="Extra review instructions">
           <Textarea value={a.system_prompt} onChange={(e) => set("system_prompt", e.target.value)} placeholder="Anything the reviewer should always enforce across these repositories." />
         </Field>
@@ -667,6 +725,7 @@ function AgentEditor({
             </div>
           ))}
         </div>
+        </>}
 
         <div className="flex justify-end gap-2 border-t border-border/80 pt-4">
           <Button type="button" variant="outline" onClick={onClose}>

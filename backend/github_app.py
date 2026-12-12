@@ -16,6 +16,18 @@ Installation tokens are cached in process memory only (never in Redis): they
 are bearer credentials and expire after one hour anyway. Installation ids are
 not secret and are cached in the shared store (``ghinst:{owner/repo}``) so
 every worker can resolve them without an extra API call.
+
+Hosted vs BYO mode (env-driven, backwards compatible):
+  * Hosted (shared public App): the operator creates ONE public GitHub App
+    once; its credentials live only on this backend's env
+    (``HOSTED_GITHUB_APP_SLUG`` carries its slug) and every customer org just
+    installs it. No per-tenant App credentials ever exist.
+  * BYO (per-deployment private App): each deployment creates its own private
+    App via the manifest flow and configures it with the classic
+    ``GITHUB_APP_ID`` / ``GITHUB_APP_PRIVATE_KEY`` env vars.
+
+``HOSTED_GITHUB_APP_SLUG`` / ``HOSTED_MODE`` / ``GITHUB_APP_PUBLIC`` select
+hosted mode; without them behaviour is exactly the historical BYO mode.
 """
 from __future__ import annotations
 
@@ -46,6 +58,9 @@ _TOKEN_SKEW_S = 300
 _token_cache: dict[int, tuple[str, float]] = {}
 _token_lock = threading.Lock()
 _discovered_slug: str = ""
+_discovered_public: bool = False
+
+HOSTED_SLUG_ENV = "HOSTED_GITHUB_APP_SLUG"
 
 
 class GitHubAppError(RuntimeError):
@@ -76,6 +91,34 @@ def remember_app_slug(slug: Any) -> None:
     if clean:
         with _token_lock:
             _discovered_slug = clean
+
+
+def _env_truthy(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def hosted_slug() -> str:
+    """Slug of the operator's shared public App (``HOSTED_GITHUB_APP_SLUG``), or ""."""
+    return (os.getenv(HOSTED_SLUG_ENV) or "").strip()
+
+
+def is_hosted() -> bool:
+    """Hosted/shared-App mode: a public App slug is configured, or the
+    ``HOSTED_MODE`` / ``GITHUB_APP_PUBLIC`` env switches are on."""
+    return bool(hosted_slug()) or _env_truthy("HOSTED_MODE") or _env_truthy("GITHUB_APP_PUBLIC")
+
+
+def is_public() -> bool:
+    """Whether the configured App is public (anyone may install it)."""
+    if _env_truthy("GITHUB_APP_PUBLIC") or hosted_slug():
+        return True
+    with _token_lock:
+        return bool(_discovered_public)
+
+
+def app_mode() -> str:
+    """``hosted`` (one shared public App) | ``byo`` (per-deployment App)."""
+    return "hosted" if is_hosted() else "byo"
 
 
 def _private_key() -> str:
@@ -251,10 +294,11 @@ async def token_for_repo(repo: str) -> tuple[str, str]:
 
 
 def clear_token_cache() -> None:
-    global _discovered_slug
+    global _discovered_slug, _discovered_public
     with _token_lock:
         _token_cache.clear()
         _discovered_slug = ""
+        _discovered_public = False
 
 
 # ---------------------------------------------------------------------------
@@ -317,10 +361,16 @@ def _permission_gaps(granted: dict[str, Any]) -> list[str]:
 
 
 def _check_app_info(data: dict[str, Any], out: dict[str, Any], problems: list[str]) -> None:
+    global _discovered_public
     slug = data.get("slug")
     if isinstance(slug, str) and slug.strip():
         remember_app_slug(slug)
     out.update(slug=slug, name=data.get("name"), html_url=data.get("html_url"))
+    if isinstance(data.get("public"), bool):
+        with _token_lock:
+            _discovered_public = bool(data["public"])
+        out["public"] = bool(data["public"])
+    out["install_url"] = install_url()
     problems.extend(_permission_gaps(data.get("permissions") or {}))
     events = set(data.get("events") or [])
     missing = [e for e in REQUIRED_EVENTS if e not in events]
@@ -368,10 +418,20 @@ async def health(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
     is true only when that list is empty.
     """
     if not app_configured():
-        return {"configured": False, "ok": False, "problems": ["GitHub App credentials are not set on the backend"]}
+        return {
+            "configured": False, "ok": False,
+            "problems": ["GitHub App credentials are not set on the backend"],
+            "mode": app_mode(), "public": is_public(),
+            "hosted_slug": hosted_slug() or None,
+            "install_url": install_url() if is_hosted() else None,
+        }
     own = client is None
     client = client or httpx.AsyncClient(timeout=15.0)
-    out: dict[str, Any] = {"configured": True, "ok": False, "problems": []}
+    out: dict[str, Any] = {
+        "configured": True, "ok": False, "problems": [],
+        "mode": app_mode(), "public": is_public(),
+        "hosted_slug": hosted_slug() or None, "install_url": install_url(),
+    }
     problems: list[str] = out["problems"]
     try:
         headers = _app_headers()
@@ -393,6 +453,8 @@ async def health(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
     finally:
         if own:
             await client.aclose()
+    out["install_url"] = install_url()
+    out["public"] = is_public()
     out["ok"] = not problems
     return out
 
@@ -426,8 +488,13 @@ _MAX_REPO_PAGES = 10  # 1000 repos per installation is plenty for a personal App
 
 
 def install_url() -> str | None:
-    """Where a user picks more repositories for the App (``None`` until the slug is known)."""
-    slug = app_slug()
+    """Where a user picks more repositories for the App (``None`` until the slug is known).
+
+    In hosted mode the shared App's slug wins: installs must go to the public
+    App every org shares, never to a BYO App slug that may also be configured.
+    """
+    slug = hosted_slug() if is_hosted() else ""
+    slug = slug or app_slug()
     return f"https://github.com/apps/{slug}/installations/new" if slug else None
 
 

@@ -42,6 +42,25 @@ def shell_quote(value: object) -> str:
     return shlex.quote(str(value))
 
 
+# Keep a bounded preview and drain the rest so truncation can't interrupt
+# the command. The status file carries the producer's exit code across the pipe.
+CAPTURE_OUTPUT = """
+capture_status_file=$(mktemp) || exit $?
+trap 'rm -f "$capture_status_file"' 0
+capture() {
+    capture_lines=$1
+    shift
+    : >"$capture_status_file" || return 1
+    { "$@"; printf '%s\\n' "$?" >"$capture_status_file"; } 2>&1 | {
+        head -n "$capture_lines" | head -c 24000
+        cat >/dev/null
+    }
+    read -r capture_status <"$capture_status_file" || return 1
+    return "$capture_status"
+}
+"""
+
+
 def safe_label(value: object, fallback: str = "agent") -> str:
     """Sanitize a display label that is only ever echoed, never executed."""
     cleaned = _LABEL_RE.sub("_", str(value or ""))[:64]

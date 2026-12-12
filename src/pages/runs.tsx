@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Check, ExternalLink, FileDiff, Radio, RefreshCw } from "lucide-react";
-import { AsyncButton, ButtonRow, Console, Hint, Page, Section } from "@/components/common";
+import { AsyncButton, ButtonRow, Console, Hint, InlineNotice, Page, Section } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -23,6 +23,10 @@ const runId = (r: Run) => String(r.run_id || r.id || "");
 export function RunsPage({ active }: { active: boolean }) {
   const runs = useApp((s) => s.runs);
   const msg = useApp((s) => s.runsMsg);
+  // Only syncRuns() writes runsSyncError, so quota/stream messages can neither
+  // fake a "could not be synced" notice nor hide a real sync failure.
+  const syncError = useApp((s) => s.runsSyncError);
+  const syncFailed = Boolean(syncError);
   const streaming = useApp((s) => s.streaming);
   const [diffFor, setDiffFor] = React.useState<Run | null>(null);
 
@@ -49,7 +53,7 @@ export function RunsPage({ active }: { active: boolean }) {
             <AsyncButton onClick={() => syncRuns()}>
               <RefreshCw /> Sync runs
             </AsyncButton>
-            <Button type="button" variant={streaming ? "default" : "outline"} onClick={() => toggleStream()}>
+            <Button type="button" variant={streaming ? "default" : "outline"} aria-pressed={streaming} onClick={() => toggleStream()}>
               <Radio className={streaming ? "animate-pulse" : ""} /> Live: {streaming ? "on" : "off"}
             </Button>
             <Button
@@ -66,7 +70,21 @@ export function RunsPage({ active }: { active: boolean }) {
       />
 
       {runs.length === 0 ? (
-        <Hint className="py-6 text-center">No runs yet.</Hint>
+        syncFailed ? (
+          <InlineNotice
+            variant="error"
+            title="Runs could not be synced."
+            action={
+              <Button type="button" variant="outline" size="sm" onClick={() => syncRuns()}>
+                <RefreshCw /> Retry
+              </Button>
+            }
+          >
+            {syncError}
+          </InlineNotice>
+        ) : (
+          <Hint className="py-6 text-center">No runs yet.</Hint>
+        )
       ) : (
         <div className="grid gap-3">
           {runs.map((r, i) => {
@@ -86,10 +104,40 @@ export function RunsPage({ active }: { active: boolean }) {
                     {repo} #{pr}
                   </strong>
                   <Badge variant={statusTone(status)}>{status}</Badge>
+                  {r.design_review || r.design_coverage ? <Badge variant="outline">Design review</Badge> : null}
+                  {r.impeccable_review ? <Badge variant="outline">Impeccable scan</Badge> : null}
                   <span className="text-muted-foreground ml-auto text-xs">
                     {provider} · {cpu} cpu
                   </span>
                 </div>
+                {r.design_review?.summary ? <p className="text-sm">{r.design_review.summary}</p> : null}
+                {r.impeccable_review?.summary ? (
+                  <p className="text-sm">
+                    {r.impeccable_review.summary}{" "}
+                    <span className="text-muted-foreground text-xs">
+                      ({r.impeccable_review.scanned} files scanned)
+                    </span>
+                  </p>
+                ) : null}
+                {r.design_coverage ? (
+                  <div className="text-muted-foreground grid gap-1 text-xs">
+                    <p>
+                      {r.design_coverage.planned
+                        ? `${r.design_coverage.captured}/${r.design_coverage.planned} views captured · ${r.design_coverage.attached} attached · ${r.design_coverage.model_images} sent to the model`
+                        : "Diff-only review"}
+                    </p>
+                    {r.design_coverage.reason ? <p>{r.design_coverage.reason}</p> : null}
+                    {r.design_coverage.analysis_reason ? <p>{r.design_coverage.analysis_reason}</p> : null}
+                    {r.design_coverage.upload_reason ? <p>{r.design_coverage.upload_reason}</p> : null}
+                    {!!r.design_coverage.failures?.length && (
+                      <ul className="list-disc pl-4">
+                        {r.design_coverage.failures.map((view) => (
+                          <li key={view.name}><code>{view.route}</code> · {view.viewport} · {view.theme}: {view.reason}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : null}
                 {logs ? <Console>{logs}</Console> : null}
                 {diff ? (
                   <details>
@@ -101,8 +149,13 @@ export function RunsPage({ active }: { active: boolean }) {
                     </Console>
                   </details>
                 ) : null}
-                {canOpenPr || diff || (status === "queued" && id) ? (
+                {canOpenPr || diff || r.design_comment_url || (status === "queued" && id) ? (
                   <ButtonRow>
+                    {r.design_comment_url?.startsWith("https://github.com/") ? (
+                      <Button type="button" variant="outline" size="sm" onClick={() => openUrl(r.design_comment_url!)}>
+                        <ExternalLink /> Open UI review
+                      </Button>
+                    ) : null}
                     {canOpenPr ? (
                       <Button
                         type="button"

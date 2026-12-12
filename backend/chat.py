@@ -31,6 +31,7 @@ try:  # cwd=backend
     from memory import service as memory_service
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
@@ -52,6 +53,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
@@ -491,7 +493,7 @@ async def _answer_question(
     configured_model = os.environ.get("LLM_MODEL", "").strip()
     if not configured_model or (
         llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
@@ -533,7 +535,13 @@ async def _answer_question(
         prompt_parts.append(f"Question:\n{question.strip()}")
         user_prompt = "\n\n".join(prompt_parts)
 
-        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+        try:
+            llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+        except ValueError as exc:
+            return (
+                f"Sorry, I couldn't generate an answer right now ({exc}).",
+                {"ok": False, "provider": llm_provider, "model": configured_model, "error": "ValueError"},
+            )
         req_headers = {
             "Authorization": f"Bearer {llm_key}",
             "Content-Type": "application/json",
@@ -550,7 +558,7 @@ async def _answer_question(
             resp = await http.post(
                 llm_url,
                 headers=req_headers,
-                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}),
+                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
             )
             if resp.status_code == 200:
                 answer = _extract_choice_content(resp.json())

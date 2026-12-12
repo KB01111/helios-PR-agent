@@ -38,6 +38,12 @@ services:
       BACKEND_API_TOKEN: ${BACKEND_API_TOKEN:?set BACKEND_API_TOKEN (openssl rand -hex 24)}
       PI_DURABLE_URL: http://durable:8787
       PI_DURABLE_TOKEN: ${PI_DURABLE_TOKEN:?set PI_DURABLE_TOKEN (openssl rand -hex 24)}
+      # Sandbox routing for ephemeral/interactive runs. Set these in the Dokploy
+      # env / Settings UI on the OPERATIONS backend (the one the dashboard Worker
+      # picks); runtime settings persisted in Redis win over this process env,
+      # so process env is only the initial/default value.
+      HELIOS_CODESANDBOX_EXEC: ${HELIOS_CODESANDBOX_EXEC:-0}
+      SANDBOX_DEFAULT_PROVIDER: ${SANDBOX_DEFAULT_PROVIDER:-auto}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:

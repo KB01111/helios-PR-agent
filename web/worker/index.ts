@@ -9,10 +9,18 @@
 //   sees it; it proves who it is with a Clerk session instead.
 // * Only allowlisted Clerk users / orgs get through, and only to an explicit
 //   list of backend routes (worker/routes.ts).
-import { AuthError, verifySession, type AuthEnv } from "./auth";
+import { AuthError, isSelfServe, verifySession, type AuthEnv } from "./auth";
 import { BACKEND_HEADER, accessHeaders, listBackends, pickOperationsBackend, type BackendEnv } from "./backends";
 import { autoConfigureGitHubApp, completeManifest, ManifestError } from "./github-app";
-import { isAllowedRoute, timeoutFor } from "./routes";
+import { canAccess, isAllowedRoute, timeoutFor, type Role } from "./routes";
+
+interface ProxyIdentity {
+  userId: string;
+  tenantId: string;
+  role: Role;
+}
+
+const OPERATOR_IDENTITY: ProxyIdentity = { userId: "review-operator", tenantId: "default", role: "admin" };
 
 export interface Env extends AuthEnv, BackendEnv {
   ASSETS: Fetcher;
@@ -54,9 +62,9 @@ async function operatorRequest(request: Request, env: Env, path: string): Promis
       method: "POST",
       body: JSON.stringify({ force_full: body.force_full === true, queued: true }),
     });
-    return proxy(queued, env, path, "review-operator");
+    return proxy(queued, env, path, OPERATOR_IDENTITY);
   }
-  const upstream = await proxy(request, env, path, "review-operator");
+  const upstream = await proxy(request, env, path, OPERATOR_IDENTITY);
   if (!upstream.ok) return upstream;
   const run = await upstream.clone().json<{ repo?: string; action?: string }>().catch(() => null);
   return run?.repo?.toLowerCase() === repo && run.action === "manual"
@@ -64,7 +72,7 @@ async function operatorRequest(request: Request, env: Env, path: string): Promis
     : json({ detail: "run not found" }, 404);
 }
 
-async function proxy(request: Request, env: Env, path: string, userId: string): Promise<Response> {
+async function proxy(request: Request, env: Env, path: string, identity: ProxyIdentity): Promise<Response> {
   const backend = path === "/health" && env.OPERATIONS_BACKEND
     ? listBackends(env).find((entry) => entry.id === "primary")
     : pickOperationsBackend(env, request.headers.get(BACKEND_HEADER));
@@ -72,7 +80,13 @@ async function proxy(request: Request, env: Env, path: string, userId: string): 
   const secretName = backend.id === "primary" ? "BACKEND_API_TOKEN" : "BACKUP_BACKEND_API_TOKEN";
 
   const url = new URL(request.url);
-  const headers = new Headers({ Accept: "application/json", "X-PR-Agent-Dashboard-User": userId, ...accessHeaders(backend) });
+  const headers = new Headers({
+    Accept: "application/json",
+    "X-PR-Agent-Dashboard-User": identity.userId,
+    "X-PR-Agent-Tenant": identity.tenantId,
+    "X-PR-Agent-Role": identity.role,
+    ...accessHeaders(backend),
+  });
   if (backend.token) headers.set("Authorization", `Bearer ${backend.token}`);
 
   let body: ArrayBuffer | undefined;
@@ -107,6 +121,12 @@ async function proxy(request: Request, env: Env, path: string, userId: string): 
       : `${secretName} is not set on the dashboard Worker (npx wrangler secret put ${secretName})`;
     return json({ detail }, 502);
   }
+  // With redirect:"manual", a 3xx (e.g. a Cloudflare Access login redirect from a
+  // missing/wrong service token) would otherwise reach the browser as a bare,
+  // bodyless redirect to an Access page. Surface it as a 502 with guidance instead.
+  if (upstream.status >= 300 && upstream.status < 400) {
+    return json({ detail: `${backend.label.toLowerCase()} backend redirected (HTTP ${upstream.status}); check the backend URL and Cloudflare Access service token configured for the ${backend.label.toLowerCase()} backend` }, 502);
+  }
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
@@ -132,9 +152,16 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     }
     headers.set("Content-Length", String(body.byteLength));
     // The Dokploy backend verifies the HMAC over the original request body.
-    return fetch(`${backend.url}/webhooks/github`, {
+    const upstream = await fetch(`${backend.url}/webhooks/github`, {
       method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(15000),
     });
+    // Same fail-loud conversion as proxy(): a Cloudflare Access redirect from the
+    // review backend must not surface to GitHub as a bare 3xx.
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const urlSetting = backend.id === "backup" ? "BACKUP_BACKEND_URL" : "BACKEND_URL";
+      return json({ detail: `review backend redirected (HTTP ${upstream.status}); check ${urlSetting} and the Cloudflare Access service token configured for the review backend` }, 502);
+    }
+    return upstream;
   }
 
   // Public: lets the SPA boot without the key baked into the build.
@@ -160,6 +187,9 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     return json({
       userId: session.userId,
       orgId: session.orgId,
+      tenantId: session.tenantId,
+      role: session.role,
+      selfServe: isSelfServe(env),
       authorized: session.authorized,
       backends,
       defaultBackend: session.authorized ? (pickOperationsBackend(env)?.id ?? null) : null,
@@ -168,6 +198,13 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
   }
   if (!session.authorized) {
     return json({ detail: `user ${session.userId} is not on the dashboard allowlist` }, 403);
+  }
+  // Role gate before manifest/auto-setup and proxying (both are POST /github-app/*, admin-only).
+  if (!canAccess(session.role, request.method, path)) {
+    return json(
+      { detail: session.role === "viewer" ? "read-only role cannot perform this request" : "this request requires admin role" },
+      403,
+    );
   }
   if (path === "/github-app/manifest/complete" && request.method === "POST") {
     const backend = pickOperationsBackend(env, request.headers.get(BACKEND_HEADER));
@@ -198,7 +235,7 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     }
   }
   if (!isAllowedRoute(request.method, path)) return json({ detail: "not found" }, 404);
-  return proxy(request, env, path, session.userId);
+  return proxy(request, env, path, session);
 }
 
 export default {

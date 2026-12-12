@@ -1,0 +1,9 @@
+{
+  "name": "helios-sandboxes",
+  "private": true,
+  "description": "Optional Node helper dependencies for CodeSandbox cloud execution (codesandbox_exec.mjs). Install with: npm install (in this directory). The Python backend works fully without it; cloud execution reports UNAVAILABLE when the SDK/node is absent.",
+  "type": "module",
+  "dependencies": {
+    "@codesandbox/sdk": "^2.4.2"
+  }
+}

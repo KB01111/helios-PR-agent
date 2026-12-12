@@ -261,7 +261,7 @@ function OrgSharedMemory({
     <div className="grid gap-5">
       <Card className="flex flex-wrap items-center justify-between gap-4 border-primary/25 p-5">
         <div className="flex min-w-0 items-start gap-3">
-          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary-ink">
             <Buildings className="size-5" />
           </div>
           <div className="min-w-0">
@@ -310,7 +310,7 @@ function OrgSharedMemory({
             title={`Shared standards for ${activeOrg}`}
             description="Active rules cascade into every review and recall simulation across this organization."
             icon={<ShieldCheck />}
-            badge={<Badge tone="info" className="font-mono tabular-nums">{items.length}</Badge>}
+            badge={<Badge tone="info" className="tabular-nums">{items.length}</Badge>}
             padded={false}
           >
             {q.loading && !orgData ? (
@@ -337,7 +337,7 @@ function OrgSharedMemory({
                           {rule.scope_globs.map((g) => (
                             <CodeChip key={g}>{g}</CodeChip>
                           ))}
-                          <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                          <Badge tone={confidenceTone(pct)} className="tabular-nums">
                             {pct}%
                           </Badge>
                           <span className="font-mono text-[11px] text-muted-foreground">{rule.hits} hits</span>
@@ -674,7 +674,7 @@ function RepoMemory({ repo }: { repo: string }) {
   return (
     <>
       {/* Live Memory Health & Signal KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <div className="kpi-strip grid grid-cols-2 lg:grid-cols-5">
         <KpiCard
           label="Active learnings"
           value={counts.active}
@@ -1185,7 +1185,7 @@ function MemoryRow({
             <span className="font-mono font-medium tabular-nums text-foreground/85">{pct}%</span>
           </div>
           <span>source: {m.source}</span>
-          <span className="font-mono tabular-nums">
+          <span className="tabular-nums">
             {m.hits} hit{m.hits === 1 ? "" : "s"}
           </span>
           <span>{relTime(m.created_at)}</span>
@@ -1382,7 +1382,7 @@ function RecallSimulator({
             <div className="grid gap-1.5 rounded-lg border border-border/80 bg-surface-subtle/60 p-3 text-xs">
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Prompt char budget</span>
-                <span className="font-mono tabular-nums text-foreground">
+                <span className="tabular-nums text-foreground">
                   {result.used_chars.toLocaleString()} / {result.max_chars.toLocaleString()}
                 </span>
               </div>
@@ -1434,7 +1434,7 @@ function RecallSimulator({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <p className="max-w-3xl text-sm leading-relaxed text-foreground">{entry.text}</p>
                     <div className="flex items-center gap-1.5">
-                      <Badge tone={m.included ? "accent" : "neutral"} className="font-mono tabular-nums">
+                      <Badge tone={m.included ? "accent" : "neutral"} className="tabular-nums">
                         score {m.score.toFixed(2)}
                       </Badge>
                       {!m.inherited_org && (
@@ -1450,7 +1450,7 @@ function RecallSimulator({
                     {entry.blocking && <Badge tone="danger">blocking</Badge>}
                     {entry.status === "pending" && <Badge tone="warning">pending</Badge>}
                     {!m.included && <Badge tone="neutral">budget exceeded</Badge>}
-                    <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                    <Badge tone={confidenceTone(pct)} className="tabular-nums">
                       {pct}% conf
                     </Badge>
                     {m.matched_globs.map((g) => (
@@ -1534,7 +1534,7 @@ function HygieneRadar({
   return (
     <div className="grid gap-5">
       {/* Live Hygiene Summary Strip */}
-      <div className="grid gap-3 md:grid-cols-4">
+      <div className="kpi-strip grid md:grid-cols-4">
         <KpiCard
           label="Memory health"
           value={`${report.health_score}/100`}
@@ -1621,7 +1621,7 @@ function HygieneRadar({
               {duplicatePairs.map(({ a, b, similarity }) => (
                 <div key={`${a.id}-${b.id}`} className="grid gap-2.5 rounded-xl border border-warning/30 bg-warning/6 p-3.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Badge tone="warning" className="font-mono tabular-nums">
+                    <Badge tone="warning" className="tabular-nums">
                       ~{similarity}% token overlap
                     </Badge>
                     <div className="flex gap-1">
@@ -1675,7 +1675,7 @@ function HygieneRadar({
                       <p className="text-xs leading-relaxed text-foreground">{m.text}</p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         {pct < 60 && (
-                          <Badge tone="warning" className="font-mono tabular-nums">
+                          <Badge tone="warning" className="tabular-nums">
                             {pct}% conf
                           </Badge>
                         )}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import time
 from typing import Any
 
@@ -17,6 +18,47 @@ MODE_TO_PROVIDER = {
     "ephemeral": "vercel_sandbox",
     "review_only": "review_only",
 }
+
+
+_PREFERENCE_ALIASES = {
+    "vercel": "vercel_sandbox",
+    "vercel_sandbox": "vercel_sandbox",
+    "box": "upstash_box",
+    "upstash_box": "upstash_box",
+    "codesandbox": "codesandbox",
+    "review_only": "review_only",
+}
+
+
+def _provider_preference() -> str | None:
+    """Configured default sandbox provider, or ``None`` for auto/unset/unknown.
+
+    Reads ``SANDBOX_DEFAULT_PROVIDER`` (short ``vercel``/``box`` and long
+    provider names accepted). ``auto``/unset means: preserve the historical
+    requested-mode-first routing exactly.
+    """
+    raw = (os.environ.get("SANDBOX_DEFAULT_PROVIDER") or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    return _PREFERENCE_ALIASES.get(raw)
+
+
+def _provider_configured(provider: str) -> bool:
+    """True when ``provider`` has credentials configured (token presence only)."""
+    if provider == "vercel_sandbox":
+        return bool((os.environ.get("VERCEL_TOKEN") or os.environ.get("VERCEL_API_TOKEN") or "").strip())
+    if provider == "codesandbox":
+        return bool(
+            (
+                os.environ.get("CODESANDBOX_API_TOKEN")
+                or os.environ.get("CODESANDBOX_TOKEN")
+                or os.environ.get("CSB_API_KEY")
+                or ""
+            ).strip()
+        )
+    if provider == "upstash_box":
+        return bool((os.environ.get("UPSTASH_BOX_API_KEY") or "").strip())
+    return provider == "review_only"
 
 
 def _month_key(provider: str) -> str:
@@ -74,9 +116,117 @@ class SandboxRouter:
         except Exception as exc:
             log.warning("quota redis incr failed: %s", exc)
 
+    # -- design add-on -------------------------------------------------
+    async def _run_design(self, agent_config: dict, pr_context: dict) -> dict:
+        """Design agents use their own orchestrator and never fall back to code review."""
+        try:
+            from design.config import settings_from
+            from design.provider import DesignReviewProvider
+        except ImportError:  # pragma: no cover - repo-root layout
+            from backend.design.config import settings_from  # type: ignore[no-redef]
+            from backend.design.provider import DesignReviewProvider  # type: ignore[no-redef]
+
+        logs: list[str] = []
+        settings = settings_from(agent_config)
+        mode = str(agent_config.get("runtime_mode") or "review_only").lower()
+        choice = str(getattr(settings, "sandbox", "auto") or "auto").lower()
+        if choice == "none":
+            desired = "review_only"
+        elif choice == "vercel":
+            desired = "vercel_sandbox"
+        elif choice == "box":
+            desired = "upstash_box"
+        elif choice == "codesandbox":
+            # The design capture path supports vercel/box sandboxes only;
+            # CodeSandbox has no screenshot-capture runtime here (its REST
+            # API cannot import/exec), so degrade honestly to text review.
+            desired = "review_only"
+            logs.append("router: design sandbox=codesandbox has no capture path; text-only design review.")
+        else:
+            desired = MODE_TO_PROVIDER.get(mode, "review_only")
+        provider = desired if settings.screenshots else "review_only"
+        if provider != "review_only" and self._get_usage(provider) >= self.failover_cutoff:
+            logs.append(f"router: {provider} reached the quota threshold. Design review uses the diff.")
+            provider = "review_only"
+        logs.append(f"router: design agent -> capture={provider} (mode={mode}, sandbox={choice}).")
+
+        try:
+            result = await DesignReviewProvider().run(
+                agent_config, pr_context, capture_provider=provider)
+        except Exception as exc:
+            return {
+                "provider": "review_only",
+                "sandbox_provider": None,
+                "status": "failed",
+                "logs": logs + [f"router: design provider raised {type(exc).__name__}"],
+                "diff": "",
+                "cpu_seconds": 0.0,
+                "pr_comment_posted": False,
+                "screenshots": [],
+            }
+
+        cpu = float(result.get("cpu_seconds") or 0.0)
+        used_sandbox = provider != "review_only" and cpu > 0 and result.get("capture_attempted")
+        if used_sandbox:
+            self._add_usage(provider, cpu)
+        result["logs"] = logs + result.get("logs", [])
+        result["sandbox_provider"] = provider if used_sandbox else None
+        result["provider"] = provider if used_sandbox else "review_only"
+        result.setdefault("status", "completed")
+        result.setdefault("diff", "")
+        result.setdefault("cpu_seconds", 0.0)
+        result.setdefault("pr_comment_posted", False)
+        result.setdefault("design_review", None)
+        result.setdefault("screenshots", [])
+        return result
+
+    # -- impeccable add-on ---------------------------------------------
+    async def _run_impeccable(self, agent_config: dict, pr_context: dict) -> dict:
+        """Impeccable agents run a deterministic scanner and never fall back to code review."""
+        try:
+            from impeccable.provider import ImpeccableReviewProvider, auto_scan_provider, settings_from
+        except ImportError:  # pragma: no cover - repo-root layout
+            from backend.impeccable.provider import (  # type: ignore[no-redef]
+                ImpeccableReviewProvider, auto_scan_provider, settings_from)
+
+        logs: list[str] = []
+        settings = settings_from(agent_config)
+        provider = auto_scan_provider(agent_config, settings)
+        if provider == "codesandbox":
+            # ImpeccableReviewProvider/run_scan support only vercel/box/local
+            # (CodeSandbox exec is SDK-only, with no REST runtime here).
+            logs.append("router: impeccable codesandbox scan is not supported by the scan runner; falling back to local.")
+            provider = "local"
+        if provider in ("vercel_sandbox", "upstash_box", "codesandbox") and self._get_usage(provider) >= self.failover_cutoff:
+            logs.append(f"router: {provider} reached the quota threshold. Impeccable scan runs locally.")
+            provider = "local"
+        logs.append(f"router: impeccable agent -> scan={provider} (sandbox={settings.sandbox}).")
+        try:
+            result = await ImpeccableReviewProvider().run(agent_config, pr_context, scan_provider=provider)
+        except Exception as exc:
+            return {
+                "provider": "review_only", "sandbox_provider": None, "status": "failed",
+                "logs": logs + [f"router: impeccable provider raised {type(exc).__name__}"],
+                "diff": "", "cpu_seconds": 0.0, "pr_comment_posted": False,
+            }
+        cpu = float(result.get("cpu_seconds") or 0.0)
+        used_sandbox = provider in ("vercel_sandbox", "upstash_box", "codesandbox") and cpu > 0 and result.get("capture_attempted")
+        if used_sandbox:
+            self._add_usage(provider, cpu)
+        result["logs"] = logs + result.get("logs", [])
+        result["sandbox_provider"] = provider if used_sandbox else None
+        result["provider"] = provider if used_sandbox else "review_only"
+        return result
+
     # -- main entry ----------------------------------------------------
     async def run_pr_agent(self, agent_config: dict, pr_context: dict) -> dict:
+        if str(agent_config.get("agent_kind") or "code").lower() == "impeccable":
+            return await self._run_impeccable(agent_config, pr_context)
+        if str(agent_config.get("agent_kind") or "code").lower() == "design":
+            return await self._run_design(agent_config, pr_context)
+
         from .providers_box import UpstashBoxProvider
+        from .providers_codesandbox import CodeSandboxProvider
         from .providers_review import ReviewOnlyProvider
         from .providers_vercel import VercelSandboxProvider
 
@@ -86,10 +236,78 @@ class SandboxRouter:
 
         box_usage = self._get_usage("upstash_box")
         vercel_usage = self._get_usage("vercel_sandbox")
+        codesandbox_usage = self._get_usage("codesandbox")
+        preference = _provider_preference()
 
         # Failover: 90%+ usage reroutes to the other provider; both full -> review_only.
+        # Preferred-provider chain (ephemeral runs only, when
+        # SANDBOX_DEFAULT_PROVIDER names a sandbox): [primary, the other of
+        # vercel_sandbox/upstash_box, codesandbox, review_only], skipping
+        # duplicates and any provider at/above the 90% cutoff. Codesandbox
+        # joins the chain only when the preference names it (as primary
+        # there, so the later slot de-duplicates); when the preference is
+        # unset/auto the historical branch below runs unchanged.
         provider = requested
-        if requested == "upstash_box" and box_usage >= self.failover_cutoff:
+        if requested == "vercel_sandbox" and preference == "review_only":
+            provider = "review_only"
+            logs.append("router: SANDBOX_DEFAULT_PROVIDER=review_only -> ephemeral runs stay review-only (0 CPU).")
+        elif requested == "vercel_sandbox" and preference in ("codesandbox", "vercel_sandbox", "upstash_box"):
+            usage_by_provider = {
+                "upstash_box": box_usage,
+                "vercel_sandbox": vercel_usage,
+                "codesandbox": codesandbox_usage,
+            }
+            chain: list[str] = []
+
+            def _add_to_chain(name: str) -> None:
+                if name != "review_only" and name not in chain:
+                    chain.append(name)
+
+            _add_to_chain(preference)
+            _add_to_chain("upstash_box" if preference == "vercel_sandbox" else "vercel_sandbox")
+            if preference == "codesandbox":
+                _add_to_chain("codesandbox")
+            provider = "review_only"
+            for candidate in chain:
+                usage = usage_by_provider.get(candidate, 0.0)
+                if usage >= self.failover_cutoff:
+                    logs.append(
+                        f"router: {candidate} quota {usage:.0f}/{self.limit} >= 90% "
+                        "-> failover."
+                    )
+                    continue
+                provider = candidate
+                break
+            if provider == "review_only":
+                logs.append("router: preferred chain exhausted at >= 90% -> fallback review_only (0 CPU).")
+            else:
+                logs.append(
+                    f"router: mode={mode} preference={preference} -> {provider} "
+                    f"(box {box_usage:.0f}/{self.limit}, vercel {vercel_usage:.0f}/{self.limit}, "
+                    f"codesandbox {codesandbox_usage:.0f}/{self.limit})."
+                )
+        elif (
+            requested == "vercel_sandbox"
+            and preference is None
+            and not _provider_configured("vercel_sandbox")
+            and _provider_configured("codesandbox")
+        ):
+            # Auto routing with only CodeSandbox configured: use it instead of
+            # dispatching to an unconfigured Vercel (which would silently
+            # review-fallback inside the provider). Quota still applies.
+            if codesandbox_usage < self.failover_cutoff:
+                provider = "codesandbox"
+                logs.append(
+                    f"router: mode={mode} -> vercel_sandbox has no token; using configured "
+                    f"codesandbox (codesandbox {codesandbox_usage:.0f}/{self.limit})."
+                )
+            elif box_usage < self.failover_cutoff:
+                provider = "upstash_box"
+                logs.append("router: codesandbox quota >= 90% -> failover to upstash_box.")
+            else:
+                provider = "review_only"
+                logs.append("router: codesandbox quota >= 90% and box unavailable -> fallback review_only (0 CPU).")
+        elif requested == "upstash_box" and box_usage >= self.failover_cutoff:
             if vercel_usage < self.failover_cutoff:
                 provider = "vercel_sandbox"
                 logs.append(
@@ -118,6 +336,7 @@ class SandboxRouter:
         instances = {
             "upstash_box": UpstashBoxProvider(),
             "vercel_sandbox": VercelSandboxProvider(),
+            "codesandbox": CodeSandboxProvider(),
             "review_only": ReviewOnlyProvider(),
         }
 
@@ -160,16 +379,57 @@ class SandboxRouter:
                     "pr_comment_posted": False,
                 }
 
+        # A successful sandbox exec supplies evidence; the review provider
+        # supplies the PR diff, findings and publication outcome.
+        reviewed_after_exec = (
+            provider in ("upstash_box", "vercel_sandbox")
+            and result.get("provider") == provider
+            and result.get("status") == "completed"
+        )
+        if reviewed_after_exec:
+            execution_result = result
+            executed_sha = str(execution_result.get("executed_sha") or "").lower()
+            review_context = (
+                {**pr_context, "sha": executed_sha, "pin_review_head": True}
+                if executed_sha else pr_context
+            )
+            try:
+                result = await instances["review_only"].run(agent_config, review_context)
+            except Exception as exc:
+                result = {
+                    "status": "failed",
+                    "logs": [f"router: review after sandbox execution raised {type(exc).__name__}."],
+                }
+            result.update(
+                provider=provider,
+                cpu_seconds=execution_result.get("cpu_seconds", 0.0),
+                logs=execution_result.get("logs", []) + result.get("logs", []),
+            )
+            if executed_sha and executed_sha == str(result.get("reviewed_sha") or "").lower():
+                result["execution"] = {"sha": executed_sha, "exit_code": 0, "stdout": execution_result.get("diff", "")}
+            else:
+                result["logs"].append("router: sandbox evidence omitted because review and execution revisions did not match.")
+
         # Merge router logs, track quota (successful sandbox runs only).
         result["logs"] = logs + result.get("logs", [])
         cpu = float(result.get("cpu_seconds") or 0.0)
         _status = str(result.get("status", ""))
+        _result_provider = result.get("provider")
         if (
-            result.get("provider") in ("upstash_box", "vercel_sandbox")
+            _result_provider in ("upstash_box", "vercel_sandbox", "codesandbox")
             and cpu > 0
-            and _status == "completed"
+            and (
+                reviewed_after_exec
+                or _status == "completed"
+                or (
+                    _result_provider == "codesandbox"
+                    and _status == "completed_fallback"
+                    and isinstance(result.get("execution"), dict)
+                    and result["execution"].get("exit_code") == 0
+                )
+            )
         ):
-            self._add_usage(result["provider"], cpu)
+            self._add_usage(_result_provider, cpu)
 
         result.setdefault("provider", provider)
         result.setdefault("status", "completed")

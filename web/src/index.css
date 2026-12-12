@@ -4,77 +4,80 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.625rem;
-  --background: oklch(0.974 0.004 85);
-  --foreground: oklch(0.165 0.012 260);
+  --radius: 0.5rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.2 0 0);
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.165 0.012 260);
+  --card-foreground: oklch(0.2 0 0);
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.165 0.012 260);
-  --surface-subtle: oklch(0.948 0.006 85);
+  --popover-foreground: oklch(0.2 0 0);
+  --surface-subtle: oklch(0.975 0 0);
   --surface-elevated: oklch(1 0 0);
-  --primary: oklch(0.585 0.205 33);
+  --primary: oklch(0.4 0.155 263);
+  --primary-ink: oklch(0.4 0.155 263);
   --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.935 0.007 85);
-  --secondary-foreground: oklch(0.22 0.014 260);
-  --muted: oklch(0.946 0.006 85);
-  --muted-foreground: oklch(0.475 0.016 260);
-  --accent: oklch(0.932 0.009 80);
-  --accent-foreground: oklch(0.175 0.014 260);
-  --info: oklch(0.57 0.155 235);
+  --secondary: oklch(0.96 0 0);
+  --secondary-foreground: oklch(0.25 0 0);
+  --muted: oklch(0.965 0 0);
+  --muted-foreground: oklch(0.48 0 0);
+  --accent: oklch(0.955 0 0);
+  --accent-foreground: oklch(0.2 0 0);
+  --info: oklch(0.55 0.12 225);
   --destructive: oklch(0.56 0.22 25);
   --success: oklch(0.52 0.155 150);
   --warning: oklch(0.59 0.16 62);
-  --border: oklch(0.902 0.008 85);
-  --input: oklch(0.865 0.01 85);
-  --ring: oklch(0.585 0.205 33);
-  --sidebar: oklch(0.952 0.006 85);
-  --sidebar-foreground: oklch(0.165 0.012 260);
-  --sidebar-primary: oklch(0.585 0.205 33);
+  --border: oklch(0.915 0 0);
+  --input: oklch(0.88 0 0);
+  --ring: oklch(0.5 0.17 263);
+  --sidebar: oklch(0.975 0 0);
+  --sidebar-foreground: oklch(0.2 0 0);
+  --sidebar-primary: oklch(0.4 0.155 263);
   --sidebar-primary-foreground: oklch(0.99 0 0);
-  --sidebar-accent: oklch(0.916 0.01 82);
-  --sidebar-accent-foreground: oklch(0.165 0.012 260);
-  --sidebar-border: oklch(0.896 0.009 85);
-  --sidebar-ring: oklch(0.585 0.205 33);
+  --sidebar-accent: oklch(0.935 0 0);
+  --sidebar-accent-foreground: oklch(0.2 0 0);
+  --sidebar-border: oklch(0.925 0 0);
+  --sidebar-ring: oklch(0.5 0.17 263);
 }
 
 .dark {
-  --background: oklch(0.155 0.01 262);
-  --foreground: oklch(0.965 0.004 260);
-  --card: oklch(0.192 0.013 262);
-  --card-foreground: oklch(0.965 0.004 260);
-  --popover: oklch(0.224 0.015 262);
-  --popover-foreground: oklch(0.965 0.004 260);
-  --surface-subtle: oklch(0.172 0.011 262);
-  --surface-elevated: oklch(0.242 0.016 262);
-  --primary: oklch(0.675 0.21 35);
+  --background: oklch(0.255 0 0);
+  --foreground: oklch(0.93 0 0);
+  --card: oklch(0.295 0 0);
+  --card-foreground: oklch(0.93 0 0);
+  --popover: oklch(0.31 0 0);
+  --popover-foreground: oklch(0.93 0 0);
+  --surface-subtle: oklch(0.275 0 0);
+  --surface-elevated: oklch(0.33 0 0);
+  --primary: oklch(0.57 0.2 263);
+  --primary-ink: oklch(0.76 0.13 263);
   --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.245 0.015 262);
-  --secondary-foreground: oklch(0.945 0.005 260);
-  --muted: oklch(0.228 0.014 262);
-  --muted-foreground: oklch(0.675 0.018 260);
-  --accent: oklch(0.262 0.016 262);
-  --accent-foreground: oklch(0.975 0.004 260);
-  --info: oklch(0.76 0.145 225);
+  --secondary: oklch(0.32 0 0);
+  --secondary-foreground: oklch(0.93 0 0);
+  --muted: oklch(0.3 0 0);
+  --muted-foreground: oklch(0.76 0 0);
+  --accent: oklch(0.34 0 0);
+  --accent-foreground: oklch(0.97 0 0);
+  --info: oklch(0.78 0.12 215);
   --destructive: oklch(0.66 0.2 24);
   --success: oklch(0.73 0.165 152);
   --warning: oklch(0.79 0.16 74);
-  --border: oklch(1 0 0 / 8.5%);
-  --input: oklch(1 0 0 / 13%);
-  --ring: oklch(0.675 0.21 35);
-  --sidebar: oklch(0.168 0.011 262);
-  --sidebar-foreground: oklch(0.965 0.004 260);
-  --sidebar-primary: oklch(0.675 0.21 35);
+  --border: oklch(1 0 0 / 11%);
+  --input: oklch(1 0 0 / 16%);
+  --ring: oklch(0.68 0.17 263);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.93 0 0);
+  --sidebar-primary: oklch(0.57 0.2 263);
   --sidebar-primary-foreground: oklch(0.99 0 0);
-  --sidebar-accent: oklch(0.232 0.015 262);
-  --sidebar-accent-foreground: oklch(0.98 0.004 260);
-  --sidebar-border: oklch(1 0 0 / 7.5%);
-  --sidebar-ring: oklch(0.675 0.21 35);
+  --sidebar-accent: oklch(0.3 0 0);
+  --sidebar-accent-foreground: oklch(0.98 0 0);
+  --sidebar-border: oklch(1 0 0 / 9%);
+  --sidebar-ring: oklch(0.68 0.17 263);
 }
 
 @theme inline {
   --font-sans: "Plus Jakarta Sans", "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --tracking-tight: -0.012em;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -88,6 +91,7 @@
   --color-surface-subtle: var(--surface-subtle);
   --color-surface-elevated: var(--surface-elevated);
   --color-primary: var(--primary);
+  --color-primary-ink: var(--primary-ink);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
@@ -142,55 +146,313 @@
   animation: dialog-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.ambient-canvas-glow {
-  background-image:
-    radial-gradient(62% 38% at 18% 0%, color-mix(in oklch, var(--primary) 8%, transparent), transparent 72%),
-    radial-gradient(48% 30% at 86% 0%, color-mix(in oklch, var(--info) 5.5%, transparent), transparent 70%);
-}
-
-.dark .ambient-canvas-glow {
-  background-image:
-    radial-gradient(58% 36% at 16% 0%, color-mix(in oklch, var(--primary) 11%, transparent), transparent 72%),
-    radial-gradient(46% 30% at 88% 0%, color-mix(in oklch, var(--info) 7%, transparent), transparent 70%);
-}
-
-.auth-showcase-glow {
-  background-image:
-    radial-gradient(80% 55% at 12% 10%, color-mix(in oklch, var(--primary) 16%, transparent), transparent 68%),
-    radial-gradient(60% 45% at 88% 92%, color-mix(in oklch, var(--info) 11%, transparent), transparent 70%);
-}
-
 .surface-panel {
-  box-shadow: 0 1px 2px 0 rgb(15 23 42 / 0.04);
+  box-shadow:
+    0 1px 2px 0 rgb(0 0 0 / 0.05),
+    0 2px 6px -2px rgb(0 0 0 / 0.04);
 }
 
 .dark .surface-panel {
   box-shadow:
-    inset 0 1px 0 0 oklch(1 0 0 / 4.5%),
-    0 1px 2px 0 rgb(0 0 0 / 0.28);
+    inset 0 1px 0 0 oklch(1 0 0 / 0.035),
+    0 1px 2px 0 rgb(0 0 0 / 0.3),
+    0 4px 10px -4px rgb(0 0 0 / 0.28);
+}
+
+/* KPI strip: one panel with hairline dividers instead of a row of separate tiles. */
+.kpi-strip {
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--border);
+}
+
+.kpi-strip > * {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.dark .kpi-strip > * {
+  box-shadow: none;
+}
+
+/* Two-column strips only: let an odd last cell fill the row instead of exposing the divider colour. */
+@media (max-width: 1023px) {
+  .kpi-strip.grid-cols-2 > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Selected KPI cell (the border is removed inside a strip, so use a wash). */
+.kpi-strip > [aria-pressed="true"] {
+  background: color-mix(in oklab, var(--primary) 9%, var(--card));
 }
 
 .surface-elevated-shadow {
   box-shadow:
-    0 18px 42px -14px rgb(15 23 42 / 0.16),
-    0 4px 12px -2px rgb(15 23 42 / 0.06);
+    0 18px 42px -14px rgb(0 0 0 / 0.16),
+    0 4px 12px -2px rgb(0 0 0 / 0.06);
 }
 
 .dark .surface-elevated-shadow {
   box-shadow:
-    inset 0 1px 0 0 oklch(1 0 0 / 6%),
     0 24px 56px -12px rgb(0 0 0 / 0.65),
     0 6px 18px -4px rgb(0 0 0 / 0.45);
 }
 
+/* ---------- Motion system ---------- */
+:root {
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slide-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes brand-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes brand-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes badge-pop {
+  0% {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes glow-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, 4%, 0) scale(1.08);
+  }
+}
+
+.animate-page-in {
+  animation: page-in 320ms var(--ease-out-expo) backwards;
+}
+
+.animate-fade-in {
+  animation: fade-in 180ms ease-out backwards;
+}
+
+.animate-slide-in-left {
+  animation: slide-in-left 260ms var(--ease-out-expo) backwards;
+}
+
+.animate-rise-in {
+  animation: rise-in 420ms var(--ease-out-expo) backwards;
+  animation-delay: calc(var(--i, 0) * 70ms);
+}
+
+.animate-badge-pop {
+  animation: badge-pop 320ms var(--ease-spring) backwards;
+}
+
+/* Children enter one after another. Use on grids, strips and lists. */
+.stagger > *,
+.kpi-strip > * {
+  animation: rise-in 420ms var(--ease-out-expo) backwards;
+}
+
+.stagger > :nth-child(1),
+.kpi-strip > :nth-child(1) {
+  animation-delay: 30ms;
+}
+.stagger > :nth-child(2),
+.kpi-strip > :nth-child(2) {
+  animation-delay: 80ms;
+}
+.stagger > :nth-child(3),
+.kpi-strip > :nth-child(3) {
+  animation-delay: 130ms;
+}
+.stagger > :nth-child(4),
+.kpi-strip > :nth-child(4) {
+  animation-delay: 180ms;
+}
+.stagger > :nth-child(5),
+.kpi-strip > :nth-child(5) {
+  animation-delay: 230ms;
+}
+.stagger > :nth-child(n + 6),
+.kpi-strip > :nth-child(n + 6) {
+  animation-delay: 280ms;
+}
+
+/* Skeleton: soft sweep on top of the pulse. */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--foreground) 7%, transparent), transparent);
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
+/* Interactive cards lift slightly under the pointer. */
+.card-lift {
+  transition:
+    transform 200ms var(--ease-out-expo),
+    box-shadow 200ms var(--ease-out-expo),
+    border-color 200ms ease;
+}
+.card-lift:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
+}
+
+/* Brand mark: the branch draws itself in, then the approval check pops. */
+.brand-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: brand-draw 700ms var(--ease-out-expo) forwards;
+  animation-delay: calc(var(--d, 0) * 1ms);
+}
+.brand-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation: brand-pop 420ms var(--ease-spring) forwards;
+  animation-delay: calc(var(--d, 0) * 1ms);
+}
+.brand-mark {
+  transition:
+    transform 260ms var(--ease-spring),
+    box-shadow 260ms ease;
+}
+.brand-link:hover .brand-mark {
+  transform: rotate(-4deg) scale(1.06);
+}
+.brand-link:hover .brand-check {
+  animation: brand-pop 420ms var(--ease-spring) both;
+}
+.brand-check {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* Ambient colour wash behind the signed-out hero. */
+.hero-glow {
+  position: absolute;
+  inset: -20% -10% auto auto;
+  width: 60%;
+  height: 70%;
+  border-radius: 9999px;
+  background: radial-gradient(closest-side, color-mix(in oklab, var(--primary) 22%, transparent), transparent);
+  filter: blur(40px);
+  pointer-events: none;
+  animation: glow-drift 14s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-toast-in,
-  .animate-dialog-in {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .brand-draw {
+    stroke-dashoffset: 0;
+  }
+  .brand-node {
+    opacity: 1;
+  }
+  .card-lift:hover {
+    transform: none;
   }
 }
 
 @layer base {
+  :root {
+    accent-color: var(--primary);
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 38%, transparent) transparent;
+  }
+  input,
+  textarea {
+    caret-color: var(--primary-ink);
+  }
   * {
     @apply border-border outline-ring/50;
   }
@@ -202,6 +464,12 @@
   body {
     @apply bg-background text-foreground font-sans antialiased selection:bg-primary/20 selection:text-foreground;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  h1,
+  h2,
+  h3 {
+    word-spacing: 0.06em;
+    text-wrap: balance;
   }
   code {
     @apply rounded-md border border-border/70 bg-surface-subtle px-1.5 py-0.5 font-mono text-[0.82em] text-foreground;

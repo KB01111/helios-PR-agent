@@ -1,6 +1,6 @@
 import * as React from "react";
 import { ExternalLink, Play, RefreshCw, Save, Square, Zap, SkipForward, Rocket } from "lucide-react";
-import { AsyncButton, ButtonRow, Console, Field, FieldGrid, Hint, KV, Page, Section } from "@/components/common";
+import { AsyncButton, ButtonRow, Console, Field, FieldGrid, Hint, InlineNotice, KV, Page, Section } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -68,17 +68,24 @@ function stateTone(state: string): "success" | "warning" | "danger" | "outline" 
 export function AutonomyPage({ active }: { active: boolean }) {
   const setEscCount = useApp((s) => s.setEscCount);
   const apiToken = useApp((s) => s.secrets.api);
+  const backend = useApp((s) => s.backendUrl);
 
   /* ---------- autonomy level ---------- */
   const [level, setLevel] = React.useState<Level>("assist");
   const [confAuto, setConfAuto] = React.useState(0.75);
   const [confFloor, setConfFloor] = React.useState(0.55);
   const [policy, setPolicy] = React.useState("policy …");
+  // The sliders start from hard-coded defaults; saving them before a real policy
+  // has been fetched would overwrite the backend policy.
+  const [policyLoaded, setPolicyLoaded] = React.useState(false);
+  const [policyError, setPolicyError] = React.useState(false);
 
   const applyPolicy = (a: any) => {
     setLevel(a.level);
     setConfAuto(a.conf_auto);
     setConfFloor(a.conf_floor);
+    setPolicyLoaded(true);
+    setPolicyError(false);
   };
   const loadAutonomy = async () => {
     try {
@@ -87,6 +94,8 @@ export function AutonomyPage({ active }: { active: boolean }) {
       setPolicy("policy " + (a.policy_version || "?"));
     } catch {
       setPolicy("backend unreachable");
+      setPolicyLoaded(false);
+      setPolicyError(true);
     }
   };
   const saveAutonomy = async () => {
@@ -105,23 +114,28 @@ export function AutonomyPage({ active }: { active: boolean }) {
   const [local, setLocal] = React.useState<any>(null);
   const [cloud, setCloud] = React.useState<any>(null);
   const [daemonErr, setDaemonErr] = React.useState("");
+  const daemonSeq = React.useRef(0);
 
   const refreshDaemon = React.useCallback(async () => {
+    // Only the newest response may render: the periodic poll and manual refreshes can overlap.
+    const seq = ++daemonSeq.current;
     let l: any = null;
     let c: any = null;
     try {
       l = await tauriInvoke("daemon_status");
-      setDaemonErr("");
+      if (seq === daemonSeq.current) setDaemonErr("");
     } catch (e) {
-      if (!tauriUnavailable(e)) console.warn("daemon_status", e);
-      setDaemonErr("The daemon runs in the desktop app (Tauri) only.");
+      if (seq === daemonSeq.current) {
+        if (!tauriUnavailable(e)) console.warn("daemon_status", e);
+        setDaemonErr("The daemon runs in the desktop app (Tauri) only.");
+      }
     }
     try {
       c = await apiGet("/daemon/status");
     } catch {
       /* cloud status is optional */
     }
-    if (l) {
+    if (l && seq === daemonSeq.current) {
       setLocal(l);
       setCloud(c);
     }
@@ -224,21 +238,34 @@ export function AutonomyPage({ active }: { active: boolean }) {
   React.useEffect(() => {
     refreshAll();
     if (loadPrefs().autostart) void startDaemon(true);
-    const inbox = setInterval(() => {
-      if (!document.hidden) void refreshInbox();
-    }, 20000);
-    return () => clearInterval(inbox);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Refresh whenever the tab is opened; poll the cheap local status while it is open.
+  // A keep-alive page outlives a backend change in Settings: the loaded policy belongs
+  // to the previous backend, so block saving again and reload from the new one.
+  const backendSeen = React.useRef(backend);
+  React.useEffect(() => {
+    if (backendSeen.current === backend) return; // boot already loaded this backend
+    backendSeen.current = backend;
+    setPolicyLoaded(false);
+    setPolicyError(false);
+    void refreshAll();
+  }, [backend, refreshAll]);
+
+  // While the tab is open: refresh, poll the cheap local status, and poll the inbox.
   React.useEffect(() => {
     if (!active) return;
     refreshAll();
-    const t = setInterval(() => {
+    const status = setInterval(() => {
       if (!document.hidden) void refreshDaemon();
     }, 5000);
-    return () => clearInterval(t);
+    const inbox = setInterval(() => {
+      if (!document.hidden) void refreshInbox();
+    }, 20000);
+    return () => {
+      clearInterval(status);
+      clearInterval(inbox);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
@@ -273,7 +300,7 @@ export function AutonomyPage({ active }: { active: boolean }) {
         action={<Badge variant="outline">{policy}</Badge>}
         footer={
           <ButtonRow className="w-full">
-            <AsyncButton onClick={saveAutonomy}>
+            <AsyncButton onClick={saveAutonomy} disabled={!policyLoaded}>
               <Save /> Save autonomy
             </AsyncButton>
             <AsyncButton variant="outline" onClick={loadAutonomy}>
@@ -282,6 +309,17 @@ export function AutonomyPage({ active }: { active: boolean }) {
           </ButtonRow>
         }
       >
+        {policyError ? (
+          <InlineNotice
+            variant="warning"
+            title="Current policy could not be loaded - saving is disabled to avoid overwriting it."
+            action={
+              <AsyncButton variant="outline" size="sm" onClick={loadAutonomy}>
+                <RefreshCw /> Retry
+              </AsyncButton>
+            }
+          />
+        ) : null}
         <ToggleGroup
           type="single"
           variant="outline"
@@ -311,6 +349,7 @@ export function AutonomyPage({ active }: { active: boolean }) {
               max={1}
               step={0.01}
               value={[confAuto]}
+              disabled={!policyLoaded}
               onValueChange={([v]) => {
                 setConfAuto(v);
                 if (confFloor > v) setConfFloor(v);
@@ -337,6 +376,7 @@ export function AutonomyPage({ active }: { active: boolean }) {
             max={0.95}
             step={0.01}
             value={[confFloor]}
+            disabled={!policyLoaded}
             onValueChange={([v]) => setConfFloor(Math.min(v, confAuto))}
           />
         </Field>
@@ -489,7 +529,11 @@ export function AutonomyPage({ active }: { active: boolean }) {
               : "Backend does not see the desktop — the cloud decider handles PRs immediately (fallback active)."}
           </Hint>
         ) : null}
-        {daemonErr ? <Hint className="text-warning">{daemonErr}</Hint> : null}
+        {daemonErr ? (
+          <Hint role="alert" className="text-warning">
+            {daemonErr}
+          </Hint>
+        ) : null}
         {local && local.last_error ? <Hint className="text-destructive">Last error: {local.last_error}</Hint> : null}
         <Console tall>{logLines.length ? logLines.join("\n") : "No daemon activity yet."}</Console>
       </Section>

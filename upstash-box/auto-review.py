@@ -44,11 +44,11 @@ def normalize_openrouter_model(model):
         rest = m[len("openrouter/"):]
         if "/" in rest:
             return rest
-    return m or "thinkingmachines/inkling-2-small:free"
+    return m or "meta/muse-ember-1.1:free"
 
 
-MODEL = normalize_openrouter_model(os.environ.get("MODEL", "thinkingmachines/inkling-2-small:free"))
-FALLBACK_MODEL = "openrouter/free"
+MODEL = normalize_openrouter_model(os.environ.get("MODEL", "meta/muse-ember-1.1:free"))
+FALLBACK_MODEL = "thinkingmachines/inkling-2-small:free"
 RETRY_CODES = {404, 429, 500, 502, 503, 504}
 MAX_DIFF_CHARS = int(os.environ.get("MAX_DIFF_CHARS", "24000"))
 STATE_PATH = os.environ.get("STATE_PATH", "/workspace/home/.reviewed.json")

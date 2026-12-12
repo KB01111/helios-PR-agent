@@ -39,15 +39,15 @@ jobs:
           fi
       - name: PR Agent review
         if: steps.key-check.outputs.skip != 'true'
-        uses: the-pr-agent/pr-agent@dec3e88c029c0a32957bd95aa694cb34d2b256e0
+        uses: the-pr-agent/pr-agent@c5af43a14fc9830574e37edce3b7a85a31d68555
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Get free key at https://openrouter.ai/settings/keys
           # Add as repo secret: Settings -> Secrets and variables -> Actions -> OPENROUTER_API_KEY
           OPENROUTER__KEY: ${{ secrets.OPENROUTER_API_KEY }}
           # Pin model via env (overrides .pr_agent.toml if both set - keep in sync)
-          CONFIG__MODEL: "openrouter/thinkingmachines/inkling-2-small:free"
-          CONFIG__FALLBACK_MODELS: '["openrouter/free"]'
+          CONFIG__MODEL: "openrouter/meta/muse-ember-1.1:free"
+          CONFIG__FALLBACK_MODELS: '["openrouter/thinkingmachines/inkling-2-small:free"]'
           CONFIG__MAX_MODEL_TOKENS: "200000"
           CONFIG__CUSTOM_MODEL_MAX_TOKENS: "200000"
           CONFIG__REASONING_EFFORT: "low"

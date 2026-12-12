@@ -33,6 +33,7 @@ import {
 import {
   AsyncButton,
   ButtonRow,
+  ConfirmDialog,
   Console,
   Field,
   FieldGrid,
@@ -193,6 +194,7 @@ export function CloudSetupPage({ active }: { active: boolean }) {
   // Step 1 state
   const [urlDraft, setUrlDraft] = React.useState(currentBackendUrl);
   const [deployGuideOpen, setDeployGuideOpen] = React.useState(false);
+  const [replaceTokenOpen, setReplaceTokenOpen] = React.useState(false);
   const [step1Log, setStep1Log] = React.useState("");
   React.useEffect(() => setUrlDraft(currentBackendUrl), [currentBackendUrl]);
 
@@ -415,19 +417,43 @@ export function CloudSetupPage({ active }: { active: boolean }) {
     setBackendUrl(clean);
   };
 
-  const generateApiToken = async () => {
-    const tok = ghRandomSecret();
-    setSecret("api", tok);
-    if (rememberSecrets) {
-      await saveSecretToVault("api", tok).catch(() => {});
+  const generatingTokenRef = React.useRef(false);
+  const generateToken = async () => {
+    if (generatingTokenRef.current) return;
+    generatingTokenRef.current = true;
+    try {
+      const tok = ghRandomSecret();
+      setSecret("api", tok);
+      if (rememberSecrets) {
+        try {
+          const saved = await saveSecretToVault("api", tok);
+          if (!saved) {
+            toastErr(
+              "Token not saved to vault",
+              "It is kept for this session only — copy it now or enable Remember secrets on this PC.",
+            );
+          }
+        } catch (e) {
+          toastErr("Token not saved to vault", errText(e, 240));
+        }
+      }
+      const copied = await copyToClipboard(tok);
+      toastOk(
+        "Generated BACKEND_API_TOKEN",
+        copied
+          ? "Copied to clipboard — set this same value as BACKEND_API_TOKEN on your backend host."
+          : "Set this same value as BACKEND_API_TOKEN on your backend host.",
+      );
+    } finally {
+      generatingTokenRef.current = false;
     }
-    const copied = await copyToClipboard(tok);
-    toastOk(
-      "Generated BACKEND_API_TOKEN",
-      copied
-        ? "Copied to clipboard — set this same value as BACKEND_API_TOKEN on your backend host."
-        : "Set this same value as BACKEND_API_TOKEN on your backend host.",
-    );
+  };
+  const requestGenerateToken = () => {
+    if (apiToken.trim()) {
+      setReplaceTokenOpen(true);
+      return;
+    }
+    return generateToken();
   };
 
   const testBackendStep = async () => {
@@ -815,6 +841,8 @@ export function CloudSetupPage({ active }: { active: boolean }) {
                   key={s.id}
                   type="button"
                   onClick={() => setStep(s.id)}
+                  aria-current={isCurrent ? "step" : undefined}
+                  aria-label={`${s.short}${isDone ? " - done" : ""}${isCurrent ? " - current step" : ""}`}
                   className={cn(
                     "flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-left transition-colors",
                     isCurrent
@@ -941,9 +969,9 @@ export function CloudSetupPage({ active }: { active: boolean }) {
                     onChange={(e) => setSecret("api", e.target.value)}
                   />
                 </div>
-                <Button type="button" variant="outline" size="sm" onClick={generateApiToken} title="Generate secure random token">
+                <AsyncButton variant="outline" size="sm" onClick={requestGenerateToken} title="Generate secure random token">
                   <Shuffle /> Generate
-                </Button>
+                </AsyncButton>
               </div>
             </Field>
           </FieldGrid>
@@ -1057,6 +1085,7 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
                 <button
                   key={pid}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() => {
                     setLlmProvider(pid);
                     setLlmModel(defaultModelFor(pid));
@@ -1164,7 +1193,11 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
             </div>
 
             {activeFlow === "openrouter" ? (
-              <div className="bg-background/60 flex items-center gap-2 rounded-md border px-3 py-2 text-xs">
+              <div
+                role="status"
+                aria-live="polite"
+                className="bg-background/60 flex items-center gap-2 rounded-md border px-3 py-2 text-xs"
+              >
                 <Loader2 className="text-primary size-4 shrink-0 animate-spin" />
                 <span>{flowMessage}</span>
               </div>
@@ -1498,6 +1531,7 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={profile === opt.id}
                   onClick={() => setProfile(opt.id)}
                   className={cn(
                     "grid cursor-pointer gap-1 rounded-lg border p-3.5 text-left transition-colors",
@@ -1546,6 +1580,7 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
             >
               <div className="pt-2">
                 <Slider
+                  aria-label="Ready score threshold"
                   min={50}
                   max={100}
                   step={5}
@@ -1615,6 +1650,7 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
                 <Input
                   value={repoSearch}
                   onChange={(e) => setRepoSearch(e.target.value)}
+                  aria-label="Filter loaded repositories"
                   placeholder="Filter loaded repositories…"
                   className="min-w-44 flex-1"
                 />
@@ -1651,6 +1687,7 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
                   value={manualRepoInput}
                   onChange={(e) => setManualRepoInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addManualRepo()}
+                  aria-label="Add repository as owner/repo"
                   placeholder="owner/repo"
                   className="flex-1"
                 />
@@ -1925,6 +1962,16 @@ npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={replaceTokenOpen}
+        onOpenChange={setReplaceTokenOpen}
+        title="Replace BACKEND_API_TOKEN?"
+        description="A BACKEND_API_TOKEN already exists. Replacing it can make provider secrets stored under the old token unreadable, because the token derives their encryption key."
+        confirmLabel="Replace token"
+        destructive
+        onConfirm={generateToken}
+      />
     </Page>
   );
 }

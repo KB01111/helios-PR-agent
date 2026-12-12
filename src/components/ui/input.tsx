@@ -1,7 +1,9 @@
 import * as React from "react"
+import { joinDescribedBy, useFieldAria } from "@/components/field-context"
 import { cn } from "@/lib/utils"
 
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
+  const fieldAria = useFieldAria()
   return (
     <input
       type={type}
@@ -12,7 +14,12 @@ function Input({ className, type, ...props }: React.ComponentProps<"input">) {
         "aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40",
         className
       )}
+      {...fieldAria}
       {...props}
+      aria-describedby={joinDescribedBy(
+        props["aria-describedby"],
+        fieldAria["aria-describedby"]
+      )}
     />
   )
 }

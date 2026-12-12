@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -113,6 +115,54 @@ def _durable_problems() -> list[dict[str, str]]:
     return problems
 
 
+def _sandbox_problems() -> list[dict[str, str]]:
+    """CodeSandbox cloud-exec readiness: only when relevant config is present; never raises."""
+    out: list[dict[str, str]] = []
+    try:
+        provider = (os.getenv("SANDBOX_DEFAULT_PROVIDER") or "").strip().lower()
+        has_token = any(
+            (os.getenv(name) or "").strip()
+            for name in ("CODESANDBOX_API_TOKEN", "CODESANDBOX_TOKEN", "CSB_API_KEY")
+        )
+        if provider == "codesandbox" and not has_token:
+            out.append(_problem(
+                "sandbox_provider_unconfigured", "error",
+                "SANDBOX_DEFAULT_PROVIDER=codesandbox but no CodeSandbox API token is configured.",
+                "Set CODESANDBOX_API_TOKEN (or CSB_API_KEY) on the backend, or change SANDBOX_DEFAULT_PROVIDER.",
+            ))
+        if has_token:
+            if (os.getenv("HELIOS_CODESANDBOX_EXEC") or "").strip() != "1":
+                out.append(_problem(
+                    "codesandbox_exec_disabled", "warning",
+                    "A CodeSandbox token is configured but cloud execution is disabled (HELIOS_CODESANDBOX_EXEC != 1).",
+                    "Set HELIOS_CODESANDBOX_EXEC=1 (Settings or backend env) on the operations (Dokploy) backend to enable CodeSandbox execution.",
+                ))
+            elif not shutil.which(os.getenv("HELIOS_NODE_BIN") or "node"):
+                out.append(_problem(
+                    "codesandbox_node_missing", "error",
+                    "CodeSandbox execution is enabled but Node.js was not found on the backend.",
+                    "Install Node.js in the backend image (or set HELIOS_NODE_BIN to the node binary).",
+                ))
+            else:
+                helper_override = (os.getenv("HELIOS_CODESANDBOX_HELPER") or "").strip()
+                if helper_override:
+                    if not Path(helper_override).is_file():
+                        out.append(_problem(
+                            "codesandbox_helper_missing", "error",
+                            "The configured CodeSandbox helper file was not found.",
+                            "Set HELIOS_CODESANDBOX_HELPER to an existing helper file.",
+                        ))
+                elif not (Path(__file__).parent / "sandboxes" / "node_modules" / "@codesandbox" / "sdk").exists():
+                    out.append(_problem(
+                        "codesandbox_sdk_missing", "error",
+                        "CodeSandbox execution is enabled but the @codesandbox/sdk package is missing from the backend.",
+                        "Rebuild the backend image, or run npm ci in backend/sandboxes.",
+                    ))
+    except Exception:
+        return out
+    return out
+
+
 def diagnose(*, fresh: bool = False) -> dict[str, Any]:
     """Cached for 30 s so polling the status endpoint cannot hammer Redis or the worker."""
     global _cache
@@ -121,7 +171,7 @@ def diagnose(*, fresh: bool = False) -> dict[str, Any]:
         problems = _cache[1]
     else:
         problems = []
-        for check in (_store_problems, _durable_problems):
+        for check in (_store_problems, _durable_problems, _sandbox_problems):
             try:
                 problems.extend(check())
             except Exception as exc:  # a broken check must not break the endpoint

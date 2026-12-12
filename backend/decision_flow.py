@@ -335,7 +335,7 @@ async def _dispatch(eid: str, mode_of: Callable[[dict[str, Any]], str | None], d
     prepared: list[dict[str, Any]] = []
     for agent_id in rec.get("agent_ids") or []:
         agent = await asyncio.to_thread(store.rget_json, f"agent:{agent_id}")
-        if not isinstance(agent, dict):
+        if not isinstance(agent, dict) or agent.get("enabled") is False:
             continue
         mode = mode_of(agent)
         if mode is None:
@@ -364,7 +364,13 @@ async def _execute_plan(eid: str, plan: dict[str, Any], decision: dict[str, Any]
     state = plan["state"]
     base = {"id": eid, "decision": decision}
     if state == "dispatching":
-        mode_of = _agent_mode if plan.get("legacy") else (lambda a: decider.effective_mode(_agent_mode(a), decision))
+        def mode_of(agent: dict[str, Any]) -> str | None:
+            # The design-family add-ons are visual-only: keep the sandbox its owner chose
+            # instead of letting a fast-review decision strip screenshots.
+            if str(agent.get("agent_kind") or "code").lower() in ("design", "impeccable"):
+                return _agent_mode(agent)
+            return _agent_mode(agent) if plan.get("legacy") else decider.effective_mode(_agent_mode(agent), decision)
+
         run_ids = await _dispatch(eid, mode_of, decision)
         return {"accepted": True, "runs": run_ids, **base}
     if state == "skipped":

@@ -165,13 +165,13 @@ export function MemoryPage({ active }: { active: boolean }) {
     setSyncLoading(false);
   }, [scopeKey]);
 
-  // Auto-select first known repo if none selected yet
+  // Auto-select first known repo if none selected yet, but never overwrite what the user is typing.
   React.useEffect(() => {
-    if (!repo && knownRepos.length > 0) {
+    if (!repo && !repoDraft.trim() && knownRepos.length > 0) {
       setRepo(knownRepos[0]);
       setRepoDraft(knownRepos[0]);
     }
-  }, [repo, knownRepos]);
+  }, [repo, repoDraft, knownRepos]);
 
   const loadMemory = React.useCallback(async (targetRepo: string, expectedBackend?: string) => {
     const clean = targetRepo.trim();
@@ -650,7 +650,17 @@ export function MemoryPage({ active }: { active: boolean }) {
       {err ? (
         <Alert variant="destructive">
           <AlertTitle>Could not load repo memory</AlertTitle>
-          <AlertDescription>{err}</AlertDescription>
+          <AlertDescription>
+            {err}
+            <AsyncButton
+              variant="outline"
+              size="xs"
+              onClick={() => loadMemory(repo, backend)}
+              disabled={!isValidRepo(repo) || loading}
+            >
+              <RefreshCw /> Retry
+            </AsyncButton>
+          </AlertDescription>
         </Alert>
       ) : null}
 
@@ -664,6 +674,7 @@ export function MemoryPage({ active }: { active: boolean }) {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search text, globs, source…"
+              aria-label="Search memory"
               className="h-8 pl-8 text-xs"
             />
           </div>
@@ -714,15 +725,17 @@ export function MemoryPage({ active }: { active: boolean }) {
             <Skeleton className="h-24 rounded-lg" />
           </div>
         ) : visibleItems.length === 0 ? (
-          <div className="bg-muted/20 flex flex-col items-center gap-2 rounded-lg border border-dashed py-8 text-center">
-            <Brain className="text-muted-foreground/60 size-8" />
-            <div className="text-sm font-medium">No entries in this view</div>
-            <p className="text-muted-foreground max-w-md text-xs">
-              {filterTab === "pending"
-                ? "Candidate learnings extracted from merged PRs will appear here for 1-click approval."
-                : "Click Bootstrap from Repo Docs to index CONTRIBUTING.md / AGENTS.md / package manifests, or add your own learning."}
-            </p>
-          </div>
+          err ? null : (
+            <div className="bg-muted/20 flex flex-col items-center gap-2 rounded-lg border border-dashed py-8 text-center">
+              <Brain className="text-muted-foreground/60 size-8" />
+              <div className="text-sm font-medium">No entries in this view</div>
+              <p className="text-muted-foreground max-w-md text-xs">
+                {filterTab === "pending"
+                  ? "Candidate learnings extracted from merged PRs will appear here for 1-click approval."
+                  : "Click Bootstrap from Repo Docs to index CONTRIBUTING.md / AGENTS.md / package manifests, or add your own learning."}
+              </p>
+            </div>
+          )
         ) : (
           <div className="grid gap-2.5">
             {visibleItems.map((m) => (
@@ -957,9 +970,10 @@ export function MemoryPage({ active }: { active: boolean }) {
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3">
-            <Input type="file" accept=".json,application/json" onChange={handleImportFile} />
+            <Input type="file" accept=".json,application/json" aria-label="Import memory JSON file" onChange={handleImportFile} />
             <Textarea
               rows={8}
+              aria-label="Paste memory JSON"
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
               placeholder='[{"kind": "learning", "text": "Use strict typing", "scope_globs": ["src/**/*.ts"], "blocking": false}]'
@@ -997,6 +1011,11 @@ export function MemoryPage({ active }: { active: boolean }) {
             </Hint>
           )}
           <DialogFooter>
+            {!syncLoading && !syncMatchesCurrent ? (
+              <Button type="button" variant="outline" onClick={openSyncMarkdown} disabled={!isValidRepo(repo)}>
+                <RefreshCw /> Retry preview
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="outline"

@@ -17,7 +17,7 @@ memory, merge-readiness gating, and `@pr-agent` PR chat — or use the zero-host
   simplest zero-host GitHub Action reviewer.
 
 Both paths run on **OpenRouter free models** by default
-(`thinkingmachines/inkling-2-small:free`). No paid API needed. The app also supports
+(`meta/muse-ember-1.1:free`; OpenCode Zen serves it as `muse-ember-1.1-free`). No paid API needed. The app also supports
 **Command Code** and **OpenCode Go** keys for local and backend reviews.
 
 ## Download (Windows)
@@ -35,10 +35,10 @@ The installers are unsigned, so Windows SmartScreen may ask for confirmation.
 | `src-tauri/` | Rust backend: config/workflow read-write, local review runner, Windows DPAPI encrypted local secret vault (`src-tauri/src/vault.rs`), repo config/memory commit commands (`github_read_repo_file`, `github_commit_repo_file`), 1-click repo setup & GitHub App manifest flow, auto-review workflow generator with `.pr-agent/memory.md` bridge (`src-tauri/src/autoreview.rs`), local decision daemon (`daemon.rs`), and PR commands |
 | `backend/` | FastAPI cloud control plane: native structured review engine (`backend/review/`), repo-specific memory (`backend/memory/`), deterministic merge-readiness scorer & PR inbox (`backend/merge/`), `@pr-agent` PR chat (`backend/chat.py`), GitHub App & event router, calibrated decider, sandbox runners, and Redis-backed shared state |
 | `cloudflare-worker/` | Free-tier edge receiver + cron for the cloud fallback (timing-safe dual-secret HMAC-SHA256 verification for `GITHUB_WEBHOOK_SECRET` + `GITHUB_APP_WEBHOOK_SECRET`, forwarding all 11 GitHub App events, KV retry queue, deferred-event sweep) |
-| `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, runs, memory and settings, and enable the agent on more repositories. The Worker verifies the Clerk session and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
+| `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, full PR-detail/walkthrough pages, runs, memory, team & audit, and settings (incl. external sandboxes), and enable the agent on more repositories. The Worker verifies the Clerk session, enforces per-tenant RBAC, and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
 | `durable/` | Optional [Pi Durable](https://earendil.com/posts/pi-durable/) worker (Node, SQLite): crash-safe delivery of review runs so a backend restart or deploy no longer loses queued runs. Off unless `PI_DURABLE_URL` is set. See [`durable/README.md`](durable/README.md) |
 | `upstash-box/` | Node provisioner + Python cron script that auto-reviews open PRs on a schedule (runs on Upstash Box free tier) |
-| `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model + `openrouter/free` fallback) |
+| `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model `meta/muse-ember-1.1:free` + `thinkingmachines/inkling-2-small:free` fallback) |
 | `.github/workflows/pr-agent.yml` | PR-Agent GitHub Action for this repo |
 
 ## Run the app
@@ -143,10 +143,153 @@ private repos, the GitHub token needs `repo` scope.
   slug) in PR or inline review comments (`OWNER`/`MEMBER`/`COLLABORATOR` only; bot and
   self-reply loops guarded): `remember <rule>`, `dismiss <reason>`, `resolve`, `review`,
   `readiness`, `ask <question>`, and `help`.
+- **Design review add-on (`backend/design/`)** — a second agent kind focused only on
+  frontend UI, theme and design. It posts its own sticky comment and non-blocking Check
+  Run, optionally captures Light/Dark screenshots in a sandbox and embeds them in the PR,
+  and never creates inline code findings or changes merge readiness. See
+  [Design review add-on](#design-review-add-on-ui--theme--visual-qa).
 - **Windows DPAPI Local Secret Vault (`src-tauri/src/vault.rs`)** — opt-in *"Remember
   securely on this PC"* persists desktop session tokens (`backend_api_token`,
   `github_token`, LLM API keys) encrypted via Windows DPAPI (current-user scope +
   app-specific entropy) at `%APPDATA%\com.pragent.control\vault.bin`.
+
+## Hosted app, multi-tenancy & external sandboxes
+
+There is **no billing/seats code** — instead the hosted deployment is
+tenant-isolated and you connect your own external sandbox providers.
+
+- **Hosted/shared GitHub App** — an operator creates ONE public App once
+  (Settings → *App visibility: Public (hosted)*, or manually on GitHub) and sets
+  `HOSTED_GITHUB_APP_SLUG` on the backend. Every organization then just installs
+  it (*Settings → GitHub App → Install hosted app*); credentials live only in the
+  backend env and the webhook already points at the hosted backend. Without
+  `HOSTED_GITHUB_APP_SLUG`/`HOSTED_MODE=1`/`GITHUB_APP_PUBLIC=1` the existing
+  per-deployment private BYO-App manifest flow is unchanged. `GET /github-app/health`
+  reports `mode` (`hosted`/`byo`), `public`, `hosted_slug` and `install_url`.
+- **Multi-tenancy (web dashboard)** — the tenant is the user's Clerk
+  organization (`tenantId = orgId`, or `default` for the legacy single-operator
+  allowlist). The Worker derives the org role from the Clerk session
+  (`admin`/`member`/`viewer`) and enforces it before proxying: viewers are
+  read-only, members can review/fix/edit memory, and settings, agents, GitHub
+  App and approvals are admin-only. Tenant + role + user are forwarded to the
+  backend (`X-PR-Agent-Tenant/-Role/-User`, trusted only behind
+  `BACKEND_API_TOKEN`); the backend stamps `tenant_id` on agents and runs,
+  filters lists per tenant, 404s cross-tenant agent/run access, restricts
+  repo-scoped reads to repos the tenant enabled, and appends mutating calls to
+  a per-tenant audit log (`GET /tenancy/me|members|audit`, **Team & access**
+  page). Invites, SSO/SAML/OIDC and SCIM stay in Clerk organization settings
+  (rendered on the Team page) — the app consumes the resulting roles. Set
+  `SELF_SERVE_ORGS=1` on the Worker for hosted self-serve (any user with an
+  active org gets in with their org role; no allowlist redeploy); leave it off
+  for single-operator allowlist deployments. Desktop/webhook calls without
+  tenant headers keep the legacy behavior exactly.
+- **External sandboxes (Settings → External sandboxes)** — connect
+  **CodeSandbox** (`CODESANDBOX_API_TOKEN`, optional `CODESANDBOX_TEAM_ID`),
+  **Vercel Sandbox** (`VERCEL_TOKEN` + team/project) and **Upstash Box**
+  (`UPSTASH_BOX_API_KEY`) with per-provider connectivity tests
+  (`POST /config/test {provider: "codesandbox"|"vercel"|"upstash_box"}`), and
+  pick a default for ephemeral runs (`SANDBOX_DEFAULT_PROVIDER`:
+  `auto|vercel|box|codesandbox`). CodeSandbox has no REST exec API (SDK-only),
+  so its provider best-effort creates a preview sandbox, records
+  `sandbox_url`, then falls back to review-only with 0 CPU billed — never a
+  fabricated success. Design/Impeccable agents accept `sandbox: "codesandbox"`
+  (design degrades to text-only, Impeccable to a local scan, both logged).
+- **Web PR-detail page** — `/pulls/{owner}/{repo}/{n}` (from *PR inbox →
+  Detail*): walkthrough summary + effort + file table + sequence diagram,
+  readiness checklist, pre-merge checks, linked issues, findings with
+  dismiss/resolve/AI-fix, design screenshots, fix history — backed by
+  `GET /repos/{owner}/{name}/pulls/{pr}/detail`.
+
+## Impeccable UI scan add-on
+
+A second design-family add-on (`agent_kind: impeccable`) that uses
+[Impeccable](https://impeccable.style) to analyze the UI. Where the design agent screenshots the
+app and asks a model for feedback, this one runs the deterministic `impeccable detect --json`
+scanner (pinned to `impeccable@4.13.1`) over the UI files a PR changes. It needs no model and no
+API key, and it never executes the PR's code.
+
+- Findings are split into **on lines this PR changes**, **pre-existing in touched files**
+  (collapsed) and untouched files (counted, not listed).
+- It posts one sticky PR comment and a non-blocking Check Run (`PR Agent · Impeccable UI scan`,
+  `success` when nothing new, otherwise `neutral`). It never affects merge readiness or chat.
+- If the scan itself fails, nothing is posted and the run is marked `failed` with the reason.
+
+| Setting | Meaning |
+| --- | --- |
+| `sandbox` | `auto` (`ephemeral` → Vercel, `interactive` → Box, `review_only` → local `npx`), `vercel`, `box`, `local`, or `none` |
+| `scope` | Limit checks to design domains, e.g. `["type", "layout"]` |
+| `design_system` | Check against the repo's `DESIGN.md` when present (default on) |
+| `ignore_rules` | Rule ids to hide, e.g. `["overused-font"]` |
+| `project_dir`, `ui_globs` | Scan root and extra UI globs |
+| `max_files`, `max_listed` | Files scanned (1–200) and findings listed in the comment (1–50) |
+
+Hosted backends have no Node runtime, so choose a Vercel or Box sandbox there. The `local` runtime
+extracts only UI and context files from the PR archive into a temp directory and runs `npx`.
+Repo-level suppressions live in the repo (`.impeccable/config.json`) and are honored by the scan.
+
+## Design review add-on (UI / theme / visual QA)
+
+The design agent is an **add-on to the normal code reviewer**, not a replacement. Keep one
+`agent_kind: code` agent for findings, inline comments and merge readiness, and add a
+second agent with `agent_kind: design` on the same repositories.
+
+In the web dashboard, open **Agents** and create a **Design add-on**. It reviews
+UI surface (`*.tsx`, `*.jsx`, `*.vue`, `*.svelte`, `*.astro`, `*.css`, `*.scss`, `*.html`,
+tailwind/theme configs, optional custom globs) and returns a separate visual review:
+
+- verdict (`pass` / `warn` / `fail`), a 0–100 design score, and consistency /
+  accessibility / responsiveness sub-scores
+- up to 8 observations anchored to changed files or supplied screenshots (theme, layout, typography, color, spacing,
+  accessibility, responsiveness, component states, motion, consistency)
+- a sticky PR comment per add-on with the reviewed commit and capture coverage
+- an advisory Check Run (`PR Agent · Design review`) with a success or neutral conclusion
+
+The add-on runs on its configured commit or label trigger independently of code-review triage.
+
+If a PR changes no UI files, the design agent records a `skip` result and posts nothing.
+
+### Sandbox screenshots
+
+Design settings control the capture:
+
+| Setting | Meaning |
+| --- | --- |
+| `screenshots` | Capture preview images (needs a sandbox) |
+| `sandbox` | `auto` (follow `runtime_mode`), `vercel`, `box`, or `none` (text-only) |
+| `preview_url` | Dev-server loopback origin inside the sandbox (default `http://localhost:5173`) |
+| `routes` | Routes to capture, e.g. `/`, `/settings`, `/pricing` |
+| `themes` | `light`, `dark`, or `both` |
+| `viewports` | `desktop` (1440×900), `mobile` (390×844), `tablet` (834×1112) |
+| `max_screenshots` | Cap across themes × viewports × routes (1–12), in route order |
+| `project_dir` | Repository-relative directory for install and launch commands |
+| `ready_selector` | Optional CSS selector that must be visible on each route |
+| `install_command`, `dev_command` | Override the dependency install and preview launch |
+| `analyze_images` | Opt in to sending up to four PNGs to the configured vision-capable review model |
+| `ui_globs`, `focus` | Extra UI globs and repo-specific visual guidance |
+
+The backend fetches a GitHub source archive for the verified PR commit and stages it in a fresh
+sandbox. GitHub and model credentials stay on the backend. The preview browser requests assets
+from the configured loopback origin. Serve fonts and other screenshot dependencies locally.
+Light and dark use the browser's color-scheme preference.
+
+Images go to the **`pr-agent-design`** branch under `.pr-agent/design/pr-<n>/<sha>/`.
+Public repositories show a screenshot grid in the comment. Private repositories link to
+the image files through GitHub. Repeat captures reuse identical files at the same commit.
+The Runs page shows capture coverage and links to the posted review.
+
+Requirements and failure behavior:
+
+- Add the sandbox token in **Settings → Encrypted secrets**. For Vercel access tokens,
+  enter the team and project in **Settings → Vercel Sandbox**. Backends can also use
+  `VERCEL_OIDC_TOKEN`. Upstash uses `UPSTASH_BOX_API_KEY` and creates a short-lived Box per run.
+- When the selected provider reaches the quota threshold, the add-on reviews the diff.
+- The GitHub App needs `contents: write` for screenshots, PR comment write access, and
+  `checks: write` for the optional advisory check. A classic PAT with `repo` can publish
+  comments and images for repositories it can access.
+- The source archive limit is 24 MiB. Captures are limited to 1 MB per PNG. Missing
+  credentials, unreadable archives, or failed previews produce a diff-only review with
+  coverage details. A model that rejects image inputs falls back to the diff while preserving
+  the screenshots.
 
 ## Auto review: deploy PR Agent to your repos
 
@@ -219,7 +362,8 @@ The webhook/backend modes and the OpenRabbit reviewer remain under Integrations 
 5. **Review** — writes the model into `.pr_agent.toml` (env pins win in CI) and can run a
    manual review from your PC.
 6. **Agents & sync** — create/edit Agent v2 configs (`profile`, `memory_enabled`,
-   `merge_gate`, `score_threshold`, `chat_enabled`, `path_instructions`), preview/commit
+   `merge_gate`, `score_threshold`, `chat_enabled`, `path_instructions`) or a **design
+   add-on** (`agent_kind: design`) with sandbox screenshot settings, preview/commit
    `.pragent.yaml`, and sync repositories from GitHub.
 7. **Runs** — inspect background runs, view diffs, and approve pending runs.
 8. **Autonomy** — manage the local desktop decision daemon and escalations.
@@ -570,7 +714,7 @@ defaults.
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_PATH`), `GITHUB_APP_SLUG` | GitHub App mode: per-repo installation tokens, bot identity, Check Runs. Created by Integrations → **GitHub App** | unset = PAT mode |
 | `GITHUB_APP_WEBHOOK_SECRET` | the App's webhook secret, accepted alongside `GITHUB_WEBHOOK_SECRET` (also set it on the Cloudflare worker) | — |
 | `LLM_PROVIDER` | selects the review LLM: `openrouter`, `commandcode`, or `opencode_go` | `openrouter` |
-| `LLM_MODEL` | override the selected provider's model | blank = provider default (`thinkingmachines/inkling-2-small:free`, `openai/deepseek/deepseek-v4-flash`, or `openai/kimi-k3`) |
+| `LLM_MODEL` | override the selected provider's model | blank = provider default (`meta/muse-ember-1.1:free`, `openai/deepseek/deepseek-v4-flash`, or `openai/kimi-k3`) |
 | `OPENROUTER_API_KEY` | OpenRouter reviews | — |
 | `COMMANDCODE_API_KEY` (or `CMD_API_KEY`) | Command Code reviews | — |
 | `OPENCODE_GO_API_KEY` (or `OPENCODE_API_KEY`) | OpenCode Go reviews | — |
@@ -578,11 +722,16 @@ defaults.
 | `REDIS_URL` **or** `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | shared state (agents, runs, quota). `REDIS_URL` wins when both are set; FastAPI Cloud injects it from the Redis Cloud integration | unset = in-memory fallback |
 | `UPSTASH_BOX_API_KEY` | interactive (warm-box) runs | — |
 | `VERCEL_TOKEN` (or `VERCEL_API_TOKEN`), `VERCEL_TEAM_ID` | ephemeral sandbox runs | — |
+| `CODESANDBOX_API_TOKEN` (alias `CODESANDBOX_TOKEN`), `CODESANDBOX_TEAM_ID`, `CODESANDBOX_API_BASE` | CodeSandbox preview sandboxes (best-effort create + review fallback; no REST exec) | — |
+| `SANDBOX_DEFAULT_PROVIDER` | preferred sandbox for ephemeral runs: `auto` \| `vercel` \| `box` \| `codesandbox` \| `review_only` | `auto` |
+| `HOSTED_GITHUB_APP_SLUG` / `HOSTED_MODE=1` / `GITHUB_APP_PUBLIC=1` | hosted/shared public GitHub App mode (one operator App every org installs) | unset = BYO private App |
 | `BACKEND_API_TOKEN` | Bearer auth on agent/run/quota/config + `/config/test` + `/config/settings` + `/github-app/*` endpoints. Also the default key for encrypting secrets saved from the app | empty = open (local dev only; secrets cannot be saved from the app) |
 | `SETTINGS_ENCRYPTION_KEY` | Optional separate secret for encrypting settings saved from the app (so rotating the API token does not orphan them) | falls back to `BACKEND_API_TOKEN` |
 | `ALLOWED_ORIGINS` | CORS allowlist, comma-separated. Desktop dev: `tauri://localhost,http://tauri.localhost,http://localhost:1420`. Browsers need their origin listed. Most app calls go through the Rust proxy, but the live SSE stream opens directly from the webview and needs its origin here | `[]` (no cross-origin; set `*` only for local dev) |
 | `DECIDER_ENABLED` / `DECIDER_DEFER_GRACE_S` | calibrated decision layer on/off; seconds to wait for the desktop daemon before the cloud decides | `1` / `120` |
 | `REVIEW_DIFF_MAX_CHARS` | diff budget for backend `review_only` reviews. Large files share it fairly; lockfiles/binaries are dropped; a new push updates the previous review comment instead of adding another | `60000` |
+| `REVIEW_CONCURRENCY` | max simultaneous LLM calls per review. The walkthrough, findings batches and pre-merge checks run in parallel up to this limit; set `1` for strictly sequential calls on a rate-limited free tier | `3` |
+| `REVIEW_WALKTHROUGH_MAX_CHARS` | diff budget for the walkthrough pass only (it needs the shape of the change, not every hunk); findings still use `REVIEW_DIFF_MAX_CHARS` | `24000` |
 | `QUOTA_LIMIT` | vCPU-seconds per provider per month | `18000` |
 | `PORT` / `LOG_LEVEL` | server | `8000` / `INFO` |
 

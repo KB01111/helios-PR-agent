@@ -312,6 +312,7 @@ def test_collect_signals_reads_redis_findings_blocking_memories_threads_and_safe
     assert sig.weak_description is True
     assert sig.safety_flagged is True
     assert sig.safety_human_approved is False
+    assert sig.safety_reasons == ["`.github/workflows/ci.yml` (CI workflow)"]
     assert sig.source_changed_without_tests is False
     assert sig.unresolved_threads == 1
     assert sig.resolved_threads == 1
@@ -1795,4 +1796,62 @@ def test_effective_readiness_config_uses_pr_snapshot_and_marks_policy_incomplete
     assert cfg.get("_policy_incomplete") is True
 
 
+def test_bot_activity_never_counts_as_threads_or_approvals():
+    # External bot comments/reviews are collected as activity, but must not
+    # inflate unresolved-thread blockers or count as human approvals.
+    from merge.signals import _reviews_from_activity, _threads_from_activity
 
+    activity = [
+        {"kind": "review_comment", "action": "created", "comment_id": 11,
+         "author": "coderabbitai[bot]", "author_type": "Bot", "is_bot": True},
+        {"kind": "review_comment", "action": "created", "comment_id": 12,
+         "author": "octocat"},
+        {"kind": "review", "action": "submitted", "author": "some-ci[bot]",
+         "author_type": "Bot", "state": "approved", "commit_id": SHA},
+        {"kind": "review", "action": "submitted", "author": "octocat",
+         "state": "approved", "commit_id": SHA},
+    ]
+    unresolved, resolved = _threads_from_activity(activity)
+    assert (unresolved, resolved) == (1, 0)  # human comment only  # nosec B101
+    approvals, changes, head_approvals = _reviews_from_activity(activity, head_sha=SHA)
+    assert (approvals, changes, head_approvals) == (1, 0, 1)  # human only  # nosec B101
+
+
+
+
+
+def test_readiness_comment_explains_safety_blocker_and_verdict():
+    signals = MergeSignals(
+        safety_flagged=True,
+        safety_reasons=["`.github/workflows/pr-agent.yml` (CI workflow)"],
+        pr_url="https://github.com/acme/widget/pull/5",
+    )
+    report = compute_readiness(REPO, 5, SHA, signals)
+    md = render_readiness_comment(report)
+    assert "Not ready to merge:** 1 blocker must be resolved first" in md
+    assert "flagged: `.github/workflows/pr-agent.yml` (CI workflow)" in md
+    assert "approval of the current commit" in md
+
+    ready = render_readiness_comment(compute_readiness(REPO, 5, SHA, MergeSignals()))
+    assert "**Ready to merge.**" in ready
+
+
+def test_readiness_summary_edge_cases():
+    # Score-based "blocked" without hard-blocker items is not described as "Needs work".
+    majors = [{"severity": "major", "category": "bug", "title": f"m{i}"} for i in range(5)]
+    report = compute_readiness(REPO, 5, SHA, MergeSignals(open_findings=majors))
+    assert report.band == "blocked"
+    assert "Not ready to merge" in render_readiness_comment(report)
+
+    # No affirmative verdict while signals are incomplete.
+    clean = compute_readiness(REPO, 5, SHA, MergeSignals())
+    md = render_readiness_comment(clean, incomplete_signals=["reviews"])
+    assert "Ready to merge" not in md
+
+
+def test_safety_reasons_sanitise_attacker_controlled_paths():
+    from merge.signals import _safety_reasons
+
+    files = [{"filename": ".github/workflows/x`](https://evil.example)\n.yml", "patch": "+a"}]
+    reasons = _safety_reasons("t", files)
+    assert reasons and "](" not in reasons[0] and "\n" not in reasons[0]

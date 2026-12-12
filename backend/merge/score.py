@@ -237,7 +237,14 @@ def compute_readiness(
                 dm.ReadinessItem(
                     kind="blocker",
                     code="safety_flagged",
-                    text="Safety-sensitive changes require human review and approval",
+                    text=(
+                        "Safety-sensitive changes require human review and approval of the current commit"
+                        + (
+                            f" — flagged: {_clip(', '.join(signals.safety_reasons), 360)}"
+                            if signals.safety_reasons
+                            else ""
+                        )
+                    ),
                     url=pr_url,
                     done=False,
                 )

@@ -2,3 +2,5 @@
 BACKEND_URL=http://localhost:8000
 BACKEND_API_TOKEN=
 ALLOWED_USER_IDS=
+# Hosted self-serve tenancy: 1 = any user with an active Clerk org is in.
+SELF_SERVE_ORGS=

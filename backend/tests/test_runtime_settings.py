@@ -1,5 +1,6 @@
 """Cloud settings saved from the desktop app, and the GitHub App health/repair endpoints."""
 import asyncio
+from threading import Event
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -68,6 +69,38 @@ def test_other_worker_loads_stored_values_and_delete_restores_env(monkeypatch, s
     rs.update({"LLM_MODEL": "", "OPENROUTER_API_KEY": None})
     assert main.os.environ["LLM_MODEL"] == "from-process-env"  # nosec B101
     assert "OPENROUTER_API_KEY" not in main.os.environ  # nosec B101
+
+
+def test_health_reports_cached_model_without_reading_redis(monkeypatch):
+    rs.update({"LLM_PROVIDER": "opencode_zen", "LLM_MODEL": "muse-ember-1.1-free"})
+    monkeypatch.setattr(rs, "_last_refresh", float("-inf"))
+
+    def unexpected_read(key):
+        pytest.fail("health must not read the shared settings store")
+
+    monkeypatch.setattr(store, "rget_json", unexpected_read)
+    response = _client().get("/health")
+    assert response.status_code == 200  # nosec B101
+    assert response.json()["model"] == "muse-ember-1.1-free"  # nosec B101
+
+
+def test_lightweight_worker_refreshes_saved_model_in_background(monkeypatch):
+    monkeypatch.setenv("PR_AGENT_LIGHTWEIGHT_ONLY", "1")
+    rs.update({"LLM_PROVIDER": "opencode_zen", "LLM_MODEL": "muse-ember-1.1-free"})
+    rs.reset_for_tests()  # simulate a worker that has yet to pull the stored doc
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("LLM_MODEL", "openrouter/free")
+    refreshed = Event()
+    refresh = rs.refresh
+
+    def observe_refresh():
+        refresh()
+        refreshed.set()
+
+    monkeypatch.setattr(rs, "refresh", observe_refresh)
+    with _client() as client:
+        assert refreshed.wait(timeout=2)  # nosec B101
+        assert client.get("/health").json()["model"] == "muse-ember-1.1-free"  # nosec B101
 
 
 def test_rotated_token_reports_undecryptable_instead_of_crashing(monkeypatch, secured):

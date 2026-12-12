@@ -43,7 +43,8 @@ import {
   useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
-import { useSearchParam } from "@/lib/router";
+import { useReviewSettled } from "@/lib/review-tracker";
+import { navigate, useSearchParam } from "@/lib/router";
 
 export const BAND: Record<Band, { label: string; tone: "success" | "info" | "warning" | "danger" }> = {
   ready: { label: "Ready", tone: "success" },
@@ -52,20 +53,21 @@ export const BAND: Record<Band, { label: string; tone: "success" | "info" | "war
   blocked: { label: "Blocked", tone: "danger" },
 };
 
-const BAND_EDGE: Record<Band, string> = {
-  ready: "border-l-success/65",
-  ready_with_nits: "border-l-info/65",
-  needs_work: "border-l-warning/75",
-  blocked: "border-l-destructive",
+/** Row wash for a PR that needs a human: a tint, not a side bar. */
+const BAND_WASH: Record<Band, string> = {
+  ready: "",
+  ready_with_nits: "",
+  needs_work: "",
+  blocked: "bg-destructive/[0.045]",
 };
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
 
 const SEV_EDGE: Record<Finding["severity"], string> = {
-  critical: "border-l-destructive",
-  major: "border-l-warning",
-  minor: "border-l-info/70",
-  nit: "border-l-border",
+  critical: "border-destructive/40",
+  major: "border-warning/40",
+  minor: "border-border",
+  nit: "border-border",
 };
 
 const DISMISS_PRESETS = [
@@ -81,7 +83,7 @@ function PatchPreview({ patch }: { patch: string }) {
     <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
       <div className="flex items-center justify-between border-b border-border/80 bg-card/60 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
-          <FileCode className="size-3.5 text-primary" />
+          <FileCode className="size-3.5 text-primary-ink" />
           Suggested fix
         </span>
         <CopyButton text={patch} label="Copy fix" size="xs" variant="ghost" />
@@ -121,6 +123,9 @@ export default function InboxPage() {
 
   const q = useQuery(() => api.inbox(repo || undefined, state), [repo, state]);
   const agentsQ = useQuery(() => api.agents());
+
+  // A review started elsewhere (e.g. Overview) settles after navigation; refetch so it shows up here.
+  useReviewSettled(q.reload);
 
   const knownRepos = useMemo(() => {
     const s = new Set<string>();
@@ -162,7 +167,7 @@ export default function InboxPage() {
       <PageTitle
         title="PR inbox"
         badge={
-          <Badge tone={bandCounts.blocked > 0 ? "danger" : "neutral"} className="font-mono tabular-nums">
+          <Badge tone={bandCounts.blocked > 0 ? "danger" : "neutral"} className="tabular-nums">
             {items.length} PR{items.length === 1 ? "" : "s"}
           </Badge>
         }
@@ -170,9 +175,6 @@ export default function InboxPage() {
         className="mb-0"
         actions={
           <>
-            <Button onClick={() => setReviewOpen(true)}>
-              <Sparkle /> Review a PR
-            </Button>
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
               <ArrowsClockwise /> Refresh
             </Button>
@@ -289,10 +291,7 @@ export default function InboxPage() {
         onClose={() => setReviewOpen(false)}
         repos={knownRepos}
         defaultRepo={repo || undefined}
-        onDone={(r, n) => {
-          setOpen(`${r}#${n}`);
-          void q.reload();
-        }}
+        onDone={(r, n) => setOpen(`${r}#${n}`)}
       />
     </div>
   );
@@ -302,11 +301,11 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
   const api = useApi();
   const { busy, run } = useAction();
   const band = BAND[pr.band] ?? BAND.needs_work;
-  const edge = BAND_EDGE[pr.band] ?? BAND_EDGE.needs_work;
+  const wash = BAND_WASH[pr.band] ?? "";
   const counts = pr.findings_counts;
 
   return (
-    <li className={cn("border-l-2 transition-colors", open || pr.band === "blocked" ? edge : "border-l-transparent")}>
+    <li className={cn("transition-colors", wash)}>
       <div
         className={cn(
           "flex flex-wrap items-center gap-3 px-4 py-3.5 transition-colors",
@@ -334,17 +333,17 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
         <div className="flex flex-wrap items-center gap-1.5">
           <StatusPill tone={band.tone}>{band.label}</StatusPill>
           {counts.critical > 0 && (
-            <Badge tone="danger" className="font-mono tabular-nums">
+            <Badge tone="danger" className="tabular-nums">
               {counts.critical} critical
             </Badge>
           )}
           {counts.major > 0 && (
-            <Badge tone="warning" className="font-mono tabular-nums">
+            <Badge tone="warning" className="tabular-nums">
               {counts.major} major
             </Badge>
           )}
           {counts.minor + counts.nit > 0 && (
-            <Badge className="font-mono tabular-nums">{counts.minor + counts.nit} minor</Badge>
+            <Badge className="tabular-nums">{counts.minor + counts.nit} minor</Badge>
           )}
         </div>
 
@@ -356,6 +355,18 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
             onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review queued")) && onChanged()}
           >
             <Sparkle /> Review
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            title="Open PR detail"
+            onClick={(e) => {
+              e.stopPropagation();
+              const [owner, name] = pr.repo.split("/");
+              if (owner && name) navigate(`/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${pr.pr_number}`);
+            }}
+          >
+            <GitPullRequest /> Detail
           </Button>
           <Button
             size="sm"
@@ -383,6 +394,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   const api = useApi();
   const { busy, run } = useAction();
   const q = useQuery(() => api.readiness(pr.repo, pr.pr_number), [pr.repo, pr.pr_number, pr.score]);
+  useReviewSettled(q.reload);
   const fixesQ = useQuery(() => api.pullFixes(pr.repo, pr.pr_number), [pr.repo, pr.pr_number]);
   const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
   const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);
@@ -428,7 +440,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
         <div className="flex flex-wrap items-center gap-2">
           <span>Merge gate</span>
           <CodeChip>{pr.merge_gate}</CodeChip>
-          <span className="font-mono tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
+          <span className="tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
           {activity_stale && <StatusPill tone="warning">Activity updated — recompute recommended</StatusPill>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -466,7 +478,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
         <div className="grid h-fit gap-4">
           <div className="surface-panel rounded-xl border border-border bg-card p-4">
             <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-              <ShieldCheck className="size-4 text-primary" /> Before you merge
+              <ShieldCheck className="size-4 text-primary-ink" /> Before you merge
             </h3>
             {report?.items.length ? (
               <ul className="space-y-2.5 text-sm">
@@ -490,7 +502,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                         {it.kind.replace("_", " ")}
                       </Badge>
                       {it.url ? (
-                        <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary hover:underline">
+                        <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary-ink hover:underline">
                           {it.text}
                         </a>
                       ) : (
@@ -545,7 +557,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <CodeChip tone="info">#{iss.number}</CodeChip>
                         {iss.url ? (
-                          <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary hover:underline">
+                          <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary-ink hover:underline">
                             {iss.title}
                           </a>
                         ) : (
@@ -566,7 +578,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           {(fixesQ.data?.items?.length ?? 0) > 0 && (
             <div className="surface-panel rounded-xl border border-border bg-card p-4">
               <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold tracking-tight text-foreground">
-                <Wrench className="size-4 text-primary" /> AI coding agent fixes
+                <Wrench className="size-4 text-primary-ink" /> AI coding agent fixes
               </h3>
               <ul className="space-y-2 text-xs">
                 {(fixesQ.data?.items ?? []).slice(0, 5).map((fx) => (
@@ -607,7 +619,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                           href={fx.pr_url}
                           target="_blank"
                           rel="noreferrer"
-                          className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                          className="ml-auto inline-flex items-center gap-1 font-medium text-primary-ink hover:underline"
                         >
                           Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" />
                         </a>
@@ -641,7 +653,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
               return (
                 <li
                   key={f.fingerprint}
-                  className={cn("surface-panel rounded-xl border border-border border-l-2 bg-card p-4 text-sm", SEV_EDGE[f.severity])}
+                  className={cn("surface-panel rounded-xl border bg-card p-4 text-sm", SEV_EDGE[f.severity])}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge>
@@ -763,7 +775,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                     className={cn(
                       "cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors",
                       selected
-                        ? "border-primary/45 bg-primary/12 text-primary"
+                        ? "border-primary/45 bg-primary/12 text-primary-ink"
                         : "border-border bg-surface-subtle text-foreground/85 hover:border-ring/40 hover:bg-accent",
                     )}
                   >
@@ -816,7 +828,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   );
 }
 
-function AiFixDialog({
+export function AiFixDialog({
   repo,
   prNumber,
   scope,
@@ -945,7 +957,7 @@ function AiFixDialog({
                   href={result.pr_url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                  className="inline-flex items-center gap-1 font-medium text-primary-ink hover:underline"
                 >
                   Open stacked PR #{result.pr_number_created ?? ""} <ArrowSquareOut className="size-3.5" />
                 </a>

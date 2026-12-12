@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -70,6 +71,7 @@ try:
     import merge as merge_mod  # merge-readiness scorer, publisher & PR inbox
     import review as review_mod  # structured multi-pass review engine
     import runtime_settings  # provider/model/keys saved from the desktop app (cloud, Redis-backed)
+    import tenancy  # multi-tenancy: tenant/role context, RBAC matrix, audit log
     import wiki as wiki_mod  # opt-in per-repo Repo Wiki indexing & Q&A
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import autofix as autofix_mod  # type: ignore[no-redef]
@@ -83,6 +85,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import merge as merge_mod  # type: ignore[no-redef]
     from backend import review as review_mod  # type: ignore[no-redef]
     from backend import runtime_settings as runtime_settings  # type: ignore[no-redef]
+    from backend import tenancy as tenancy  # type: ignore[no-redef]
     from backend import wiki as wiki_mod  # type: ignore[no-redef]
 
 try:
@@ -252,6 +255,8 @@ def _valid_agent_id(value: str) -> bool:
 # Agents stored before they existed read back with these defaults.
 AGENT_V2_DEFAULTS: dict[str, Any] = {
     "schema_version": 2,
+    "enabled": True,
+    "tenant_id": "default",
     "profile": "chill",
     "memory_enabled": True,
     "merge_gate": "advisory",
@@ -260,10 +265,14 @@ AGENT_V2_DEFAULTS: dict[str, Any] = {
     "tools": [],
     "chat_enabled": True,
     "autofix": "suggest",
+    "agent_kind": "code",
+    "design": dm.DesignSettings().model_dump(),
+    "impeccable": dm.ImpeccableSettings().model_dump(),
 }
 
 
 class AgentConfig(BaseModel):
+    enabled: bool = True
     id: str = Field(default="", description="Unique id; auto-generated if empty")
     name: str = Field(default="Untitled agent")
     system_prompt: str = Field(default="")
@@ -273,6 +282,7 @@ class AgentConfig(BaseModel):
     runtime_mode: Literal["review_only", "interactive", "ephemeral"] = "review_only"
     # --- v2: review engine / memory / merge readiness ---
     schema_version: int = 2
+    tenant_id: str = Field(default="default", description="Owning tenant (Clerk org id); stamped from tenant headers on create")
     profile: Literal["chill", "assertive"] = Field(
         default="chill", description="chill = fewer, higher-confidence comments")
     memory_enabled: bool = Field(default=True, description="Use and grow repo-specific memory")
@@ -284,6 +294,12 @@ class AgentConfig(BaseModel):
     chat_enabled: bool = True
     autofix: Literal["off", "suggest", "stacked", "push"] = Field(
         default="suggest", description="suggest = suggestion blocks only; stacked = fix PR; push = commit to the PR branch")
+    # --- design add-on: frontend UI / theme / design review ---
+    agent_kind: Literal["code", "design", "impeccable"] = Field(
+        default="code",
+        description="design = UI/theme add-on with screenshots; impeccable = deterministic Impeccable UI-quality scan. Both post separate non-blocking reviews")
+    design: dm.DesignSettings = Field(default_factory=dm.DesignSettings)
+    impeccable: dm.ImpeccableSettings = Field(default_factory=dm.ImpeccableSettings)
 
     @model_validator(mode="after")
     def _valid_id(self):
@@ -295,6 +311,19 @@ class AgentConfig(BaseModel):
     def _require_trigger_label(self):
         if self.trigger == "on_label" and not (self.trigger_label or "").strip():
             raise ValueError("trigger_label is required when trigger is on_label")
+        return self
+
+    @model_validator(mode="after")
+    def _valid_target_repos(self):
+        for target in self.target_repos:
+            value = str(target or "").strip()
+            if value == "*":
+                continue
+            if not _REPO_RE.fullmatch(value):
+                raise ValueError("target_repos entries must be 'owner/name' or '*'")
+            owner, name = value.split("/", 1)
+            if owner in (".", "..") or name in (".", ".."):
+                raise ValueError("target_repos entries must be 'owner/name' or '*'")
         return self
 
     @model_validator(mode="after")
@@ -310,7 +339,7 @@ def _agent_v2(cfg: dict[str, Any]) -> dict[str, Any]:
     out = dict(cfg)
     for key, default in AGENT_V2_DEFAULTS.items():
         if key not in out:
-            out[key] = list(default) if isinstance(default, list) else default
+            out[key] = copy.deepcopy(default)
     return out
 
 
@@ -327,6 +356,32 @@ class PRContext(BaseModel):
     body: str = ""
     draft: bool = False
     force_full: bool = False
+    test_command: str = ""
+
+
+def _repo_test_command(repo: str) -> str:
+    """First test command from the server-side repo profile, or ``""``.
+
+    Server-derived only (never webhook input): sandbox providers interpolate
+    this into a shell command, so a profile entry containing newlines/control
+    characters, or longer than 500 chars, is rejected wholesale. Never raises.
+    """
+    result = ""
+    try:
+        profile = memory_mod.get_repo_profile(repo)
+        if isinstance(profile, dict):
+            commands = profile.get("test_commands")
+            if isinstance(commands, (list, tuple)):
+                for entry in commands:
+                    value = str(entry or "").strip()
+                    if not value:
+                        continue
+                    if len(value) <= 500 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                        result = value
+                    break
+    except Exception:
+        result = ""
+    return result
 
 
 class ApproveBody(BaseModel):
@@ -340,35 +395,34 @@ class ApproveBody(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    if _lightweight_only():
-        yield
-        return
-    # Import the router once up front: concurrent first-time imports from
-    # worker threads can hit Python's import-lock deadlock detection.
-    try:
+    tasks: list[asyncio.Task[None]] = []
+    if not _lightweight_only():
+        # Import the router once up front: concurrent first-time imports from
+        # worker threads can hit Python's import-lock deadlock detection.
         try:
-            import sandboxes.router  # noqa: F401  (cwd=backend)
-        except ImportError:
-            import backend.sandboxes.router  # type: ignore[no-redef]  # noqa: F401
-    except Exception as exc:
-        log.warning("router preload failed: %s", exc)
-    await asyncio.to_thread(runtime_settings.refresh, True)
-    await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
-    _reap_stale_queued_runs()
-    try:  # restore open-evaluation markers lost to a crash (or predating the index)
-        await asyncio.to_thread(store.eval_reindex)
-    except Exception as exc:
-        log.warning("evaluation reindex failed: %s", exc)
-    reap_task = asyncio.create_task(_reap_loop())
-    application.state.reap_task = reap_task
+            try:
+                import sandboxes.router  # noqa: F401  (cwd=backend)
+            except ImportError:
+                import backend.sandboxes.router  # type: ignore[no-redef]  # noqa: F401
+        except Exception as exc:
+            log.warning("router preload failed: %s", exc)
+        await asyncio.to_thread(runtime_settings.refresh, True)
+        await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
+        _reap_stale_queued_runs()
+        try:  # restore open-evaluation markers lost to a crash (or predating the index)
+            await asyncio.to_thread(store.eval_reindex)
+        except Exception as exc:
+            log.warning("evaluation reindex failed: %s", exc)
+        reap_task = asyncio.create_task(_reap_loop())
+        application.state.reap_task = reap_task
+        tasks.append(reap_task)
+    tasks.append(asyncio.create_task(runtime_settings.refresh_periodically()))
     try:
         yield
     finally:
-        reap_task.cancel()
-        try:
-            await reap_task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="PR-Agent Cloud Backend", version="0.2.0", lifespan=_lifespan)
@@ -382,6 +436,102 @@ def _lightweight_only() -> bool:
 async def limit_lightweight_runtime(request: Request, call_next):
     if _lightweight_only() and (request.method not in {"GET", "HEAD"} or request.url.path not in {"/", "/health"}):
         return JSONResponse({"detail": "Review operations run on the Dokploy backend."}, status_code=503)
+    return await call_next(request)
+
+
+def _tenant_ctx(request: Request) -> tenancy.TenantContext:
+    return tenancy.context_from_headers(request.headers)
+
+
+def _tenant_restricted(ctx: tenancy.TenantContext) -> bool:
+    return not ctx.legacy and ctx.tenant_id != "default"
+
+
+def _visible_agents_sync(ctx: tenancy.TenantContext) -> list[dict[str, Any]]:
+    keys = store.rkeys(_AGENT_KEY_PATTERN)
+    configs = [c for c in store.rget_json_many(keys) if isinstance(c, dict)]
+    return tenancy.visible_agents(ctx, [_agent_v2(c) for c in configs])
+
+
+_REPO_PATH_RE = re.compile(r"^/repos/([^/]+)/([^/]+)(?:/|$)")
+_ORG_PATH_RE = re.compile(r"^/orgs/([^/]+)(?:/|$)")
+
+
+def _tenant_path_allowed(ctx: tenancy.TenantContext, path: str, query: Any = None) -> bool:
+    """Resource-scope check for restricted tenants (sync; run via to_thread).
+
+    Covers every proxied repo/org-scoped route centrally — memory, config,
+    wiki, activity, pulls, findings — plus the analytics ``?repo=`` filter:
+    a restricted tenant may only touch repositories explicitly enabled on its
+    own agents, and org memory only for GitHub orgs that own enabled repos.
+    """
+    if not _tenant_restricted(ctx):
+        return True
+    agents = _visible_agents_sync(ctx)
+    match = _REPO_PATH_RE.match(path or "")
+    if match:
+        repo = f"{match.group(1)}/{match.group(2)}"
+        return dm.valid_repo(repo) and tenancy.repo_allowed(ctx, repo, agents)
+    org_match = _ORG_PATH_RE.match(path or "")
+    if org_match:
+        org = org_match.group(1).strip().lower()
+        if org == ctx.tenant_id.lower():
+            return True
+        owners = {r.split("/", 1)[0] for r in tenancy.tenant_repo_union(agents)}
+        return org in owners
+    if (path or "") == "/analytics" and query is not None:
+        repo_q = str(query.get("repo") or "").strip()
+        if repo_q:
+            return dm.valid_repo(repo_q) and tenancy.repo_allowed(ctx, repo_q, agents)
+    return True
+
+
+@app.middleware("http")
+async def tenancy_guard(request: Request, call_next):
+    """Defense-in-depth multi-tenancy enforcement for dashboard-proxied calls.
+
+    The web Worker authenticates the user (Clerk), enforces the same RBAC
+    matrix, and forwards X-PR-Agent-Tenant/-Role/-User with the server-side
+    BACKEND_API_TOKEN. Headers are trusted only when that token check passes
+    (or no token is configured, i.e. local dev). Requests without tenant
+    headers (desktop app, webhooks, tests, internal durable callbacks) keep
+    the legacy single-operator behavior untouched.
+    """
+    ctx = _tenant_ctx(request)
+    if ctx.legacy:
+        return await call_next(request)
+    if _get_api_token() and not _auth_ok(request):
+        return await call_next(request)  # endpoint produces the 401; never trust headers here
+    if _tenant_restricted(ctx) and not tenancy.can_access(ctx.role, request.method, request.url.path):
+        return JSONResponse(
+            {"detail": f"role {ctx.role} may not perform this action"},
+            status_code=403,
+        )
+    if _tenant_restricted(ctx):
+        try:
+            allowed = await asyncio.to_thread(
+                _tenant_path_allowed, ctx, request.url.path, request.query_params
+            )
+        except Exception as exc:  # a broken store must fail closed for scoped paths
+            log.warning("tenancy path-scope check failed (%s)", type(exc).__name__)
+            allowed = _REPO_PATH_RE.match(request.url.path) is None and _ORG_PATH_RE.match(request.url.path) is None
+        if not allowed:
+            return JSONResponse(
+                {"detail": "repository or organization is not enabled for your tenant"},
+                status_code=403,
+            )
+    try:
+        await asyncio.to_thread(tenancy.ensure_tenant, ctx.tenant_id)
+        if ctx.user_id:
+            await asyncio.to_thread(tenancy.upsert_member, ctx.tenant_id, ctx.user_id, ctx.role)
+        if request.method not in ("GET", "HEAD"):
+            await asyncio.to_thread(
+                tenancy.record_audit, ctx,
+                f"{request.method} {request.url.path}",
+                request.url.path,
+            )
+    except Exception as exc:  # audit/registry must never break a review
+        log.warning("tenancy guard bookkeeping failed (%s)", type(exc).__name__)
     return await call_next(request)
 
 app.add_middleware(
@@ -489,6 +639,10 @@ async def _read_bounded_body(request: Request, max_bytes: int = _MAX_WEBHOOK_BOD
 def _agent_matches(agent: dict[str, Any], repo: str, action: str, label: str | None) -> bool:
     if agent.get("enabled") is False:
         return False
+    kind = str(agent.get("agent_kind") or "code").lower()
+    addon = agent.get(kind) if dm.is_addon_kind(kind) else None
+    if isinstance(addon, dict) and addon.get("enabled") is False:
+        return False
     targets = agent.get("target_repos") or []
     if targets and repo not in targets and "*" not in targets:
         return False
@@ -514,7 +668,15 @@ def _comment_trigger_target(
 ) -> tuple[str, int, dict[str, Any], dict[str, Any]] | None:
     if not (res.get("recorded") and res.get("action") == "created") or res.get("duplicate"):
         return None
+    # Bot comments are collected as activity by events.route (skipped="bot")
+    # but must never trigger privileged runs/chat commands.
+    sender = payload.get("sender") if isinstance(payload.get("sender"), dict) else {}
+    if res.get("skipped") == "bot" or str(sender.get("type") or "") == "Bot":
+        return None
     comment = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
+    comment_user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    if str(comment_user.get("type") or "") == "Bot":
+        return None
     assoc = str(comment.get("author_association") or "").upper()
     if assoc not in _COMMENT_ASSOC_ALLOWED:
         return None
@@ -542,6 +704,9 @@ def _match_comment_agents(agent_configs: list[Any], repo: str) -> list[dict[str,
     matched: list[dict[str, Any]] = []
     for cfg in agent_configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False or cfg.get("chat_enabled", True) is False:
+            continue
+        # Design-family reviews are automatic add-ons, not chat participants.
+        if dm.is_addon_kind(cfg.get("agent_kind")):
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -600,6 +765,7 @@ async def _handle_issue_comment_trigger(
             label=None,
             title=title,
             head_ref=head_ref,
+            test_command=await asyncio.to_thread(_repo_test_command, repo),
         )
         await _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, tasks)
         return {**res, "runs": run_ids}
@@ -620,7 +786,7 @@ _READINESS_DEBOUNCE_S = 12
 
 
 async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
-    """Return the first enabled agent config targeting ``repo`` (normalized to v2), or None."""
+    """Return the first enabled code reviewer targeting ``repo``."""
     try:
         keys = await store.arkeys(_AGENT_KEY_PATTERN)
         configs = await store.arget_json_many(keys)
@@ -628,6 +794,8 @@ async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
         return None
     for cfg in configs:
         if not isinstance(cfg, dict) or cfg.get("enabled") is False:
+            continue
+        if dm.is_addon_kind(cfg.get("agent_kind")):
             continue
         targets = cfg.get("target_repos") or []
         if not targets or repo in targets or "*" in targets:
@@ -947,7 +1115,12 @@ async def _run_manual_review_for_pr(
     agent_cfg: dict[str, Any] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run the structured review engine + readiness recompute inline and persist a run record."""
+    """Run the structured review engine + readiness recompute inline and persist a run record.
+
+    This synchronous API path intentionally returns the structured review
+    inline; sandbox routing (``dispatch_run``/``SandboxRouter``) happens on
+    the queued path in ``trigger_manual_pr_review``.
+    """
     cfg = _agent_v2(agent_cfg) if isinstance(agent_cfg, dict) else (await _find_repo_agent(repo) or _agent_v2({
         "id": "manual",
         "name": "PR Agent",
@@ -958,6 +1131,7 @@ async def _run_manual_review_for_pr(
     record: dict[str, Any] = {
         "run_id": run_id,
         "agent_id": cfg.get("id") or "manual",
+        "tenant_id": tenancy.agent_tenant(cfg),
         "repo": repo,
         "pr_number": int(pr_number),
         "sha": "",
@@ -974,6 +1148,7 @@ async def _run_manual_review_for_pr(
         "sha": "",
         "action": "manual",
         "force_full": bool(force_full),
+        "run_id": run_id,
     }
     try:
         result = await ReviewOnlyProvider().run(cfg, pr_ctx)
@@ -1082,6 +1257,8 @@ async def _handle_chat_mention(
     event: str, payload: dict[str, Any], res: dict[str, Any], delivery: str, tasks: BackgroundTasks
 ) -> dict[str, Any]:
     """Route `@pr-agent` / `@<app-slug>` mentions on issue or review comments to `chat.handle_pr_mention`."""
+    if res.get("skipped") == "bot":
+        return res
     if not (res.get("recorded") and res.get("action") == "created") or res.get("duplicate"):
         return res
     repository = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
@@ -1239,7 +1416,7 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> None:
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> bool:
     """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``.
 
     ``lease`` is a ``durable.Heartbeat`` already held for this run; it is released when the run ends or cannot start.
@@ -1254,7 +1431,7 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, "run queue is full; try again later")
-        return
+        return False
     try:
         if lease is not None:
             _RUN_EXECUTOR.submit(_run_with_lease, agent_cfg, pr, run_id, lease)
@@ -1267,23 +1444,27 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, f"could not be queued: {exc}")
+        return False
+    return True
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool | None:
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
     worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
-    the fallback can never both execute it. Blocking (HTTP to the worker): never call this on the event loop.
+    the fallback can never both execute it. Returns True only when the durable worker accepted the run (crash-safe);
+    False means the local queue accepted it, and None means neither queue accepted it.
+    Blocking (HTTP to the worker): never call this on the event loop.
     """
     lease = None
     if durable.enabled():
         handoff = durable.dispatch(agent_cfg, pr, run_id)
         if handoff.accepted:
-            return
+            return True
         lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
-    _enqueue_local(agent_cfg, pr, run_id, lease)
+    return False if _enqueue_local(agent_cfg, pr, run_id, lease) else None
 
 
 def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
@@ -1338,6 +1519,11 @@ def durable_ensure(run_id: str) -> str:
 def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
     """Run the PR agent synchronously (called via BackgroundTasks)."""
     log.info("dispatch run=%s agent=%s repo=%s pr=%s", run_id, agent_cfg.get("id"), pr.get("repo"), pr.get("pr_number"))
+    # The review engine checkpoints paid LLM output per run, so a durable replay of this run resumes cheaply.
+    pr = {**pr, "run_id": run_id}
+    if not pr.get("test_command") and pr.get("repo"):
+        # Safety net for durable/manual jobs staged before test_command existed.
+        pr["test_command"] = _repo_test_command(str(pr["repo"]))
     runtime_settings.refresh()  # pick up provider/model/keys saved from the desktop app
     try:
         started = store.rget_json(f"run:{run_id}")
@@ -1387,9 +1573,7 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             else (result.get("findings") if isinstance(result.get("findings"), list) else [])
         )
         patch: dict[str, Any] = {
-            # NOTE: quota is incremented inside SandboxRouter only for real
-            # sandbox runs (status == "completed") — never here, so failures,
-            # retries, and review fallbacks don't burn quota.
+            # SandboxRouter accounts for sandbox usage before returning the result.
             "status": result.get("status", "completed"),
             "provider": result.get("provider", agent_cfg.get("runtime_mode", "review_only")),
             "diff": result.get("diff"),
@@ -1400,10 +1584,27 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             "finished_at": _now_iso(),
             "logs": [str(item) for item in current_logs + result_logs],
         }
+        sha = result.get("reviewed_sha") or pr.get("sha") or current.get("sha") or result.get("last_reviewed_sha")
+        if sha:
+            patch["sha"] = str(sha)
         if isinstance(result.get("walkthrough"), dict):
             patch["walkthrough"] = result["walkthrough"]
         if isinstance(result.get("readiness"), dict):
             patch["readiness"] = result["readiness"]
+        if isinstance(result.get("design_review"), dict):
+            patch["design_review"] = result["design_review"]
+        if isinstance(result.get("impeccable_review"), dict):
+            patch["impeccable_review"] = result["impeccable_review"]
+        if isinstance(result.get("screenshots"), list):
+            patch["screenshots"] = result["screenshots"]
+        if isinstance(result.get("design_coverage"), dict):
+            patch["design_coverage"] = result["design_coverage"]
+        if isinstance(result.get("execution"), dict):
+            patch["execution"] = result["execution"]
+        if result.get("design_comment_url"):
+            patch["design_comment_url"] = result["design_comment_url"]
+        if result.get("sandbox_provider"):
+            patch["sandbox_provider"] = result["sandbox_provider"]
         current.update(patch)
         store.rset_json(f"run:{run_id}", current)
         log.info("dispatch run=%s finished status=%s", run_id, patch["status"])
@@ -1490,6 +1691,162 @@ async def _reap_loop() -> None:
             await _sweep_dirty_prs()
         except Exception as exc:
             log.warning("dirty PR readiness sweep failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Workflow shadow wiring (additive/advisory; see /pulls/{n}/workflow below)
+# ---------------------------------------------------------------------------
+
+
+def _workflow_enabled() -> bool:
+    """HELIOS_WORKFLOW_ENABLED per-call check: default on, "0"/"false" disables."""
+    return os.getenv("HELIOS_WORKFLOW_ENABLED", "").strip().lower() not in ("0", "false")
+
+
+def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: str, payload: dict[str, Any]) -> None:
+    """Best-effort shadow manifest+task for one PR head. Never raises to caller
+    semantics: any failure is logged by the caller and must not change webhook
+    response/dispatch. Idempotent (NX ledger event + ensure_task)."""
+    if not _workflow_enabled() or not head_sha:
+        return
+    try:  # cwd=backend layout
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+    changed_files = payload.get("files") if isinstance(payload, dict) else None
+    manifest = build_manifest(
+        repo=repo,
+        pr_number=int(pr_number),
+        base_sha=base_sha or "",
+        head_sha=head_sha,
+        changed_files=changed_files if isinstance(changed_files, list) else [],
+        coverage_gaps=["shadow manifest: changed files not enumerated at webhook ingress"],
+    )
+    ledger = Ledger(StoreAdapter(store))
+    # Never overwrite a stored manifest for this head with a possibly
+    # emptier shadow rebuild (webhook redeliveries carry less context).
+    try:
+        existing_manifest = ledger.load_manifest(repo, int(pr_number), head_sha)
+    except Exception:
+        existing_manifest = None
+    if existing_manifest is None:
+        ledger.persist_manifest(manifest)
+    else:
+        manifest = existing_manifest
+    taskmaster = TaskMaster(StoreTaskBackend(store))
+    pointer_raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+    existing_head = None
+    if pointer_raw:
+        try:
+            pointer = json.loads(pointer_raw)
+        except (TypeError, ValueError):
+            pointer = None
+        if isinstance(pointer, dict):
+            existing_head = str(pointer.get("head_sha") or "") or None
+    # Out-of-order redelivery guard: a payload whose PR updated_at predates
+    # the last processed event must never supersede the current head (a
+    # genuine A->B->A force-push carries a NEWER updated_at and proceeds).
+    _pr_payload = payload.get("pull_request") if isinstance(payload, dict) else None
+    _event_at = str(_pr_payload.get("updated_at") or "") if isinstance(_pr_payload, dict) else ""
+    _order_key = f"wfhead-event:{repo.lower()}:{int(pr_number)}"
+    if _event_at:
+        try:
+            _stored_at = store.rget(_order_key) or ""
+            if _stored_at and _event_at < _stored_at:
+                return
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state read failed: %s", exc)
+    if existing_head and existing_head != head_sha:
+        taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha)
+
+    def _stage_value(rec: Any) -> str:
+        stage = getattr(rec, "stage", None)
+        return str(getattr(stage, "value", stage) or "")
+
+    def _current_task_for_head() -> Any:
+        """Pointer task when it already targets this head, else None.
+
+        ``ensure_task`` may replay a SUPERSEDED record (return-to-previous-SHA:
+        A->B->A), which must never be treated as the current task. A parallel
+        TaskMaster ``current_task`` (when present) is tried defensively.
+        """
+        try:
+            current_fn = getattr(taskmaster, "current_task", None)
+            if callable(current_fn):
+                for args in ((repo, int(pr_number), head_sha), (repo, int(pr_number))):
+                    try:
+                        rec = current_fn(*args)
+                    except TypeError:
+                        continue
+                    except Exception:
+                        break
+                    if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                        return rec
+        except Exception as exc:
+            log.debug("workflow shadow: current-task resolution failed: %s", exc)
+        try:
+            raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+            if not raw:
+                return None
+            ptr = json.loads(raw)
+            if not isinstance(ptr, dict):
+                return None
+            ptr_task_id = str(ptr.get("task_id") or "")
+            if not ptr_task_id:
+                return None
+            rec = None
+            get_task = getattr(taskmaster, "get_task", None)
+            if callable(get_task):
+                rec = get_task(ptr_task_id)
+            if rec is None:
+                load = getattr(taskmaster, "_load", None)
+                if callable(load):
+                    rec = load(ptr_task_id)
+            if rec is not None and str(getattr(rec, "head_sha", "") or "") == head_sha:
+                return rec
+        except Exception:
+            return None
+        return None
+
+    task = _current_task_for_head()
+    if task is None:
+        task, _created = taskmaster.ensure_task(
+            repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash
+        )
+        if task is not None and _stage_value(task) == "SUPERSEDED":
+            # Replayed superseded record (A->B->A without a replacement):
+            # never stamp a manifest_built payload from it as current.
+            resolved = _current_task_for_head()
+            if resolved is not None and _stage_value(resolved) != "SUPERSEDED":
+                task = resolved
+            else:
+                return
+    elif _stage_value(task) == "SUPERSEDED":
+        return
+    # Shadow only: stage stays NEW (no transitions are claimed here).
+    ledger.append_event(
+        repo,
+        int(pr_number),
+        head_sha,
+        LedgerEvent(
+            event_id=f"manifest:{head_sha}",
+            kind="manifest_built",
+            idempotency_key=f"manifest:{head_sha}",
+            payload={
+                "stage": "NEW",
+                "manifest_hash": manifest.context_hash,
+                "generation": int(getattr(task, "generation", 1) or 1),
+                "summary": "workflow shadow manifest built",
+            },
+        ),
+    )
+    if _event_at:
+        try:
+            store.rset(_order_key, _event_at)
+        except Exception as exc:
+            log.debug("workflow shadow: ordering-state write failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1667,6 +2024,15 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     if _owner in (".", "..") or _name in (".", ".."):
         raise HTTPException(status_code=400, detail="invalid repository name")
 
+    # Workflow shadow hook: placed before agent matching / decision-flow gate
+    # so the (idempotent) shadow manifest+task is built for every valid PR
+    # event, including ones that match no agent or are handled by the gate.
+    # Guarded: failures are logged and never change the webhook response.
+    try:
+        await asyncio.to_thread(_workflow_shadow_hook, repo, pr_number, sha, base_sha, payload)
+    except Exception as exc:
+        log.warning("webhook: workflow shadow hook failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
+
     # Load agent configs first: don't consume the debounce window for events
     # that match no agent (and scope it to the action/label).
     agent_keys = await store.arkeys(_AGENT_KEY_PATTERN)
@@ -1681,6 +2047,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     # desktop that wakes up later never triggers a duplicate review. Returns None
     # to continue with the legacy flow below (labeled events, layer disabled, or
     # PR files unavailable).
+    code_agents = [a for a in matched if not dm.is_addon_kind(a.get("agent_kind"))]
     gate = await decision_flow.gate_webhook(
         {
             "repo": repo,
@@ -1695,10 +2062,12 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
             "body": pr_body,
             "draft": pr_draft,
         },
-        matched,
-    )
+        code_agents,
+    ) if code_agents else None
     if gate is not None:
-        return JSONResponse(gate, status_code=202)
+        matched = [a for a in matched if dm.is_addon_kind(a.get("agent_kind"))]
+        if not matched:
+            return JSONResponse(gate, status_code=202)
 
     # Debounce: one trigger per PR/action/label per 45s.
     # Keyed by head SHA so a newer push is never swallowed, while redeliveries
@@ -1727,6 +2096,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
         base_sha=base_sha,
         body=pr_body,
         draft=pr_draft,
+        test_command=await asyncio.to_thread(_repo_test_command, repo),
     )
     run_ids: list[str] = []
     try:
@@ -1753,7 +2123,11 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
             await store.arset(debounce_key, "done", ex=DEBOUNCE_TTL_S)
     except Exception as exc:  # lease just lapses; worst case one duplicate set of runs
         log.warning("could not promote debounce claim: %s", exc)
-    return JSONResponse({"accepted": True, "runs": run_ids}, status_code=202)
+    return JSONResponse({
+        **(gate or {}),
+        "accepted": True,
+        "runs": [*(gate or {}).get("runs", []), *run_ids],
+    }, status_code=202)
 
 
 _CLAIM_LEASE_S = 60
@@ -1770,6 +2144,8 @@ async def _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, t
         record = {
             "run_id": run_id,
             "agent_id": agent_cfg.get("id"),
+            "agent_kind": agent_cfg.get("agent_kind", "code"),
+            "tenant_id": tenancy.agent_tenant(agent_cfg),
             "repo": repo,
             "pr_number": pr_number,
             "sha": sha,
@@ -1831,10 +2207,39 @@ async def _dispatch_agents(agents: list[dict[str, Any]], pr: dict[str, Any], ext
 # ---------------------------------------------------------------------------
 
 
+def _validate_restricted_targets(ctx: tenancy.TenantContext, targets: Any) -> None:
+    """Restricted tenants may only bind explicit, App-installed repositories.
+
+    Repo access derives from agent ``target_repos``, so the write path is the
+    trust boundary: no ``"*"``/empty wildcards, and in GitHub App mode each
+    repo must have a server-side installation record (populated from GitHub
+    webhooks/listings — a fact the tenant cannot forge via this API).
+    """
+    if not _tenant_restricted(ctx):
+        return
+    cleaned = [str(t or "").strip() for t in (targets or []) if str(t or "").strip()]
+    if not cleaned or "*" in cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail="restricted tenants must list explicit repositories (no empty list or '*')",
+        )
+    if github_app.auth_mode() == "app":
+        missing = [t for t in cleaned if not github_app.cached_installation(t)]
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail="install the GitHub App on these repositories first: " + ", ".join(missing),
+            )
+
+
 @app.post("/agents")
 def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
     _require_auth(request)
     data = agent.model_dump()
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy:
+        data["tenant_id"] = ctx.tenant_id  # server-stamped: clients cannot spoof another tenant
+    _validate_restricted_targets(ctx, data.get("target_repos"))
     # Atomic create-if-absent (nx) so concurrent creates never overwrite.
     if data["id"]:
         if not store.rset_json(f"agent:{data['id']}", data, nx=True):
@@ -1851,9 +2256,8 @@ def create_agent(agent: AgentConfig, request: Request) -> dict[str, Any]:
 @app.get("/agents")
 def list_agents(request: Request) -> list[dict[str, Any]]:
     _require_auth(request)
-    keys = store.rkeys(_AGENT_KEY_PATTERN)
-    configs = store.rget_json_many(keys)
-    out = [_agent_v2(cfg) for cfg in configs if isinstance(cfg, dict)]
+    ctx = _tenant_ctx(request)
+    out = _visible_agents_sync(ctx)
     out.sort(key=lambda a: str(a.get("id")))
     return out
 
@@ -1866,6 +2270,8 @@ def get_agent(agent_id: str, request: Request) -> dict[str, Any]:
     cfg = store.rget_json(f"agent:{agent_id}")
     if not isinstance(cfg, dict):
         raise HTTPException(status_code=404, detail="agent not found")
+    if not tenancy.owns_agent(_tenant_ctx(request), _agent_v2(cfg)):
+        raise HTTPException(status_code=404, detail="agent not found")
     return _agent_v2(cfg)
 
 
@@ -1877,12 +2283,18 @@ def update_agent(agent_id: str, agent: AgentConfig, request: Request) -> dict[st
     existing = store.rget_json(f"agent:{agent_id}")
     if not isinstance(existing, dict):
         raise HTTPException(status_code=404, detail="agent not found")
+    ctx = _tenant_ctx(request)
+    if not tenancy.owns_agent(ctx, _agent_v2(existing)):
+        raise HTTPException(status_code=404, detail="agent not found")
     data = agent.model_dump()
+    if not ctx.legacy:
+        data["tenant_id"] = ctx.tenant_id  # tenant ownership is immutable via API
     # Clients that predate the v2 settings send only the v1 fields: keep the
     # stored v2 values instead of silently resetting them to defaults.
     for key in AGENT_V2_DEFAULTS:
         if key not in agent.model_fields_set and key in existing:
             data[key] = existing[key]
+    _validate_restricted_targets(ctx, data.get("target_repos"))
     data["id"] = agent_id  # URL id wins
     store.rset_json(f"agent:{agent_id}", data)
     return data
@@ -1893,6 +2305,9 @@ def delete_agent(agent_id: str, request: Request) -> dict[str, Any]:
     _require_auth(request)
     if not _valid_agent_id(agent_id):
         raise HTTPException(status_code=400, detail="invalid agent id")
+    existing = store.rget_json(f"agent:{agent_id}")
+    if isinstance(existing, dict) and not tenancy.owns_agent(_tenant_ctx(request), _agent_v2(existing)):
+        raise HTTPException(status_code=404, detail="agent not found")
     if store.rdelete(f"agent:{agent_id}") == 0:
         # Memory fallback returns 1/0; SDK/REST path too. Missing -> 404.
         if not isinstance(store.rget_json(f"agent:{agent_id}"), dict):
@@ -1905,12 +2320,27 @@ def delete_agent(agent_id: str, request: Request) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _run_visible(ctx: tenancy.TenantContext, rec: dict[str, Any], tenant_agents: list[dict[str, Any]]) -> bool:
+    if not _tenant_restricted(ctx):
+        return True
+    owner = str(rec.get("tenant_id") or "")
+    if owner:
+        return owner == ctx.tenant_id
+    # Legacy runs predate tenant stamping: visible only when the repo is
+    # enabled for this tenant (or the tenant has no repo restrictions yet).
+    return tenancy.repo_allowed(ctx, str(rec.get("repo") or ""), tenant_agents)
+
+
 @app.get("/runs")
 def list_runs(request: Request, limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
     _require_auth(request)
+    ctx = _tenant_ctx(request)
     keys = store.rkeys("run:*")
     records = store.rget_json_many(keys)
     out = [rec for rec in records if isinstance(rec, dict)]
+    if _tenant_restricted(ctx):
+        agents = _visible_agents_sync(ctx)
+        out = [rec for rec in out if _run_visible(ctx, rec, agents)]
     out.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
     return out[:limit]
 
@@ -1921,6 +2351,9 @@ def get_run(run_id: str, request: Request) -> dict[str, Any]:
     rec = store.rget_json(f"run:{run_id}")
     if not isinstance(rec, dict):
         raise HTTPException(status_code=404, detail="run not found")
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx) and not _run_visible(ctx, rec, _visible_agents_sync(ctx)):
+        raise HTTPException(status_code=404, detail="run not found")
     return rec
 
 
@@ -1929,6 +2362,9 @@ def approve_run(run_id: str, request: Request, body: ApproveBody = Body(default_
     _require_auth(request)
     rec = store.rget_json(f"run:{run_id}")
     if not isinstance(rec, dict):
+        raise HTTPException(status_code=404, detail="run not found")
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx) and not _run_visible(ctx, rec, _visible_agents_sync(ctx)):
         raise HTTPException(status_code=404, detail="run not found")
     if rec.get("status") != "queued":
         raise HTTPException(status_code=409, detail="only queued runs can be approved")
@@ -1973,7 +2409,7 @@ def pr_activity(
 
 class ConfigTestBody(BaseModel):
     provider: str = Field(
-        description="One of: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go, opencode_zen"
+        description="One of: github, redis, vercel, upstash_box, codesandbox, openrouter, commandcode, opencode_go, opencode_zen"
     )
 
 
@@ -2016,6 +2452,17 @@ def config_status(request: Request) -> dict[str, Any]:
             "configured": _configured(vercel_token, min_len=8),
             "team_set": _configured(os.getenv("VERCEL_TEAM_ID", "")),
         },
+        "codesandbox": {
+            "configured": _configured(
+                os.getenv("CODESANDBOX_API_TOKEN", "")
+                or os.getenv("CODESANDBOX_TOKEN", "")
+                or os.getenv("CSB_API_KEY", ""),
+                min_len=8,
+            ),
+            "team_set": _configured(os.getenv("CODESANDBOX_TEAM_ID", "")),
+            "exec_enabled": (os.getenv("HELIOS_CODESANDBOX_EXEC", "").strip() == "1"),
+        },
+        "sandbox_default_provider": (os.getenv("SANDBOX_DEFAULT_PROVIDER", "") or "auto").strip().lower(),
         "openrouter": {
             "configured": _configured(os.getenv("OPENROUTER_API_KEY", ""), min_len=8),
         },
@@ -2249,6 +2696,66 @@ async def _test_upstash_box() -> dict[str, Any]:
         "provider": "upstash_box", "ok": False, "configured": True,
         "details": "key present (format ok); Box API not reachable from here — "
         "run Status on the Upstash Box card for a live check",
+        "reachable": False,
+    }
+
+
+async def _test_codesandbox() -> dict[str, Any]:
+    """CodeSandbox connectivity check.
+
+    CodeSandbox has no documented lightweight REST "whoami" endpoint (exec and
+    user APIs are SDK-only), so this mirrors the Upstash Box probe: a token
+    missing/short is reported unconfigured; otherwise a non-destructive GET
+    probe decides. Only a 2xx proves the token works; 401/403 means rejected;
+    any other answer means reachable-but-unconfirmed (never healthy by guess).
+    """
+    import httpx
+
+    try:
+        from sandboxes.providers_codesandbox import codesandbox_api_base, codesandbox_token
+    except ImportError:  # pragma: no cover - repo-root layout
+        from backend.sandboxes.providers_codesandbox import codesandbox_api_base, codesandbox_token  # type: ignore[no-redef]
+
+    token = codesandbox_token()
+    if not _configured(token, min_len=8):
+        return {
+            "provider": "codesandbox", "ok": False, "configured": False,
+            "details": "CODESANDBOX_API_TOKEN missing — add it in Settings → External sandboxes",
+        }
+    base = codesandbox_api_base()
+    last_status: int | None = None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for url in (f"{base}/sandboxes", f"{base}/users/me"):
+            resp = None
+            try:
+                resp = await client.get(url, headers=headers)
+            except Exception as exc:
+                log.debug("codesandbox probe %s failed: %s", url, exc)
+            if resp is None:
+                continue
+            last_status = resp.status_code
+            if 200 <= resp.status_code < 300:
+                return {
+                    "provider": "codesandbox", "ok": True, "configured": True,
+                    "details": f"CodeSandbox API reachable ({url} HTTP {resp.status_code}), token accepted",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "provider": "codesandbox", "ok": False, "configured": True,
+                    "details": "CodeSandbox API rejected the token (HTTP 401/403) — check/rotate it",
+                }
+    if last_status is not None:
+        return {
+            "provider": "codesandbox", "ok": False, "configured": True,
+            "details": f"CodeSandbox API answered HTTP {last_status} but no probe endpoint "
+            "confirmed the token (CodeSandbox exposes no REST whoami); sandbox creation is "
+            "verified on first use",
+            "reachable": True,
+        }
+    return {
+        "provider": "codesandbox", "ok": False, "configured": True,
+        "details": "token present (format ok); CodeSandbox API not reachable from here",
         "reachable": False,
     }
 
@@ -2517,7 +3024,14 @@ async def github_app_auto_configure(
             for r in installed
             if not r.get("archived") and r.get("full_name")
         ]
-        sync_out = await asyncio.to_thread(events.sync_installed_repos_to_agents, non_archived, [])
+        _ctx = _tenant_ctx(request)
+        sync_out = await asyncio.to_thread(
+            events.sync_installed_repos_to_agents,
+            non_archived,
+            [],
+            # Legacy/default callers keep the historical unscoped sync.
+            tenant_id=None if _ctx.legacy or _ctx.tenant_id == "default" else _ctx.tenant_id,
+        )
 
     if webhook_fixed:
         health = await github_app.health()
@@ -2553,6 +3067,8 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
         return await _test_vercel()
     if provider in ("upstash_box", "upstash-box", "box"):
         return await _test_upstash_box()
+    if provider in ("codesandbox", "code-sandbox"):
+        return await _test_codesandbox()
     if provider == "openrouter":
         return await _test_openrouter()
     if provider == "commandcode":
@@ -2563,7 +3079,7 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
         return await _test_opencode_zen()
     raise HTTPException(
         status_code=400,
-        detail="unknown provider (use: github, redis, vercel, upstash_box, openrouter, commandcode, opencode_go, opencode_zen)",
+        detail="unknown provider (use: github, redis, vercel, upstash_box, codesandbox, openrouter, commandcode, opencode_go, opencode_zen)",
     )
 
 
@@ -2678,15 +3194,18 @@ def quota(request: Request) -> dict[str, Any]:
 
     ub = _used(f"quota:upstash_box:{ym}")
     vs = _used(f"quota:vercel_sandbox:{ym}")
+    cs = _used(f"quota:codesandbox:{ym}")
     return {
         "upstash_box": {"used": ub, "limit": limit, "remaining": max(0, limit - ub)},
         "vercel_sandbox": {"used": vs, "limit": limit, "remaining": max(0, limit - vs)},
-        "total_limit": limit * 2,
+        "codesandbox": {"used": cs, "limit": limit, "remaining": max(0, limit - cs)},
+        "total_limit": limit * 3,
     }
 
 
 @app.get("/health")
-def health() -> dict[str, Any]:
+async def health() -> dict[str, Any]:
+    # Report the last applied settings; the lifespan refreshes them outside the probe.
     return {
         "ok": True,
         "store": store.backend_mode(),
@@ -2998,6 +3517,10 @@ def get_pr_inbox(
     if clean_repo is not None and not dm.valid_repo(clean_repo):
         raise HTTPException(status_code=400, detail="invalid repository name")
     items = merge_mod.list_inbox_prs(repo=clean_repo, state=state or "open", band=band or None)
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx):
+        agents = _visible_agents_sync(ctx)
+        items = [it for it in items if tenancy.repo_allowed(ctx, str(it.get("repo") or ""), agents)]
     return {"items": items}
 
 
@@ -3006,6 +3529,7 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
     return {
         "report": merge_mod.get_stored_readiness(repo, pr_num),
@@ -3016,11 +3540,484 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
     }
 
 
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/workflow")
+def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    """Designer-contract workflow view (read-only, advisory/shadow).
+
+    Mirrors the readiness handler's auth/tenant pattern. GET never mutates:
+    the TaskMaster record is read via the wfhead pointer, the ledger and
+    manifest are only read, and findings/gate are derived views. When no
+    task, no ledger events and no stored readiness exist this is a 404
+    (the web client maps that to "unavailable"), exactly the missing-state
+    case; optional sections are wrapped individually so one broken section
+    degrades to its empty/null contract value instead of a 500.
+    """
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+
+    storage_read_failed = False
+
+    # --- stored readiness (same source as the readiness endpoint) ---
+    report: dict[str, Any] | None = None
+    try:
+        stored = merge_mod.get_stored_readiness(repo, pr_num)
+        report = stored if isinstance(stored, dict) else None
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: stored readiness read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+    report_head = str(report.get("head_sha") or "").strip() or None if report else None
+
+    # --- TaskMaster record via wfhead pointer -> task_id -> record (read-only) ---
+    task = None
+    pointer_head: str | None = None
+    try:
+        try:
+            from workflow.taskmaster import StoreTaskBackend, TaskMaster
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+        taskmaster = TaskMaster(StoreTaskBackend(store))
+        pointer: dict[str, Any] | None = None
+        for candidate_repo in dict.fromkeys([repo, repo.lower()]):
+            raw_pointer = store.rget(f"wfhead:{candidate_repo}:{pr_num}")
+            if not raw_pointer:
+                continue
+            try:
+                parsed_pointer = json.loads(raw_pointer)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed_pointer, dict):
+                pointer = parsed_pointer
+                break
+        task_id = str(pointer.get("task_id") or "") if pointer else ""
+        pointer_head = str(pointer.get("head_sha") or "").strip() or None if pointer else None
+        if task_id:
+            task = taskmaster.get_task(task_id)
+        if task is None and report_head:
+            task = taskmaster.get_task(taskmaster.task_id_for(repo, pr_num, report_head))
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: task read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- ledger events + manifest (per head; task/pointer head first, then
+    # report head — a stale report must not shadow the current head) ---
+    raw_events: list[Any] = []
+    projected = None
+    manifest_obj = None
+    coverage_complete: bool | None = None
+    coverage_gaps: list[str] = []
+    task_head = str(task.head_sha) if task else None
+    head_candidates = [
+        h for h in dict.fromkeys(
+            [task_head, pointer_head, report_head]
+        ) if h
+    ]
+    try:
+        try:
+            from workflow.context import Ledger, StoreAdapter, manifest_key
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.context import Ledger, StoreAdapter, manifest_key  # type: ignore[no-redef]
+        ledger = Ledger(StoreAdapter(store))
+        for candidate_head in head_candidates:
+            try:
+                candidate_events = ledger.events(repo, pr_num, candidate_head)
+            except Exception:
+                candidate_events = []
+            if candidate_events and not raw_events:
+                raw_events = candidate_events
+                try:
+                    projected = ledger.project(repo, pr_num, candidate_head)
+                except Exception:
+                    projected = None
+            if manifest_obj is None:
+                try:
+                    manifest_obj = ledger.load_manifest(repo, pr_num, candidate_head)
+                except Exception:
+                    manifest_obj = None
+            if raw_events and manifest_obj is not None:
+                break
+        if manifest_obj is not None:
+            manifest_gaps = [str(x) for x in (getattr(manifest_obj, "coverage_gaps", None) or [])]
+            coverage_obj = getattr(manifest_obj, "coverage", None)
+            if coverage_obj is not None:
+                coverage_complete = bool(getattr(coverage_obj, "complete", False))
+                manifest_gaps += [str(x) for x in (getattr(coverage_obj, "omitted", None) or [])]
+            else:
+                # ContextManifest may not carry an IndexCoverage object; a raw
+                # stored "coverage" block (seeded outside the model) wins,
+                # otherwise the recorded gaps are the only honest signal.
+                raw_coverage = None
+                try:
+                    raw_manifest = store.rget_json(
+                        manifest_key(repo, pr_num, str(getattr(manifest_obj, "head_sha", "") or ""))
+                    )
+                    if isinstance(raw_manifest, dict) and isinstance(raw_manifest.get("coverage"), dict):
+                        raw_coverage = raw_manifest["coverage"]
+                except Exception:
+                    raw_coverage = None
+                if isinstance(raw_coverage, dict):
+                    coverage_complete = bool(raw_coverage.get("complete"))
+                    manifest_gaps += [str(x) for x in (raw_coverage.get("omitted") or [])]
+                else:
+                    coverage_complete = not manifest_gaps
+            coverage_gaps = manifest_gaps
+    except Exception as exc:
+        storage_read_failed = True
+        log.warning("workflow: ledger/manifest read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    events_out: list[dict[str, Any]] = []
+    for ev in raw_events:
+        payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
+        events_out.append({
+            "kind": str(getattr(ev, "kind", "") or ""),
+            "at": getattr(ev, "at", None),
+            "summary": str(payload.get("summary") or payload.get("reason") or ""),
+        })
+
+    # Single-head snapshot: task/pointer head wins over a stale report head.
+    head_sha = (
+        task_head
+        or pointer_head
+        or report_head
+        or (str(projected.head_sha) if projected is not None else None)
+        or (head_candidates[0] if head_candidates else None)
+    )
+
+    # --- external providers observed in PR activity ---
+    external_providers: list[dict[str, Any]] = []
+    try:
+        try:
+            from workflow.collector import detect_provider
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.collector import detect_provider  # type: ignore[no-redef]
+        own_slugs = {
+            s.lower()
+            for s in {
+                (os.getenv("GITHUB_APP_SLUG") or "").strip(),
+                (github_app.app_slug() or "").strip(),
+                (github_app.hosted_slug() or "").strip()
+                if hasattr(github_app, "hosted_slug")
+                else "",
+            }
+            if s
+        }
+        provider_states: dict[str, str] = {}
+        for entry in events.pr_activity(repo, pr_num, limit=100) or []:
+            if not isinstance(entry, dict):
+                continue
+            kind = str(entry.get("kind") or "")
+            if kind not in ("review", "review_comment"):
+                continue
+            login = ""
+            for key in ("author", "sender", "user", "author_login", "login"):
+                val = entry.get(key)
+                if isinstance(val, dict) and val.get("login"):
+                    login = str(val["login"])
+                    break
+                if isinstance(val, str) and val:
+                    login = val
+                    break
+            login_low = login.lower()
+            # Own Helios App is never external evidence.
+            if "pr-agent" in login_low or any(
+                login_low in (slug, f"{slug}[bot]") for slug in own_slugs
+            ):
+                continue
+            # A human author (type "User", or is_bot explicitly False with a
+            # non-Bot type) stays human even if the login matches a provider.
+            author_type = str(entry.get("author_type") or "")
+            if author_type == "User":
+                continue
+            if entry.get("is_bot") is False and author_type and author_type != "Bot":
+                continue
+            entry_commit = str(entry.get("commit_id") or "")
+            if entry_commit and head_sha and entry_commit.lower() != str(head_sha).lower():
+                continue  # review of an older head is not current-head evidence
+            provider = detect_provider(login)
+            if provider == "human":
+                continue
+            state = "COMPLETED" if kind == "review" else "IN_PROGRESS"
+            if provider not in provider_states:
+                provider_states[provider] = state
+            elif state == "COMPLETED":
+                provider_states[provider] = "COMPLETED"
+        external_providers = [
+            {"provider": p, "state": s} for p, s in provider_states.items()
+        ]
+    except Exception as exc:
+        log.warning("workflow: external provider scan failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- gate (only when a stored readiness report exists) ---
+    # Honest mapping from ReadinessReport (repo/pr_number/head_sha/score/band/
+    # items/policy_version/computed_at; items are {kind: blocker|should_fix|
+    # nice_to_have, code, text, url, done} -- there is no incomplete/signals
+    # field on the model, and no safety fields): open blocker items become
+    # open_blockers (severity "blocker"); incomplete flags are taken from the
+    # stored dict only if actually exposed, else always a single
+    # "readiness_signals_unknown" (a verified head does not prove the
+    # persisted report exposed its incomplete signals); safety is derived
+    # from item codes /
+    # explicit flags only, else False. collection_complete is False until an
+    # external provider is observed (honest shadow semantics: the gate is
+    # advisory, so this shows WAITING_FOR_REVIEW rather than MERGE_READY).
+    # manifest_complete mirrors manifest coverage (absent manifest = False).
+    gate_out: dict[str, Any] | None = None
+    # Gate only for the chosen (task/pointer) head: a stale report for an
+    # older head must not produce a current-head gate verdict.
+    if report is not None and report_head and head_sha and report_head == head_sha:
+        try:
+            try:
+                from workflow.gate import evaluate_gate
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow.gate import evaluate_gate  # type: ignore[no-redef]
+            open_blockers: list[dict[str, str]] = []
+            safety_flagged = report.get("safety_flagged") is True
+            for item in report.get("items") or []:
+                if not isinstance(item, dict) or item.get("done"):
+                    continue
+                code = str(item.get("code") or "").strip()
+                if "safety" in code.lower():
+                    safety_flagged = True
+                if str(item.get("kind") or "") == "blocker":
+                    open_blockers.append({
+                        "code": code or str(item.get("text") or "blocker"),
+                        "text": str(item.get("text") or code or "blocker"),
+                        "severity": "blocker",
+                        "kind": "blocker",
+                    })
+            exposed_incomplete = report.get("incomplete_signals", report.get("incomplete"))
+            if isinstance(exposed_incomplete, list):
+                incomplete_signals = [str(x) for x in exposed_incomplete if str(x).strip()]
+            else:
+                incomplete_signals = ["readiness_signals_unknown"]
+            decision = evaluate_gate(
+                head_sha=report_head or head_sha or "",
+                current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
+                open_blockers=open_blockers,
+                safety_flagged=safety_flagged,
+                safety_approved=report.get("safety_approved") is True,
+                incomplete_signals=incomplete_signals,
+                manifest_complete=bool(coverage_complete) if coverage_complete is not None else False,
+                collection_complete=bool(external_providers),
+                verification_level=None,
+            )
+            gate_out = {
+                "status": str(getattr(decision.status, "value", decision.status)),
+                "blockers": [{"code": b.code, "text": b.text} for b in decision.blockers],
+                "incomplete": list(decision.incomplete),
+            }
+        except Exception as exc:
+            log.warning("workflow: gate evaluation failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- unified findings (same stored-findings helper as readiness) ---
+    unified_findings: list[dict[str, Any]] = []
+    try:
+        stored_findings = review_mod.list_pr_findings(repo, pr_num)
+        try:
+            from workflow.findings import unify
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.findings import unify  # type: ignore[no-redef]
+        for finding in unify(stored_findings or [], head_sha=head_sha)[:50]:
+            unified_findings.append({
+                "title": str(getattr(finding, "title", "") or ""),
+                "file": str(getattr(finding, "file", "") or ""),
+                "severity": str(getattr(finding, "severity", "") or ""),
+                "validation_state": str(getattr(getattr(finding, "validation_state", ""), "value", getattr(finding, "validation_state", ""))),
+                "remediation_state": str(getattr(getattr(finding, "remediation_state", ""), "value", getattr(finding, "remediation_state", ""))),
+                "evidence_count": len(getattr(finding, "evidence_ids", []) or []),
+            })
+    except Exception as exc:
+        log.warning("workflow: unified findings failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+        unified_findings = []
+
+    if task is None and not raw_events and report is None:
+        if storage_read_failed:
+            raise HTTPException(status_code=503, detail="storage unavailable")
+        raise HTTPException(status_code=404, detail="workflow state not available")
+
+    risk_band = None
+    for source in (report, task, manifest_obj):
+        if source is None:
+            continue
+        val = source.get("risk_band") if isinstance(source, dict) else getattr(source, "risk_band", None)
+        if val:
+            risk_band = str(val)
+            break
+
+    return {
+        "stage": (
+            str(getattr(getattr(task, "stage", None), "value", getattr(task, "stage", ""))) if task
+            else (str(projected.stage) if projected is not None else None)
+        ) or None,
+        "head_sha": head_sha,
+        "generation": (
+            int(task.generation) if task
+            else (int(projected.generation) if projected is not None else None)
+        ),
+        "risk_band": risk_band,
+        "coverage_complete": coverage_complete,
+        "coverage_gaps": coverage_gaps,
+        "external_providers": external_providers,
+        "unified_findings": unified_findings,
+        "gate": gate_out,
+        "events": events_out,
+        "budget": (
+            {"mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None), "remaining": None}
+            if task else None
+        ),
+    }
+
+
+def _require_tenant_repo(request: Request, repo: str) -> None:
+    """403 when a restricted tenant tries to read a repo it has not enabled."""
+    ctx = _tenant_ctx(request)
+    if not _tenant_restricted(ctx):
+        return
+    if not tenancy.repo_allowed(ctx, repo, _visible_agents_sync(ctx)):
+        raise HTTPException(status_code=403, detail="repository is not enabled for your organization")
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/detail")
+async def get_pull_detail(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    """Aggregate everything the web PR-detail page needs in one read.
+
+    PR metadata (best-effort GitHub snapshot), readiness report + findings +
+    pre-merge checks, the latest walkthrough-bearing run, the latest design
+    run (screenshots/verdict), AI-fix history, and recent PR activity.
+    """
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
+    readiness = {
+        "report": merge_mod.get_stored_readiness(repo, pr_num),
+        "findings": review_mod.list_pr_findings(repo, pr_num),
+        "activity_stale": events.is_dirty(repo, pr_num),
+        "pre_merge_checks": checks_rec.get("checks") or [],
+        "linked_issues": checks_rec.get("linked_issues") or [],
+    }
+    pr_meta: dict[str, Any] | None = None
+    snapshot = await _fetch_pr_snapshot(repo, pr_num)
+    if isinstance(snapshot, dict):
+        head = snapshot.get("head") if isinstance(snapshot.get("head"), dict) else {}
+        base = snapshot.get("base") if isinstance(snapshot.get("base"), dict) else {}
+        user = snapshot.get("user") if isinstance(snapshot.get("user"), dict) else {}
+        pr_meta = {
+            "title": snapshot.get("title") or "",
+            "author": user.get("login") or "",
+            "state": snapshot.get("state") or "",
+            "draft": bool(snapshot.get("draft")),
+            "head_ref": head.get("ref") or "",
+            "base_ref": base.get("ref") or "",
+            "head_sha": head.get("sha") or "",
+            "url": snapshot.get("html_url") or "",
+            "created_at": snapshot.get("created_at") or "",
+            "updated_at": snapshot.get("updated_at") or "",
+        }
+    # Latest runs for this PR: walkthrough (code review) + design add-on.
+    walkthrough: dict[str, Any] | None = None
+    latest_design_run: dict[str, Any] | None = None
+    try:
+        keys = await store.arkeys("run:*")
+        records = [r for r in await store.arget_json_many(keys) if isinstance(r, dict)]
+    except Exception:
+        records = []
+    pr_runs = [
+        r for r in records
+        if str(r.get("repo") or "").lower() == repo.lower() and int(r.get("pr_number") or 0) == pr_num
+    ]
+    # Same visibility rule as /runs/{run_id}: repo access alone must not leak
+    # another tenant's walkthrough/design run for a shared repository.
+    _detail_ctx = _tenant_ctx(request)
+    if _tenant_restricted(_detail_ctx):
+        _visible = _visible_agents_sync(_detail_ctx)
+        pr_runs = [r for r in pr_runs if _run_visible(_detail_ctx, r, _visible)]
+    pr_runs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+    for rec in pr_runs:
+        if walkthrough is None and isinstance(rec.get("walkthrough"), dict):
+            walkthrough = rec["walkthrough"]
+        if latest_design_run is None and (
+            str(rec.get("agent_kind") or "").lower() == "design"
+            or isinstance(rec.get("design_review"), dict)
+            or rec.get("screenshots")
+        ):
+            latest_design_run = rec
+        if walkthrough is not None and latest_design_run is not None:
+            break
+    try:
+        fixes = autofix_mod.list_fix_runs(repo, pr_num)
+    except Exception:
+        fixes = []
+    try:
+        activity = events.pr_activity(repo, pr_num, limit=20)
+    except Exception:
+        activity = []
+    return {
+        "repo": repo,
+        "pr_number": pr_num,
+        "pr": pr_meta,
+        "readiness": readiness,
+        "walkthrough": walkthrough,
+        "latest_design_run": latest_design_run,
+        "latest_run": pr_runs[0] if pr_runs else None,
+        "fixes": fixes,
+        "activity": activity,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-tenancy: tenant identity, members, audit log (dashboard-proxied)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/tenancy/me")
+def get_tenancy_me(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    tenant = None
+    if not ctx.legacy:
+        try:
+            tenant = tenancy.get_tenant(ctx.tenant_id)
+        except Exception:
+            tenant = None
+    return {
+        "tenantId": ctx.tenant_id,
+        "tenant_id": ctx.tenant_id,
+        "userId": ctx.user_id,
+        "user_id": ctx.user_id,
+        "role": ctx.role,
+        "legacy": ctx.legacy,
+        "tenant": tenant,
+    }
+
+
+@app.get("/tenancy/members")
+def get_tenancy_members(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    items = tenancy.list_members(ctx.tenant_id) if not ctx.legacy else []
+    return {"tenantId": ctx.tenant_id, "items": items}
+
+
+@app.get("/tenancy/audit")
+def get_tenancy_audit(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    items = [] if ctx.legacy else tenancy.list_audit(ctx.tenant_id, limit=limit)
+    return {"tenantId": ctx.tenant_id, "items": items}
+
+
 @app.post("/repos/{owner}/{name}/pulls/{pr_number}/readiness/recompute")
 async def recompute_pull_readiness(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
     merged_cfg, pr_snapshot = await _resolve_readiness_inputs(repo, pr_num)
     raw_weights = merged_cfg.get("weights")
@@ -3052,6 +4049,7 @@ def get_pull_findings(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     return {
         "repo": repo,
         "pr_number": pr_num,
@@ -3072,6 +4070,7 @@ async def update_pull_finding_state(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     if not dm._FINGERPRINT_RE.fullmatch(fingerprint):
         raise HTTPException(status_code=400, detail="invalid fingerprint")
     fkey = dm.finding_key(repo, pr_num, fingerprint)
@@ -3127,16 +4126,51 @@ async def trigger_manual_pr_review(
         _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
+    # Resolve the agent through the requesting tenant's visible agents only:
+    # a global first-match could belong to another tenant and would overwrite
+    # the queued record's tenant stamp when the review executes.
+    _ctx = _tenant_ctx(request)
+    _cfg = await _find_repo_agent(repo)
+    if _tenant_restricted(_ctx) and (
+        _cfg is None or tenancy.agent_tenant(_cfg) != _ctx.tenant_id
+    ):
+        _cfg = _agent_v2({"id": "manual", "name": "PR Agent", "tenant_id": _ctx.tenant_id, "runtime_mode": "review_only"})
     if body.queued:
+        # Queued path: dispatch through enqueue_dispatch/SandboxRouter so the
+        # agent's runtime_mode is honoured (ephemeral agents reach a billed
+        # sandbox, with head sha + server-derived test_command). A
+        # tenant-restricted manual default cfg is already review_only.
+        # enqueue_dispatch itself falls back to in-process execution when the
+        # durable worker is unavailable, matching webhook runs.
         run_id = _new_id("rev-")
-        await store.arset_json(f"run:{run_id}", {
+        cfg = dict(_cfg or _agent_v2({"id": "manual", "name": "PR Agent"}))
+        try:
+            sha, _head_ref, _title = await _fetch_pr_head_meta(repo, pr_num, "")
+        except Exception:
+            sha = ""
+        test_command = await asyncio.to_thread(_repo_test_command, repo)
+        record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
+            "sha": sha,
+            "tenant_id": "default" if _ctx.legacy else _ctx.tenant_id,
+            "agent_id": cfg.get("id") or "manual",
             "status": "queued", "created_at": _now_iso(), "logs": [],
-        })
-        tasks.add_task(_run_manual_review_for_pr, repo, pr_num, force_full=body.force_full, run_id=run_id)
-        return {"run_id": run_id, "status": "queued"}
-    return await _run_manual_review_for_pr(repo, pr_num, force_full=body.force_full)
+        }
+        await store.arset_json(f"run:{run_id}", record)
+        pr_job = {"repo": repo, "pr_number": pr_num, "sha": sha, "action": "manual",
+                  "force_full": bool(body.force_full), "test_command": test_command}
+        accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+        if accepted is None:
+            raise HTTPException(status_code=503, detail="Run could not be queued. Try again later.")
+        return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
+    # Synchronous API path intentionally returns the structured review inline;
+    # sandbox routing happens on the queued path above.
+    _sync_kwargs: dict[str, Any] = {"force_full": body.force_full}
+    if _cfg is not None:
+        _sync_kwargs["agent_cfg"] = _cfg
+    return await _run_manual_review_for_pr(repo, pr_num, **_sync_kwargs)
 
 
 @app.get("/repos/{owner}/{name}/config")
@@ -3238,8 +4272,21 @@ def get_analytics(
         raise HTTPException(status_code=400, detail="invalid repository name")
     repo_low = clean_repo.lower() if clean_repo else None
 
+    # Restricted tenants only ever see their enabled repositories' data.
+    _actx = _tenant_ctx(request)
+    _restricted = _tenant_restricted(_actx)
+    _visible_agents: list[dict[str, Any]] = []
+    _allowed_repos: set[str] = set()
+    if _restricted:
+        _visible_agents = _visible_agents_sync(_actx)
+        _allowed_repos = tenancy.tenant_repo_union(_visible_agents)
+        if clean_repo and repo_low not in _allowed_repos:
+            raise HTTPException(status_code=403, detail="repository is not enabled for your organization")
+
     # 1. PR Inbox & Readiness metrics
     all_prs = merge_mod.list_inbox_prs(repo=clean_repo, state="all")
+    if _restricted and not clean_repo:
+        all_prs = [pr for pr in all_prs if str(pr.get("repo") or "").lower() in _allowed_repos]
     bands = {"ready": 0, "ready_with_nits": 0, "needs_work": 0, "blocked": 0}
     open_prs = 0
     merged_prs = 0
@@ -3262,6 +4309,8 @@ def get_analytics(
     # 2. Findings quality breakdown
     finding_prefix = f"finding:{repo_low}:*" if repo_low else "finding:*"
     f_keys = store.rkeys(finding_prefix)
+    if _restricted and not clean_repo:
+        f_keys = [k for k in f_keys if k[len("finding:"):].split(":", 1)[0].lower() in _allowed_repos]
     by_severity = {"critical": 0, "major": 0, "minor": 0, "nit": 0}
     by_category: dict[str, int] = {}
     by_state = {"open": 0, "resolved": 0, "dismissed": 0, "outdated": 0}
@@ -3290,6 +4339,11 @@ def get_analytics(
     # 3. Repo memory metrics
     mem_prefix = f"mem:{repo_low}:*" if repo_low else "mem:*"
     m_keys = store.rkeys(mem_prefix)
+    if _restricted and not clean_repo:
+        m_keys = [
+            k for k in m_keys
+            if (k.split(":", 2)[1].lower() if len(k.split(":", 2)) >= 2 else "") in _allowed_repos
+        ]
     mem_status = {"active": 0, "pending": 0, "archived": 0}
     mem_kind = {"learning": 0, "dismissed_pattern": 0, "repo_fact": 0, "incident": 0}
     top_learnings: list[dict[str, Any]] = []
@@ -3322,6 +4376,8 @@ def get_analytics(
         if not isinstance(rec, dict):
             continue
         if repo_low and str(rec.get("repo") or "").lower() != repo_low:
+            continue
+        if _restricted and not _run_visible(_actx, rec, _visible_agents):
             continue
         run_counts["total"] += 1
         rst = str(rec.get("status") or "").lower()
@@ -3540,6 +4596,7 @@ async def run_pull_ai_fix(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     await asyncio.to_thread(runtime_settings.refresh)
 
     resolved_mode: dm.FixMode
@@ -3570,6 +4627,7 @@ def list_pull_ai_fixes(
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
     return {"repo": repo, "pr_number": pr_num, "items": autofix_mod.list_fix_runs(repo, pr_num)}
 
 

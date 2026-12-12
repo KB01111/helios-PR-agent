@@ -18,8 +18,10 @@ import httpx
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
+    import redaction
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
@@ -34,8 +36,10 @@ try:  # cwd=backend / PYTHONPATH=backend
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import redaction  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
@@ -54,8 +58,9 @@ from .diff import DiffFile, ParsedDiff
 log = logging.getLogger("pr-agent.review.pipeline")
 
 PROFILE_THRESHOLDS: dict[str, dict[str, Any]] = {
-    "chill": {"min_confidence": 0.70, "max_nits": 2},
-    "assertive": {"min_confidence": 0.50, "max_nits": 6},
+    # chill never posts pure style nits (the prompt tells the model to skip them; this enforces it).
+    "chill": {"min_confidence": 0.70, "max_nits": 2, "drop_style_nits": True},
+    "assertive": {"min_confidence": 0.50, "max_nits": 6, "drop_style_nits": False},
 }
 
 _SEVERITY_ORDER: dict[str, int] = {
@@ -117,7 +122,7 @@ _STOP_WORDS = frozenset({
     "report", "pattern", "finding", "issue", "code", "file", "line", "lines",
 })
 
-LLMCallable = Callable[[list[dict[str, str]], bool], Awaitable[str]]
+LLMCallable = Callable[[list[dict[str, Any]], bool], Awaitable[str]]
 
 
 class LLMCallError(RuntimeError):
@@ -296,14 +301,44 @@ def resolve_llm_runtime(
     configured_model = (model if model is not None else os.environ.get("LLM_MODEL", "")).strip()
     if not configured_model or (
         llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
     return llm_provider, configured_model, llm_key, llm_key_env
 
 
+def _redact_message_content(content: Any) -> Any:
+    """Redact credential shapes from a message ``content`` value.
+
+    Plain strings are redacted directly. Multipart (list) content — e.g.
+    text + design-screenshot image parts — is walked recursively: string
+    parts and string ``text`` fields are redacted, while image parts
+    (``type`` mentioning ``image`` or carrying an ``image_url``) are passed
+    through untouched so base64/URL payloads are never mangled.
+    """
+    if isinstance(content, str):
+        return redaction.redact_text(content)
+    if isinstance(content, list):
+        return [_redact_message_content(part) for part in content]
+    if isinstance(content, dict):
+        part_type = str(content.get("type") or "").lower()
+        if "image" in part_type or "image_url" in content:
+            return dict(content)
+        return {
+            key: (
+                redaction.redact_text(value)
+                if key == "text" and isinstance(value, str)
+                else _redact_message_content(value)
+                if isinstance(value, (list, dict))
+                else value
+            )
+            for key, value in content.items()
+        }
+    return content
+
+
 async def call_llm(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     repo: str,
     pr_number: int,
@@ -315,6 +350,15 @@ async def call_llm(
     logs: list[str] | None = None,
 ) -> str:
     """Invoke the configured LLM provider with JSON-mode fallback and OpenRouter retry."""
+    # Single choke point for review-pipeline LLM traffic: redact credential
+    # shapes from diff/content before it leaves for an external provider
+    # (and before an injected llm_call, so tests exercise the same path).
+    messages = [
+        {**m, "content": _redact_message_content(m["content"])}
+        if isinstance(m, dict) and isinstance(m.get("content"), (str, list))
+        else m
+        for m in messages
+    ]
     if llm_call is not None:
         return await llm_call(messages, json_mode)
 
@@ -322,7 +366,10 @@ async def call_llm(
     if not llm_key:
         raise LLMCallError(f"{llm_key_env} missing — cannot call LLM")
 
-    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    try:
+        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, llm_model, repo, int(pr_number or 0))
+    except ValueError as exc:
+        raise LLMCallError(str(exc)) from exc
     req_headers = {
         "Authorization": f"Bearer {llm_key}",
         "Content-Type": "application/json",
@@ -331,6 +378,8 @@ async def call_llm(
 
     async def _post(http_client: Any, target_model: str, use_json_mode: bool) -> Any:
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
+        if llm_provider == "omniroute":
+            payload["stream"] = False  # OmniRoute streams SSE by default; we parse one JSON body
         if llm_provider == "openrouter" and (target_model == OPENROUTER_FALLBACK_MODEL or target_model.endswith(":free")):
             payload["max_tokens"] = 3500
             payload["reasoning"] = {"effort": "low"}
@@ -454,7 +503,7 @@ def _normalize_walkthrough(data: dict[str, Any], parsed_diff: ParsedDiff) -> dic
     raw_effort = data.get("effort")
     try:
         effort = max(1, min(5, int(round(float(raw_effort))))) if raw_effort is not None else _heuristic_effort(parsed_diff)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         effort = _heuristic_effort(parsed_diff)
 
     file_table: list[dict[str, str]] = []
@@ -476,6 +525,23 @@ def _normalize_walkthrough(data: dict[str, Any], parsed_diff: ParsedDiff) -> dic
         "effort": effort,
         "file_table": file_table,
         "sequence_diagram": diagram,
+    }
+
+
+def fallback_walkthrough(parsed_diff: ParsedDiff, reason: str = "") -> dict[str, Any]:
+    """Deterministic walkthrough used when Pass A cannot run, so a flaky summary never blocks findings."""
+    files = len(parsed_diff.files)
+    summary = (
+        f"Updated {files} file{'s' if files != 1 else ''} "
+        f"(+{parsed_diff.total_additions}/-{parsed_diff.total_deletions} lines)."
+    )
+    if reason:
+        summary += f" An AI summary was unavailable ({reason})."
+    return {
+        "summary": summary,
+        "effort": _heuristic_effort(parsed_diff),
+        "file_table": _default_file_table(parsed_diff),
+        "sequence_diagram": None,
     }
 
 
@@ -699,11 +765,24 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         raw_patch = raw.get("suggestion")
     suggestion_patch = str(raw_patch)[:8000] if isinstance(raw_patch, str) and raw_patch.strip() else None
 
-    raw_conf = raw.get("confidence", 0.75)
-    try:
-        parsed_conf = float(raw_conf)
-    except (TypeError, ValueError):
-        parsed_conf = 0.75
+    # Missing/unparseable confidence is UNKNOWN, not high confidence.
+    # ``dm.Finding.confidence`` is a required float (ge=0.0), so unknown is
+    # represented by the documented 0.0 sentinel: it fails every profile
+    # floor in Pass C (chill 0.70 / assertive 0.50) and is counted as
+    # dropped_low_confidence instead of silently passing as 0.75.
+    # Non-finite values (NaN/inf) are still rejected outright below.
+    raw_conf = raw.get("confidence")
+    if isinstance(raw_conf, bool):
+        # JSON true/false is not a confidence value (float(True) == 1.0
+        # would fabricate certainty) — treat as unknown.
+        parsed_conf = 0.0
+    else:
+        try:
+            parsed_conf = float(raw_conf)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: float(10**400) — a huge int from a malformed
+            # model response is unknown confidence (0.0 sentinel), not a crash.
+            parsed_conf = 0.0
     if not math.isfinite(parsed_conf):
         return None
     confidence = max(0.0, min(1.0, parsed_conf))
@@ -809,7 +888,11 @@ async def generate_findings(
             "(or `[L<line>]` for deleted lines with `side: \"LEFT\"`).\n"
             "2. Keep `start_line` and `end_line` inside the SAME hunk.\n"
             "3. When providing `suggestion_patch`, supply exact drop-in replacement lines for `start_line..end_line` with NO backticks.\n"
-            "4. If no real issues exist, return `{\"findings\": []}`."
+            "4. Report each root cause once, on the line where the fix belongs. Give `confidence` >= 0.8 only when you "
+            "can state the concrete input or state that triggers the bug; use 0.5-0.7 for plausible but unverified concerns.\n"
+            "5. Never invent code outside the diff. If correctness depends on code you cannot see, lower the confidence "
+            "and say what to verify instead of asserting a defect.\n"
+            "6. If no real issues exist, return `{\"findings\": []}`."
         ),
     ]
 
@@ -835,9 +918,16 @@ async def generate_findings(
         else ""
     )
 
+    description = str(pr_meta.get("body") or pr_meta.get("description") or "").strip()[:1500]
+    intent_block = (
+        f"\nPR description (the author's stated intent; flag code that contradicts it):\n{description}\n"
+        if description
+        else ""
+    )
     user_msg = (
         f"Review pull request '{title}' in {repo} #{pr_number}.\n"
         f"sha={pr_meta.get('sha', '')} action={pr_meta.get('action', '')}"
+        + intent_block
         + notes_block
         + f"\n\nLine-numbered diff:\n{diff_for_prompt}"
     )
@@ -1029,7 +1119,7 @@ def verify_and_filter_findings(
       offsets or dropping out-of-diff hallucinations so GitHub Review API won't HTTP 422).
     - Strips code fences from `suggestion_patch`.
     - Enforces profile thresholds (`chill`: confidence >= 0.70, max 2 nits;
-      `assertive`: confidence >= 0.50, max 6 nits).
+      `assertive`: confidence >= 0.50, max 6 nits; `chill` also drops pure style nits).
     - Suppresses findings matching `memories["dismissed"]` patterns.
     - Computes `datamodel.finding_fingerprint` and dedupes against previously stored
       open/dismissed findings for the PR (and within the batch).
@@ -1038,6 +1128,7 @@ def verify_and_filter_findings(
     limits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])
     min_conf: float = limits["min_confidence"]
     max_nits: int = limits["max_nits"]
+    drop_style_nits: bool = bool(limits.get("drop_style_nits"))
 
     counters = stats if stats is not None else {}
     for k in (
@@ -1048,6 +1139,7 @@ def verify_and_filter_findings(
         "dropped_dismissed",
         "dropped_duplicate",
         "dropped_nit_cap",
+        "dropped_style_nit",
         "kept",
     ):
         counters.setdefault(k, 0)
@@ -1115,6 +1207,15 @@ def verify_and_filter_findings(
 
         start_line, end_line, side, final_patch = aligned
 
+        # A suggestion patch carrying a redaction placeholder must never be
+        # committed/published as-is: the model saw redacted prompt content and
+        # copied ``[REDACTED]`` into committable code. Drop the finding rather
+        # than strip/keep the patch (counted under dropped_low_confidence —
+        # the existing stats schema has no dedicated redacted-patch bucket).
+        if final_patch and "[REDACTED" in final_patch:
+            counters["dropped_low_confidence"] += 1
+            continue
+
         # When reviewing an incremental diff, validate the final anchor against the
         # full PR diff (`anchor_diff`) because GitHub interprets review comment
         # positions against the PR diff (not the incremental compare).
@@ -1140,8 +1241,14 @@ def verify_and_filter_findings(
                     counters["dropped_out_of_diff"] += 1
                     continue
 
-        if coerced.confidence < min_conf:
+        # Unknown confidence (0.0 sentinel from _coerce_finding, or a None if
+        # the model ever allows it) must fail the floor, never crash/pass.
+        conf_value = getattr(coerced, "confidence", None)
+        if conf_value is None or conf_value < min_conf:
             counters["dropped_low_confidence"] += 1
+            continue
+        if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
+            counters["dropped_style_nit"] += 1
             continue
 
         code_span = df.code_span(start_line, end_line, side)

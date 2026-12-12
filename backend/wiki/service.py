@@ -27,6 +27,7 @@ try:  # cwd=backend
     from memory import service as memory_service
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
@@ -44,6 +45,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
@@ -333,7 +335,7 @@ async def _synthesize_llm_overview(
     configured_model = os.environ.get("LLM_MODEL", "").strip()
     if not configured_model or (
         llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
@@ -370,7 +372,11 @@ async def _synthesize_llm_overview(
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
     try:
         async with client_cm as http:
-            resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}))
+            resp = await http.post(
+                llm_url,
+                headers=req_headers,
+                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
+            )
             text = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
             if (
                 llm_provider == "openrouter"
@@ -721,7 +727,7 @@ async def ask_wiki(
         configured_model = os.environ.get("LLM_MODEL", "").strip()
         if not configured_model or (
             llm_provider != "openrouter"
-            and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+            and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
         ):
             configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
@@ -764,7 +770,11 @@ async def ask_wiki(
         client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
         try:
             async with client_cm as http:
-                resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages}))
+                resp = await http.post(
+                    llm_url,
+                    headers=req_headers,
+                    json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
+                )
                 if resp.status_code == 200:
                     answer_text = _extract_choice_content(resp.json()).strip()
                     used_llm = bool(answer_text)

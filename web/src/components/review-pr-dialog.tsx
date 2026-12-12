@@ -1,7 +1,8 @@
 import { ArrowSquareOut, CircleNotch, GitBranch, GitPullRequest, Sparkle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, CodeChip, Dialog, Field, Input, Select, Switch, cn, relTime, useAction } from "@/components/ui";
+import { Badge, Button, CodeChip, Dialog, Field, Input, Select, Switch, cn, relTime, useAction, useToast } from "@/components/ui";
 import { isValidRepo, useApi, type RepoPull } from "@/lib/api";
+import { trackReviewRun } from "@/lib/review-tracker";
 
 export function ReviewPrDialog({
   open,
@@ -9,14 +10,18 @@ export function ReviewPrDialog({
   repos,
   defaultRepo,
   onDone,
+  onSettled,
 }: {
   open: boolean;
   onClose: () => void;
   repos: string[];
   defaultRepo?: string;
   onDone?: (repo: string, prNumber: number) => void;
+  /** Called once the queued review has finished (or failed), so the page can show its results. */
+  onSettled?: (repo: string, prNumber: number) => void;
 }) {
   const api = useApi();
+  const toast = useToast();
   const { busy, run } = useAction();
   const repoOptions = defaultRepo && !repos.includes(defaultRepo) ? [defaultRepo, ...repos] : repos;
   const [repo, setRepo] = useState(defaultRepo || repos[0] || "__custom__");
@@ -85,9 +90,13 @@ export function ReviewPrDialog({
     const out = await run(
       "review-pr",
       () => api.review(effectiveRepo, num, forceFull),
-      `Review queued for ${effectiveRepo}#${num}`,
+      `Review started for ${effectiveRepo}#${num}. You will be notified when it finishes.`,
     );
     if (out) {
+      if (out.run_id) {
+        const repoName = effectiveRepo;
+        trackReviewRun(api, out.run_id, `${repoName}#${num}`, toast, onSettled ? () => onSettled(repoName, num) : undefined, forceFull);
+      }
       onDone?.(effectiveRepo, num);
       onClose();
     }
@@ -162,7 +171,7 @@ export function ReviewPrDialog({
               </span>
               {loadingPulls ? (
                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <CircleNotch className="size-3 animate-spin text-primary" /> Loading…
+                  <CircleNotch className="size-3 animate-spin text-primary-ink" /> Loading…
                 </span>
               ) : (
                 <span className="font-mono text-[11px] text-muted-foreground">{pulls.length} open</span>
@@ -188,10 +197,10 @@ export function ReviewPrDialog({
                           active ? "bg-primary/10 text-foreground" : "hover:bg-accent/60",
                         )}
                       >
-                        <GitPullRequest className={cn("size-4 shrink-0", active ? "text-primary" : "text-muted-foreground")} />
+                        <GitPullRequest className={cn("size-4 shrink-0", active ? "text-primary-ink" : "text-muted-foreground")} />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-primary">#{p.number}</span>
+                            <span className="font-mono text-xs font-semibold text-primary-ink">#{p.number}</span>
                             <span className="truncate font-medium">{p.title}</span>
                           </span>
                           <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

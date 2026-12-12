@@ -12,7 +12,7 @@ pub const TEMPLATE_VERSION: u32 = 8;
 pub const MANAGED_MARKER: &str = "# pr-agent-control: ";
 /// Pinned so a compromised upstream branch cannot receive repository secrets.
 const PR_AGENT_ACTION: &str = "the-pr-agent/pr-agent@dec3e88c029c0a32957bd95aa694cb34d2b256e0";
-pub const DEFAULT_MODEL: &str = "openrouter/thinkingmachines/inkling-2-small:free";
+pub const DEFAULT_MODEL: &str = "openrouter/meta/muse-ember-1.1:free";
 const MAX_INSTRUCTIONS: usize = 2000;
 /// Cap for `.pr-agent/memory.md` injected in Actions Lite mode.
 const MAX_REPO_MEMORY_CHARS: usize = 6000;
@@ -45,7 +45,7 @@ impl Default for WorkflowOptions {
         Self {
             v: TEMPLATE_VERSION,
             model: DEFAULT_MODEL.to_string(),
-            fallback_models: vec!["openrouter/free".to_string()],
+            fallback_models: vec!["openrouter/thinkingmachines/inkling-2-small:free".to_string()],
             max_tokens: 200_000,
             reasoning_effort: "low".to_string(),
             auto_review: true,

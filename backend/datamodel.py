@@ -25,7 +25,7 @@ import hashlib
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Budgets / TTLs
@@ -162,6 +162,155 @@ def delivery_key(delivery_id: str) -> str | None:
 Severity = Literal["critical", "major", "minor", "nit"]
 Category = Literal["bug", "security", "perf", "maintainability", "style", "test", "docs"]
 FindingState = Literal["open", "resolved", "dismissed", "outdated"]
+
+# ---------------------------------------------------------------------------
+# Design review agent (frontend UI / theme / design add-on)
+# ---------------------------------------------------------------------------
+
+# Files that commonly carry visual/design decisions. The list is intentionally
+# broad; a DesignSettings can replace it with repo-specific globs.
+DEFAULT_DESIGN_GLOBS: tuple[str, ...] = (
+    "**/*.tsx",
+    "**/*.jsx",
+    "**/*.vue",
+    "**/*.svelte",
+    "**/*.astro",
+    "**/*.css",
+    "**/*.scss",
+    "**/*.sass",
+    "**/*.less",
+    "**/*.html",
+    "**/tailwind.config.*",
+    "**/theme.ts",
+    "**/theme.js",
+    "**/theme.json",
+    "**/theme.css",
+    "**/tokens.ts",
+    "**/tokens.js",
+    "**/tokens.json",
+    "**/*.svg",
+)
+
+DESIGN_VIEWPORTS: tuple[str, ...] = ("desktop", "mobile", "tablet")
+_ROUTE_RE = re.compile(r"^/[A-Za-z0-9/_\-.*?=&%#+~:@]*$")
+
+
+class DesignSettings(BaseModel):
+    """Settings for a design-focused agent (``agent_kind="design"``).
+
+    Design agents are an add-on to the normal code reviewer: they post a
+    separate sticky comment plus a non-blocking Check Run, never inline code
+    findings, and never change merge readiness.
+    """
+
+    enabled: bool = True
+    ui_globs: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_DESIGN_GLOBS),
+        max_length=40,
+        description="Globs treated as UI surface (in addition to common UI file suffixes)",
+    )
+    screenshots: bool = Field(
+        default=True, description="Capture preview screenshots in a sandbox and embed them in the PR comment")
+    sandbox: Literal["auto", "vercel", "box", "codesandbox", "none"] = Field(
+        default="auto", description="auto = follow runtime_mode; vercel/box = pin a sandbox provider for screenshot capture; codesandbox = text-only review (no capture path yet); none = force text-only review")
+    preview_url: str = Field(
+        default="http://localhost:5173", max_length=500,
+        description="Base URL of the running preview (dev server) inside the sandbox")
+    routes: list[str] = Field(default_factory=lambda: ["/"], max_length=12)
+    themes: Literal["light", "dark", "both"] = "both"
+    viewports: list[str] = Field(default_factory=lambda: ["desktop"], max_length=4)
+    install_command: str = Field(
+        default="", max_length=300, description="Optional install command, e.g. pnpm install --frozen-lockfile")
+    dev_command: str = Field(
+        default="", max_length=300, description="Optional dev/preview command, e.g. vite --host 0.0.0.0")
+    max_screenshots: int = Field(default=4, ge=1, le=12)
+    project_dir: str = Field(default="", max_length=200)
+    ready_selector: str = Field(default="", max_length=300)
+    analyze_images: bool = False
+    focus: str = Field(default="", max_length=1000, description="Extra design guidance for this repo")
+
+    @model_validator(mode="after")
+    def _valid_design_settings(self):
+        cleaned: list[str] = []
+        for route in self.routes:
+            value = str(route or "").strip()
+            if not value:
+                continue
+            if not value.startswith("/"):
+                value = "/" + value
+            if not _ROUTE_RE.fullmatch(value) or value.startswith("//") or len(value) > 250:
+                raise ValueError(f"invalid preview route: {route!r}")
+            if value not in cleaned:
+                cleaned.append(value)
+        self.routes = cleaned or ["/"]
+        allowed = set(DESIGN_VIEWPORTS)
+        self.viewports = list(dict.fromkeys(v for v in self.viewports if v in allowed)) or ["desktop"]
+        self.ui_globs = [g.strip() for g in self.ui_globs if str(g).strip()] or list(DEFAULT_DESIGN_GLOBS)
+        self.project_dir = self.project_dir.strip()
+        if self.project_dir and any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", ".."}
+            for part in self.project_dir.split("/")
+        ):
+            raise ValueError("project_dir must be a repository-relative directory")
+        return self
+
+
+# Agent kinds that are automatic, non-blocking add-ons next to the code reviewer.
+ADDON_AGENT_KINDS: tuple[str, ...] = ("design", "impeccable")
+
+# Pinned so the sandbox never executes whatever `latest` happens to be.
+IMPECCABLE_PACKAGE = "impeccable@4.13.1"
+IMPECCABLE_SCOPES: tuple[str, ...] = ("type", "layout")
+
+
+def is_addon_kind(kind: object) -> bool:
+    """True for design-family add-on agents (never code reviewers)."""
+    return str(kind or "code").lower() in ADDON_AGENT_KINDS
+
+
+class ImpeccableSettings(BaseModel):
+    """Settings for an Impeccable UI-quality agent (``agent_kind="impeccable"``).
+
+    The agent runs the deterministic `impeccable detect` scanner (no model, no
+    API key) over the UI files a PR touches, then posts one sticky comment and a
+    non-blocking Check Run. It never creates inline findings or affects merge
+    readiness.
+    """
+
+    enabled: bool = True
+    ui_globs: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_DESIGN_GLOBS),
+        max_length=40,
+        description="Globs treated as UI surface (in addition to common UI file suffixes)",
+    )
+    sandbox: Literal["auto", "vercel", "box", "codesandbox", "local", "none"] = Field(
+        default="auto",
+        description="auto = follow runtime_mode, falling back to a local npx scan; local = run npx on the backend host; codesandbox = CodeSandbox (scan falls back to local: no REST exec); none = skip")
+    scope: list[str] = Field(
+        default_factory=list, max_length=4,
+        description="Limit checks to design domains (e.g. type, layout). Empty = all")
+    design_system: bool = Field(default=True, description="Check against DESIGN.md when the repo has one")
+    max_files: int = Field(default=60, ge=1, le=200)
+    max_listed: int = Field(default=15, ge=1, le=50, description="Findings listed in the comment")
+    ignore_rules: list[str] = Field(default_factory=list, max_length=40, description="Rule ids to hide")
+    project_dir: str = Field(default="", max_length=200)
+
+    @model_validator(mode="after")
+    def _valid_impeccable_settings(self):
+        self.scope = list(dict.fromkeys(s.strip().lower() for s in self.scope if str(s).strip()))
+        if any(not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", s) for s in self.scope):
+            raise ValueError("scope entries must be lowercase domain names such as 'type' or 'layout'")
+        self.ignore_rules = list(dict.fromkeys(r.strip() for r in self.ignore_rules if str(r).strip()))
+        if any(not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", r) for r in self.ignore_rules):
+            raise ValueError("ignore_rules entries must be rule ids such as 'overused-font'")
+        self.ui_globs = [g.strip() for g in self.ui_globs if str(g).strip()] or list(DEFAULT_DESIGN_GLOBS)
+        self.project_dir = self.project_dir.strip()
+        if self.project_dir and any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", ".."}
+            for part in self.project_dir.split("/")
+        ):
+            raise ValueError("project_dir must be a repository-relative directory")
+        return self
 
 
 class Finding(BaseModel):
