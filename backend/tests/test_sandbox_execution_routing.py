@@ -253,6 +253,17 @@ def test_doctor_no_sandbox_config_no_problems():
     assert doctor._sandbox_problems() == []  # nosec B101
 
 
+def test_doctor_respects_codesandbox_helper_override(monkeypatch, tmp_path):
+    helper = tmp_path / "custom-helper.mjs"
+    monkeypatch.setenv("CSB_API_KEY", "csb-token")
+    monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
+    monkeypatch.setenv("HELIOS_CODESANDBOX_HELPER", str(helper))
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/usr/bin/node")
+    assert "codesandbox_helper_missing" in _doctor_ids()  # nosec B101
+    helper.touch()
+    assert _doctor_ids() == {}  # nosec B101
+
+
 # ---- vercel _build_command + exec honesty ----------------------------------
 
 AGENT = {"id": "reviewer", "name": "Reviewer"}
@@ -262,12 +273,20 @@ CTX = {"repo": "o/r", "pr_number": 7, "sha": "a" * 40}
 @pytest.fixture()
 def local_sandbox(tmp_path):
     git = tmp_path / "git"
-    git.write_text('#!/bin/sh\nif [ "$1" = clone ]; then mkdir work; fi\n')
+    git.write_bytes(
+        b'#!/bin/sh\n'
+        b'case "$1" in\n'
+        b'    clone) mkdir work ;;\n'
+        b'    fetch) : > fetched ;;\n'
+        b'    checkout) test -f fetched ;;\n'
+        b'esac\n'
+    )
     git.chmod(0o755)
 
     def run(command):
         return subprocess.run(
-            command, cwd=tmp_path, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            ["sh", "-c", 'export PATH="$PWD:$PATH"; exec "$@"', "sandbox", *command],
+            cwd=tmp_path,
             capture_output=True, text=True, timeout=5,
         )
 
@@ -328,8 +347,9 @@ def test_vercel_exec_checks_status(monkeypatch, fake_review, local_sandbox, exit
 
 # ---- box provider ----------------------------------------------------------
 
+@pytest.mark.parametrize("mode", ["ephemeral", "interactive"])
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_box_provider_checks_status(monkeypatch, fake_review, local_sandbox, exit_code):
+def test_box_provider_checks_status(monkeypatch, fake_review, local_sandbox, exit_code, mode):
     created = {}
     deleted = []
 
@@ -364,17 +384,17 @@ def test_box_provider_checks_status(monkeypatch, fake_review, local_sandbox, exi
     monkeypatch.setenv("UPSTASH_BOX_API_KEY", "box-key")
 
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "box")
-    _assert_ephemeral_result("upstash_box", exit_code, fake_review)
+    _assert_ephemeral_result("upstash_box", exit_code, fake_review, mode)
     assert created == {"api_key": "box-key", "runtime": "node", "ttl": 600}  # nosec B101
     assert deleted == [True]  # nosec B101
 
 
-def _assert_ephemeral_result(provider, exit_code, review_calls):
+def _assert_ephemeral_result(provider, exit_code, review_calls, mode="ephemeral"):
     # Printing far more than the limit must not SIGPIPE a successful command
     # or hide a failing one. Include stderr and a shell pipeline in the command.
     code = exit_code if isinstance(exit_code, int) else 0
     ctx = {**CTX, "test_command": f"echo test-output >&2; seq 1 1000000 | cat; exit {code}"}
-    agent = {**AGENT, "runtime_mode": "ephemeral"}
+    agent = {**AGENT, "runtime_mode": mode}
     router = SandboxRouter(None)
     result = asyncio.run(router.run_pr_agent(agent, ctx))
     assert result["provider"] == provider  # nosec B101

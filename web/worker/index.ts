@@ -158,7 +158,8 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     // Same fail-loud conversion as proxy(): a Cloudflare Access redirect from the
     // review backend must not surface to GitHub as a bare 3xx.
     if (upstream.status >= 300 && upstream.status < 400) {
-      return json({ detail: `review backend redirected (HTTP ${upstream.status}); check BACKEND_URL and the Cloudflare Access service token configured for the review backend` }, 502);
+      const urlSetting = backend.id === "backup" ? "BACKUP_BACKEND_URL" : "BACKEND_URL";
+      return json({ detail: `review backend redirected (HTTP ${upstream.status}); check ${urlSetting} and the Cloudflare Access service token configured for the review backend` }, 502);
     }
     return upstream;
   }

@@ -766,7 +766,7 @@ async def _handle_issue_comment_trigger(
             label=None,
             title=title,
             head_ref=head_ref,
-            test_command=_repo_test_command(repo),
+            test_command=await asyncio.to_thread(_repo_test_command, repo),
         )
         await _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, tasks)
         return {**res, "runs": run_ids}
@@ -1417,7 +1417,7 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> None:
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> bool:
     """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``.
 
     ``lease`` is a ``durable.Heartbeat`` already held for this run; it is released when the run ends or cannot start.
@@ -1432,7 +1432,7 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, "run queue is full; try again later")
-        return
+        return False
     try:
         if lease is not None:
             _RUN_EXECUTOR.submit(_run_with_lease, agent_cfg, pr, run_id, lease)
@@ -1445,15 +1445,18 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, f"could not be queued: {exc}")
+        return False
+    return True
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool:
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool | None:
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
     worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
     the fallback can never both execute it. Returns True only when the durable worker accepted the run (crash-safe);
-    False means it runs in this process and a restart loses it. Blocking (HTTP to the worker): never call this on the event loop.
+    False means the local queue accepted it, and None means neither queue accepted it.
+    Blocking (HTTP to the worker): never call this on the event loop.
     """
     lease = None
     if durable.enabled():
@@ -1462,8 +1465,7 @@ def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str)
             return True
         lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
-    _enqueue_local(agent_cfg, pr, run_id, lease)
-    return False
+    return False if _enqueue_local(agent_cfg, pr, run_id, lease) else None
 
 
 def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
@@ -2092,7 +2094,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
         base_sha=base_sha,
         body=pr_body,
         draft=pr_draft,
-        test_command=_repo_test_command(repo),
+        test_command=await asyncio.to_thread(_repo_test_command, repo),
     )
     run_ids: list[str] = []
     try:
@@ -4156,6 +4158,8 @@ async def trigger_manual_pr_review(
         pr_job = {"repo": repo, "pr_number": pr_num, "sha": sha, "action": "manual",
                   "force_full": bool(body.force_full), "test_command": test_command}
         accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+        if accepted is None:
+            raise HTTPException(status_code=503, detail="Run could not be queued. Try again later.")
         return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
     # Synchronous API path intentionally returns the structured review inline;
     # sandbox routing happens on the queued path above.

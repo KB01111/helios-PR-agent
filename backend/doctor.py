@@ -143,12 +143,21 @@ def _sandbox_problems() -> list[dict[str, str]]:
                     "CodeSandbox execution is enabled but Node.js was not found on the backend.",
                     "Install Node.js in the backend image (or set HELIOS_NODE_BIN to the node binary).",
                 ))
-            elif not (Path(__file__).parent / "sandboxes" / "node_modules" / "@codesandbox" / "sdk").exists():
-                out.append(_problem(
-                    "codesandbox_sdk_missing", "error",
-                    "CodeSandbox execution is enabled but the @codesandbox/sdk package is missing from the backend.",
-                    "Rebuild the backend image, or run npm ci in backend/sandboxes.",
-                ))
+            else:
+                helper_override = (os.getenv("HELIOS_CODESANDBOX_HELPER") or "").strip()
+                if helper_override:
+                    if not Path(helper_override).is_file():
+                        out.append(_problem(
+                            "codesandbox_helper_missing", "error",
+                            "The configured CodeSandbox helper file was not found.",
+                            "Set HELIOS_CODESANDBOX_HELPER to an existing helper file.",
+                        ))
+                elif not (Path(__file__).parent / "sandboxes" / "node_modules" / "@codesandbox" / "sdk").exists():
+                    out.append(_problem(
+                        "codesandbox_sdk_missing", "error",
+                        "CodeSandbox execution is enabled but the @codesandbox/sdk package is missing from the backend.",
+                        "Rebuild the backend image, or run npm ci in backend/sandboxes.",
+                    ))
     except Exception:
         return out
     return out

@@ -169,7 +169,8 @@ def _build_command(agent_config: dict, pr_context: dict) -> str:
     return (
         CAPTURE_OUTPUT
         + f"capture 5 git clone --depth 50 {shell_quote(clone_url)} work && "
-        f"cd work && capture 5 git checkout {shell_quote(sha)} && "
+        f"cd work && capture 20 git fetch --depth 1 origin {shell_quote(sha)} && "
+        "capture 5 git checkout --detach FETCH_HEAD && "
         f"capture 40 sh -c {shell_quote(test_segment)} && "
         f"echo {shell_quote(f'agent={agent_id} done')}"
     )

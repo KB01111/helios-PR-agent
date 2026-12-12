@@ -537,6 +537,25 @@ describe("handleApi role gate (remote JWKS stubbed)", () => {
     }
   });
 
+  it("points webhook redirect diagnostics to the selected backup URL", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 302 })));
+    try {
+      const request = new Request("https://dashboard.example/api/webhooks/github", {
+        method: "POST",
+        headers: { "X-Hub-Signature-256": `sha256=${"a".repeat(64)}` },
+        body: "{}",
+      });
+      const response = await handleApi(request, apiEnv({
+        OPERATIONS_BACKEND: "backup",
+        BACKUP_BACKEND_URL: "https://backup.example",
+      }));
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ detail: expect.stringContaining("check BACKUP_BACKEND_URL") });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("/me includes tenantId, role and selfServe", async () => {
     stubFetch();
     try {

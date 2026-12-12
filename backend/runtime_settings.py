@@ -163,23 +163,18 @@ def _clean_value(key: str, raw: str) -> str:
         if value not in {"auto", "vercel", "box", "codesandbox", "review_only"}:
             raise SettingsError("SANDBOX_DEFAULT_PROVIDER must be one of: auto, vercel, box, codesandbox, review_only")
     elif key == "CODESANDBOX_API_BASE":
+        error = "CODESANDBOX_API_BASE must use https://codesandbox.io or https://api.codesandbox.io"
         try:
             parsed = urlparse(value)
-            _hostname = parsed.hostname
-            _username = parsed.username
-            _password = parsed.password
-        except ValueError:
-            raise SettingsError("CODESANDBOX_API_BASE must be an https:// URL without credentials (http://localhost allowed for tests)")
-        is_localhost_http = parsed.scheme == "http" and _hostname in {"localhost", "127.0.0.1", "::1"}
+        except ValueError as exc:
+            raise SettingsError(error) from exc
         if (
-            (parsed.scheme != "https" and not is_localhost_http)
-            or not _hostname
-            or _username
-            or _password
+            parsed.scheme != "https"
+            or parsed.netloc.lower() not in {"codesandbox.io", "api.codesandbox.io"}
             or parsed.query
             or parsed.fragment
         ):
-            raise SettingsError("CODESANDBOX_API_BASE must be an https:// URL without credentials (http://localhost allowed for tests)")
+            raise SettingsError(error)
     return value
 
 
@@ -209,6 +204,12 @@ def _decode(doc: dict[str, Any]) -> tuple[dict[str, str], list[str], set[str]]:
     broken: set[str] = set()
     for key, item in (doc.get("values") or {}).items():
         if key not in ALL_KEYS or not isinstance(item, dict):
+            continue
+        if key == "CODESANDBOX_API_BASE":
+            try:
+                values[key] = _clean_value(key, str(item.get("v", "")))
+            except SettingsError:
+                errors.append(f"{key}: saved URL ignored because its origin is outside the CodeSandbox allowlist")
             continue
         try:
             if "enc" in item:

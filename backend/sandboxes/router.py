@@ -379,11 +379,10 @@ class SandboxRouter:
                     "pr_comment_posted": False,
                 }
 
-        # A successful ephemeral exec supplies evidence; the review provider
+        # A successful sandbox exec supplies evidence; the review provider
         # supplies the PR diff, findings and publication outcome.
         reviewed_after_exec = (
-            mode == "ephemeral"
-            and provider in ("upstash_box", "vercel_sandbox")
+            provider in ("upstash_box", "vercel_sandbox")
             and result.get("provider") == provider
             and result.get("status") == "completed"
         )
