@@ -356,6 +356,21 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
         return {"repo": repo, "pr_number": pr_number}
 
     monkeypatch.setattr(main, "_run_manual_review_for_pr", review)
+    # Queued reviews now dispatch via enqueue_dispatch/SandboxRouter (unified
+    # with durable delivery) instead of the in-process manual-review task.
+    dispatched = []
+
+    def fake_enqueue(cfg, pr_job, run_id):
+        dispatched.append((dict(cfg), dict(pr_job), run_id))
+        return False
+
+    monkeypatch.setattr(main, "enqueue_dispatch", fake_enqueue)
+
+    async def fake_head_meta(repo, pr_number, fallback_title):
+        return ("d" * 40, "feature", "")
+
+    monkeypatch.setattr(main, "_fetch_pr_head_meta", fake_head_meta)
+    monkeypatch.setattr(main, "_repo_test_command", lambda repo: "pytest -q")
     client = TestClient(main.app)
     operator = {"Authorization": "Bearer review-test-token"}
     admin = {"Authorization": "Bearer admin-test-token"}
@@ -367,7 +382,13 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
         "/repos/Owner/Allowed/pulls/3/review", headers=operator, json={"queued": True, "force_full": True}
     ).json()
     assert queued["status"] == "queued"
-    assert review_calls[-1][1:] == (3, True, queued["run_id"])
+    assert queued["durable"] is False  # nosec B101
+    assert len(review_calls) == 2  # sync calls only; queued no longer uses the manual-review task  # nosec B101
+    assert dispatched[-1][2] == queued["run_id"]  # nosec B101
+    assert dispatched[-1][1] == {  # nosec B101
+        "repo": "Owner/Allowed", "pr_number": 3, "sha": "d" * 40,
+        "action": "manual", "force_full": True, "test_command": "pytest -q",
+    }
 
 
 def test_lightweight_runtime_serves_health_without_accepting_review_work(monkeypatch):

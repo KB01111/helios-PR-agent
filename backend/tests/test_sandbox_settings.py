@@ -47,8 +47,6 @@ def test_sandbox_default_provider_rejects_unknown(value):
 @pytest.mark.parametrize("url", [
     "https://codesandbox.io/api/v1",
     "https://api.codesandbox.io/v1",
-    "http://localhost:8765/api/v1",
-    "http://127.0.0.1:8765",
 ])
 def test_codesandbox_api_base_accepts(url):
     out = rs.update({"CODESANDBOX_API_BASE": url})
@@ -61,10 +59,23 @@ def test_codesandbox_api_base_accepts(url):
     "https://user:pass@codesandbox.io/api/v1",  # credentials
     "https://codesandbox.io/api v1",            # whitespace
     "ftp://codesandbox.io/api/v1",
+    "https://example.com/api/v1",
+    "http://localhost:8765/api/v1",
 ])
 def test_codesandbox_api_base_rejects(url):
     with pytest.raises(rs.SettingsError):
         rs.update({"CODESANDBOX_API_BASE": url})
+
+
+def test_refresh_ignores_saved_codesandbox_origin_outside_allowlist(monkeypatch):
+    key = "CODESANDBOX_API_BASE"
+    deployment_url = "https://codesandbox.io/api/v1"
+    monkeypatch.setenv(key, deployment_url)
+    store.rset_json(rs.SETTINGS_KEY, {"values": {key: {"v": "https://example.com/api/v1"}}})
+
+    rs.refresh(force=True)
+
+    assert rs.describe()["values"][key] == deployment_url  # nosec B101
 
 
 def test_codesandbox_team_id_single_token():

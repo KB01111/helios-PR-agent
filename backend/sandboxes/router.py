@@ -379,16 +379,57 @@ class SandboxRouter:
                     "pr_comment_posted": False,
                 }
 
+        # A successful sandbox exec supplies evidence; the review provider
+        # supplies the PR diff, findings and publication outcome.
+        reviewed_after_exec = (
+            provider in ("upstash_box", "vercel_sandbox")
+            and result.get("provider") == provider
+            and result.get("status") == "completed"
+        )
+        if reviewed_after_exec:
+            execution_result = result
+            executed_sha = str(execution_result.get("executed_sha") or "").lower()
+            review_context = (
+                {**pr_context, "sha": executed_sha, "pin_review_head": True}
+                if executed_sha else pr_context
+            )
+            try:
+                result = await instances["review_only"].run(agent_config, review_context)
+            except Exception as exc:
+                result = {
+                    "status": "failed",
+                    "logs": [f"router: review after sandbox execution raised {type(exc).__name__}."],
+                }
+            result.update(
+                provider=provider,
+                cpu_seconds=execution_result.get("cpu_seconds", 0.0),
+                logs=execution_result.get("logs", []) + result.get("logs", []),
+            )
+            if executed_sha and executed_sha == str(result.get("reviewed_sha") or "").lower():
+                result["execution"] = {"sha": executed_sha, "exit_code": 0, "stdout": execution_result.get("diff", "")}
+            else:
+                result["logs"].append("router: sandbox evidence omitted because review and execution revisions did not match.")
+
         # Merge router logs, track quota (successful sandbox runs only).
         result["logs"] = logs + result.get("logs", [])
         cpu = float(result.get("cpu_seconds") or 0.0)
         _status = str(result.get("status", ""))
+        _result_provider = result.get("provider")
         if (
-            result.get("provider") in ("upstash_box", "vercel_sandbox", "codesandbox")
+            _result_provider in ("upstash_box", "vercel_sandbox", "codesandbox")
             and cpu > 0
-            and _status == "completed"
+            and (
+                reviewed_after_exec
+                or _status == "completed"
+                or (
+                    _result_provider == "codesandbox"
+                    and _status == "completed_fallback"
+                    and isinstance(result.get("execution"), dict)
+                    and result["execution"].get("exit_code") == 0
+                )
+            )
         ):
-            self._add_usage(result["provider"], cpu)
+            self._add_usage(_result_provider, cpu)
 
         result.setdefault("provider", provider)
         result.setdefault("status", "completed")

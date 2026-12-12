@@ -48,7 +48,7 @@ _REFRESH_TTL_S = 10.0
 # Non-secret: safe to show back to the desktop app.
 PLAIN_KEYS: frozenset[str] = frozenset(
     {"LLM_PROVIDER", "LLM_MODEL", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID", "GITHUB_APP_ID", "GITHUB_APP_SLUG",
-     "SANDBOX_DEFAULT_PROVIDER", "CODESANDBOX_TEAM_ID", "CODESANDBOX_API_BASE"}
+     "SANDBOX_DEFAULT_PROVIDER", "CODESANDBOX_TEAM_ID", "CODESANDBOX_API_BASE", "HELIOS_CODESANDBOX_EXEC"}
 )
 # Encrypted at rest, never returned (only whether they are set).
 SECRET_KEYS: frozenset[str] = frozenset(
@@ -156,28 +156,26 @@ def _clean_value(key: str, raw: str) -> str:
         raise SettingsError("GITHUB_APP_ID must be numeric")
     elif key == "GITHUB_APP_SLUG" and not _SLUG_RE.match(value):
         raise SettingsError("GITHUB_APP_SLUG is not a valid App slug")
+    elif key == "HELIOS_CODESANDBOX_EXEC":
+        if value not in {"0", "1"}:
+            raise SettingsError("HELIOS_CODESANDBOX_EXEC must be 0 or 1")
     elif key == "SANDBOX_DEFAULT_PROVIDER":
         value = value.lower()
         if value not in {"auto", "vercel", "box", "codesandbox", "review_only"}:
             raise SettingsError("SANDBOX_DEFAULT_PROVIDER must be one of: auto, vercel, box, codesandbox, review_only")
     elif key == "CODESANDBOX_API_BASE":
+        error = "CODESANDBOX_API_BASE must use https://codesandbox.io or https://api.codesandbox.io"
         try:
             parsed = urlparse(value)
-            _hostname = parsed.hostname
-            _username = parsed.username
-            _password = parsed.password
-        except ValueError:
-            raise SettingsError("CODESANDBOX_API_BASE must be an https:// URL without credentials (http://localhost allowed for tests)")
-        is_localhost_http = parsed.scheme == "http" and _hostname in {"localhost", "127.0.0.1", "::1"}
+        except ValueError as exc:
+            raise SettingsError(error) from exc
         if (
-            (parsed.scheme != "https" and not is_localhost_http)
-            or not _hostname
-            or _username
-            or _password
+            parsed.scheme != "https"
+            or parsed.netloc.lower() not in {"codesandbox.io", "api.codesandbox.io"}
             or parsed.query
             or parsed.fragment
         ):
-            raise SettingsError("CODESANDBOX_API_BASE must be an https:// URL without credentials (http://localhost allowed for tests)")
+            raise SettingsError(error)
     return value
 
 
@@ -207,6 +205,12 @@ def _decode(doc: dict[str, Any]) -> tuple[dict[str, str], list[str], set[str]]:
     broken: set[str] = set()
     for key, item in (doc.get("values") or {}).items():
         if key not in ALL_KEYS or not isinstance(item, dict):
+            continue
+        if key == "CODESANDBOX_API_BASE":
+            try:
+                values[key] = _clean_value(key, str(item.get("v", "")))
+            except SettingsError:
+                errors.append(f"{key}: saved URL ignored because its origin is outside the CodeSandbox allowlist")
             continue
         try:
             if "enc" in item:

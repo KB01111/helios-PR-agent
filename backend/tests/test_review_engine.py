@@ -303,6 +303,26 @@ def test_fetch_incremental_diff_compare_and_fallbacks():
         asyncio.run(fetch_incremental_diff(client4, "o/r", 7, "base000", "bbb2222", None, "tok"))
 
 
+@pytest.mark.parametrize("compare_status", [200, 406])
+def test_pinned_review_uses_commit_comparison_for_full_diff(compare_status):
+    base, head, last = "b" * 40, "a" * 40, "c" * 40
+    diff = _file_diff("src/app.py", 3)
+
+    def handle(method, url, headers, params, body):
+        if url.endswith(f"/compare/{last}...{head}"):
+            return _FakeResp(404)
+        assert url.endswith(f"/compare/{base}...{head}")  # nosec B101
+        return _FakeResp(compare_status, text=diff)
+
+    client = _MockGitHubClient(handle)
+    if compare_status == 406:
+        with pytest.raises(DiffFetchError, match="pinned diff fetch failed"):
+            asyncio.run(fetch_incremental_diff(client, "o/r", 7, base, head, last, "tok", pin_head=True))
+    else:
+        result = asyncio.run(fetch_incremental_diff(client, "o/r", 7, base, head, last, "tok", pin_head=True))
+        assert result.diff == diff and not result.is_incremental  # nosec B101
+
+
 def test_budget_diff_by_risk_prioritizes_security_and_source_over_tests_docs_and_drops_lockfiles():
     diff = (
         _file_diff("package-lock.json", 120)

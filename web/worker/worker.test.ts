@@ -461,7 +461,7 @@ describe("handleApi role gate (remote JWKS stubbed)", () => {
     return { backendCalls, f };
   }
 
-  const apiEnv = (over: Partial<AuthEnv> = {}) =>
+  const apiEnv = (over: Partial<Env> = {}) =>
     ({
       CLERK_PUBLISHABLE_KEY: PK,
       ALLOWED_ORG_IDS: "org_1",
@@ -510,6 +510,47 @@ describe("handleApi role gate (remote JWKS stubbed)", () => {
       const res = await handleApi(apiReq(tok, "/github-app/auto-setup", "POST"), apiEnv());
       expect(res.status).toBe(403);
       expect(backendCalls).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("backend 302 (e.g. Cloudflare Access redirect) -> 502 JSON detail, not a bare 302", async () => {
+    const f = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes("/.well-known/jwks.json")) {
+        return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(null, { status: 302, headers: { Location: "https://b.dev/cdn-cgi/access/login" } });
+    });
+    vi.stubGlobal("fetch", f);
+    try {
+      const tok = await tokenWithKid({ sub: "user_m", o: { id: "org_1", rol: "org:member" } });
+      const res = await handleApi(apiReq(tok, "/agents"), apiEnv());
+      expect(res.status).toBe(502);
+      expect(res.headers.get("Location")).toBeNull();
+      const body = (await res.json()) as { detail: string };
+      expect(body.detail).toMatch(/backend redirected \(HTTP 302\)/);
+      expect(body.detail).toMatch(/Cloudflare Access service token/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("points webhook redirect diagnostics to the selected backup URL", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 302 })));
+    try {
+      const request = new Request("https://dashboard.example/api/webhooks/github", {
+        method: "POST",
+        headers: { "X-Hub-Signature-256": `sha256=${"a".repeat(64)}` },
+        body: "{}",
+      });
+      const response = await handleApi(request, apiEnv({
+        OPERATIONS_BACKEND: "backup",
+        BACKUP_BACKEND_URL: "https://backup.example",
+      }));
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ detail: expect.stringContaining("check BACKUP_BACKEND_URL") });
     } finally {
       vi.unstubAllGlobals();
     }

@@ -121,6 +121,12 @@ async function proxy(request: Request, env: Env, path: string, identity: ProxyId
       : `${secretName} is not set on the dashboard Worker (npx wrangler secret put ${secretName})`;
     return json({ detail }, 502);
   }
+  // With redirect:"manual", a 3xx (e.g. a Cloudflare Access login redirect from a
+  // missing/wrong service token) would otherwise reach the browser as a bare,
+  // bodyless redirect to an Access page. Surface it as a 502 with guidance instead.
+  if (upstream.status >= 300 && upstream.status < 400) {
+    return json({ detail: `${backend.label.toLowerCase()} backend redirected (HTTP ${upstream.status}); check the backend URL and Cloudflare Access service token configured for the ${backend.label.toLowerCase()} backend` }, 502);
+  }
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
@@ -146,9 +152,16 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     }
     headers.set("Content-Length", String(body.byteLength));
     // The Dokploy backend verifies the HMAC over the original request body.
-    return fetch(`${backend.url}/webhooks/github`, {
+    const upstream = await fetch(`${backend.url}/webhooks/github`, {
       method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(15000),
     });
+    // Same fail-loud conversion as proxy(): a Cloudflare Access redirect from the
+    // review backend must not surface to GitHub as a bare 3xx.
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const urlSetting = backend.id === "backup" ? "BACKUP_BACKEND_URL" : "BACKEND_URL";
+      return json({ detail: `review backend redirected (HTTP ${upstream.status}); check ${urlSetting} and the Cloudflare Access service token configured for the review backend` }, 502);
+    }
+    return upstream;
   }
 
   // Public: lets the SPA boot without the key baked into the build.

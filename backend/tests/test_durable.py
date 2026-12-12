@@ -370,27 +370,50 @@ def test_reaper_still_fails_a_worker_owned_run_past_the_workers_own_deadline(env
     assert store.rget_json(f"run:{RUN}")["status"] == "failed"
 
 
-def test_ui_review_is_delivered_through_the_worker_and_replays_with_its_run_id(env, monkeypatch):
-    """A UI-triggered review must survive a restart like a webhook run, and never route to a billed sandbox."""
+@pytest.mark.parametrize("worker_accepts", [True, False])
+def test_ui_review_is_delivered_through_the_worker_and_replays_with_its_run_id(env, monkeypatch, worker_accepts):
+    """A UI-triggered review must survive a restart like a webhook run.
+
+    The queued path honours the agent's runtime_mode now (no forced
+    review_only): with no stored agent the default cfg stays review-only
+    unless a stored agent says ephemeral (covered in
+    test_sandbox_execution_routing.py).
+    """
     monkeypatch.setenv("BACKEND_API_TOKEN", "admin-tok")
     monkeypatch.setattr(main.runtime_settings, "refresh", lambda: None)
     submitted = []
-    monkeypatch.setattr(durable, "submit", lambda run_id: submitted.append(run_id) or True)
+    monkeypatch.setattr(durable, "submit", lambda run_id: submitted.append(run_id) or worker_accepts)
+    if not worker_accepts:
+        monkeypatch.setattr(main, "_pending_runs", main._MAX_PENDING_RUNS)
     local = []
     monkeypatch.setattr(main, "_run_manual_review_for_pr", lambda *a, **k: local.append(a))
 
-    out = env["client"].post(
+    async def fake_head_meta(repo, pr_number, fallback_title):
+        return ("b" * 40, "feature", "Title")
+
+    monkeypatch.setattr(main, "_fetch_pr_head_meta", fake_head_meta)
+    monkeypatch.setattr(main, "_repo_test_command", lambda repo: "pytest -q")
+
+    response = env["client"].post(
         "/repos/Owner/Repo/pulls/9/review",
         headers={"Authorization": "Bearer admin-tok"},
         json={"queued": True, "force_full": True},
-    ).json()
+    )
+    out = response.json()
+
+    if not worker_accepts:
+        assert response.status_code == 503  # nosec B101
+        assert len(submitted) == 1  # nosec B101
+        assert store.rget_json(f"run:{submitted[0]}")["status"] == "failed"  # nosec B101
+        return
 
     assert out["status"] == "queued" and out["durable"] is True
     assert submitted == [out["run_id"]]
     assert local == []  # not left to an in-process background task that a restart would lose
     agent_cfg, pr = durable.load(out["run_id"])
-    assert agent_cfg["runtime_mode"] == "review_only"
-    assert pr == {"repo": "Owner/Repo", "pr_number": 9, "sha": "", "action": "manual", "force_full": True}
+    assert agent_cfg.get("runtime_mode", "review_only") == "review_only"  # nosec B101
+    assert pr == {"repo": "Owner/Repo", "pr_number": 9, "sha": "b" * 40,  # nosec B101
+                  "action": "manual", "force_full": True, "test_command": "pytest -q"}
     assert store.rget_json(f"run:{out['run_id']}")["status"] == "queued"
 
 

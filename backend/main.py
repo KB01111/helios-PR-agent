@@ -356,6 +356,32 @@ class PRContext(BaseModel):
     body: str = ""
     draft: bool = False
     force_full: bool = False
+    test_command: str = ""
+
+
+def _repo_test_command(repo: str) -> str:
+    """First test command from the server-side repo profile, or ``""``.
+
+    Server-derived only (never webhook input): sandbox providers interpolate
+    this into a shell command, so a profile entry containing newlines/control
+    characters, or longer than 500 chars, is rejected wholesale. Never raises.
+    """
+    result = ""
+    try:
+        profile = memory_mod.get_repo_profile(repo)
+        if isinstance(profile, dict):
+            commands = profile.get("test_commands")
+            if isinstance(commands, (list, tuple)):
+                for entry in commands:
+                    value = str(entry or "").strip()
+                    if not value:
+                        continue
+                    if len(value) <= 500 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                        result = value
+                    break
+    except Exception:
+        result = ""
+    return result
 
 
 class ApproveBody(BaseModel):
@@ -739,6 +765,7 @@ async def _handle_issue_comment_trigger(
             label=None,
             title=title,
             head_ref=head_ref,
+            test_command=await asyncio.to_thread(_repo_test_command, repo),
         )
         await _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, tasks)
         return {**res, "runs": run_ids}
@@ -1088,7 +1115,12 @@ async def _run_manual_review_for_pr(
     agent_cfg: dict[str, Any] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run the structured review engine + readiness recompute inline and persist a run record."""
+    """Run the structured review engine + readiness recompute inline and persist a run record.
+
+    This synchronous API path intentionally returns the structured review
+    inline; sandbox routing (``dispatch_run``/``SandboxRouter``) happens on
+    the queued path in ``trigger_manual_pr_review``.
+    """
     cfg = _agent_v2(agent_cfg) if isinstance(agent_cfg, dict) else (await _find_repo_agent(repo) or _agent_v2({
         "id": "manual",
         "name": "PR Agent",
@@ -1384,7 +1416,7 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> None:
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> bool:
     """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``.
 
     ``lease`` is a ``durable.Heartbeat`` already held for this run; it is released when the run ends or cannot start.
@@ -1399,7 +1431,7 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, "run queue is full; try again later")
-        return
+        return False
     try:
         if lease is not None:
             _RUN_EXECUTOR.submit(_run_with_lease, agent_cfg, pr, run_id, lease)
@@ -1412,15 +1444,18 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, l
         if lease is not None:
             lease.stop()
         _fail_run(run_id, f"could not be queued: {exc}")
+        return False
+    return True
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool:
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool | None:
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
     worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
     the fallback can never both execute it. Returns True only when the durable worker accepted the run (crash-safe);
-    False means it runs in this process and a restart loses it. Blocking (HTTP to the worker): never call this on the event loop.
+    False means the local queue accepted it, and None means neither queue accepted it.
+    Blocking (HTTP to the worker): never call this on the event loop.
     """
     lease = None
     if durable.enabled():
@@ -1429,8 +1464,7 @@ def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str)
             return True
         lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
-    _enqueue_local(agent_cfg, pr, run_id, lease)
-    return False
+    return False if _enqueue_local(agent_cfg, pr, run_id, lease) else None
 
 
 def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
@@ -1487,6 +1521,9 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
     log.info("dispatch run=%s agent=%s repo=%s pr=%s", run_id, agent_cfg.get("id"), pr.get("repo"), pr.get("pr_number"))
     # The review engine checkpoints paid LLM output per run, so a durable replay of this run resumes cheaply.
     pr = {**pr, "run_id": run_id}
+    if not pr.get("test_command") and pr.get("repo"):
+        # Safety net for durable/manual jobs staged before test_command existed.
+        pr["test_command"] = _repo_test_command(str(pr["repo"]))
     runtime_settings.refresh()  # pick up provider/model/keys saved from the desktop app
     try:
         started = store.rget_json(f"run:{run_id}")
@@ -1547,6 +1584,9 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             "finished_at": _now_iso(),
             "logs": [str(item) for item in current_logs + result_logs],
         }
+        sha = result.get("reviewed_sha") or pr.get("sha") or current.get("sha") or result.get("last_reviewed_sha")
+        if sha:
+            patch["sha"] = str(sha)
         if isinstance(result.get("walkthrough"), dict):
             patch["walkthrough"] = result["walkthrough"]
         if isinstance(result.get("readiness"), dict):
@@ -1559,6 +1599,8 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["screenshots"] = result["screenshots"]
         if isinstance(result.get("design_coverage"), dict):
             patch["design_coverage"] = result["design_coverage"]
+        if isinstance(result.get("execution"), dict):
+            patch["execution"] = result["execution"]
         if result.get("design_comment_url"):
             patch["design_comment_url"] = result["design_comment_url"]
         if result.get("sandbox_provider"):
@@ -2054,6 +2096,7 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
         base_sha=base_sha,
         body=pr_body,
         draft=pr_draft,
+        test_command=await asyncio.to_thread(_repo_test_command, repo),
     )
     run_ids: list[str] = []
     try:
@@ -2411,9 +2454,13 @@ def config_status(request: Request) -> dict[str, Any]:
         },
         "codesandbox": {
             "configured": _configured(
-                os.getenv("CODESANDBOX_API_TOKEN", "") or os.getenv("CODESANDBOX_TOKEN", ""), min_len=8
+                os.getenv("CODESANDBOX_API_TOKEN", "")
+                or os.getenv("CODESANDBOX_TOKEN", "")
+                or os.getenv("CSB_API_KEY", ""),
+                min_len=8,
             ),
             "team_set": _configured(os.getenv("CODESANDBOX_TEAM_ID", "")),
+            "exec_enabled": (os.getenv("HELIOS_CODESANDBOX_EXEC", "").strip() == "1"),
         },
         "sandbox_default_provider": (os.getenv("SANDBOX_DEFAULT_PROVIDER", "") or "auto").strip().lower(),
         "openrouter": {
@@ -4091,28 +4138,35 @@ async def trigger_manual_pr_review(
     ):
         _cfg = _agent_v2({"id": "manual", "name": "PR Agent", "tenant_id": _ctx.tenant_id, "runtime_mode": "review_only"})
     if body.queued:
+        # Queued path: dispatch through enqueue_dispatch/SandboxRouter so the
+        # agent's runtime_mode is honoured (ephemeral agents reach a billed
+        # sandbox, with head sha + server-derived test_command). A
+        # tenant-restricted manual default cfg is already review_only.
+        # enqueue_dispatch itself falls back to in-process execution when the
+        # durable worker is unavailable, matching webhook runs.
         run_id = _new_id("rev-")
+        cfg = dict(_cfg or _agent_v2({"id": "manual", "name": "PR Agent"}))
+        try:
+            sha, _head_ref, _title = await _fetch_pr_head_meta(repo, pr_num, "")
+        except Exception:
+            sha = ""
+        test_command = await asyncio.to_thread(_repo_test_command, repo)
         record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
+            "sha": sha,
             "tenant_id": "default" if _ctx.legacy else _ctx.tenant_id,
+            "agent_id": cfg.get("id") or "manual",
             "status": "queued", "created_at": _now_iso(), "logs": [],
         }
-        if durable.enabled():
-            # Same crash-safe delivery as webhook runs: a restart or deploy mid-review resumes instead of
-            # leaving the run queued until the reaper fails it.
-            cfg = dict(_cfg or _agent_v2({"id": "manual", "name": "PR Agent"}))
-            cfg["runtime_mode"] = "review_only"  # a UI review is never routed to a billed sandbox
-            record["agent_id"] = cfg.get("id") or "manual"
-            await store.arset_json(f"run:{run_id}", record)
-            pr_job = {"repo": repo, "pr_number": pr_num, "sha": "", "action": "manual", "force_full": bool(body.force_full)}
-            accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
-            return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
         await store.arset_json(f"run:{run_id}", record)
-        _review_kwargs: dict[str, Any] = {"force_full": body.force_full, "run_id": run_id}
-        if _cfg is not None:
-            _review_kwargs["agent_cfg"] = _cfg
-        tasks.add_task(_run_manual_review_for_pr, repo, pr_num, **_review_kwargs)
-        return {"run_id": run_id, "status": "queued"}
+        pr_job = {"repo": repo, "pr_number": pr_num, "sha": sha, "action": "manual",
+                  "force_full": bool(body.force_full), "test_command": test_command}
+        accepted = await asyncio.to_thread(enqueue_dispatch, cfg, pr_job, run_id)
+        if accepted is None:
+            raise HTTPException(status_code=503, detail="Run could not be queued. Try again later.")
+        return {"run_id": run_id, "status": "queued", "durable": bool(accepted)}
+    # Synchronous API path intentionally returns the structured review inline;
+    # sandbox routing happens on the queued path above.
     _sync_kwargs: dict[str, Any] = {"force_full": body.force_full}
     if _cfg is not None:
         _sync_kwargs["agent_cfg"] = _cfg

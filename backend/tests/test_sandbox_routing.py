@@ -71,7 +71,7 @@ def test_codesandbox_preference_wins_for_ephemeral(monkeypatch, providers):
 def test_unset_preference_preserves_vercel_path(providers):
     router = SandboxRouter(None)
     result = asyncio.run(router.run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["vercel_sandbox"]
+    assert providers == ["vercel_sandbox", "review_only"]
     assert result["provider"] == "vercel_sandbox"
 
 
@@ -88,20 +88,20 @@ def test_auto_prefers_vercel_when_both_configured(monkeypatch, providers):
     monkeypatch.setenv("VERCEL_TOKEN", "vercel-token")
     monkeypatch.setenv("CODESANDBOX_API_TOKEN", "csb-token")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["vercel_sandbox"]
+    assert providers == ["vercel_sandbox", "review_only"]
     assert result["provider"] == "vercel_sandbox"
 
 
 def test_auto_preference_preserves_vercel_path(monkeypatch, providers):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "auto")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["vercel_sandbox"]
+    assert providers == ["vercel_sandbox", "review_only"]
 
 
 def test_box_preference_is_primary_for_ephemeral(monkeypatch, providers):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "box")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["upstash_box"]
+    assert providers == ["upstash_box", "review_only"]
 
 
 def test_quota_full_preferred_falls_through_chain(monkeypatch, providers):
@@ -109,7 +109,7 @@ def test_quota_full_preferred_falls_through_chain(monkeypatch, providers):
     router = SandboxRouter(None)
     router._add_usage("codesandbox", router.failover_cutoff)
     result = asyncio.run(router.run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert providers == ["vercel_sandbox"]
+    assert providers == ["vercel_sandbox", "review_only"]
     assert result["provider"] == "vercel_sandbox"
 
 
@@ -132,7 +132,8 @@ def test_review_only_mode_unaffected_by_preference(monkeypatch, providers):
 def test_interactive_mode_unaffected_by_preference(monkeypatch, providers):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "codesandbox")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "interactive"}, CTX))
-    assert providers == ["upstash_box"]
+    assert providers == ["upstash_box", "review_only"]  # nosec B101
+    assert result["provider"] == "upstash_box"  # nosec B101
 
 
 def test_review_only_preference_honored_for_ephemeral(monkeypatch, providers):

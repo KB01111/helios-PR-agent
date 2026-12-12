@@ -464,7 +464,9 @@ class ReviewOnlyProvider:
     provider_name = "review_only"
 
     async def run(self, agent_config: dict, pr_context: dict) -> dict:
-        if (
+        # Evidence-bearing reviews need the structured engine's pinned diff
+        # and its verified publication guard.
+        if not pr_context.get("pin_review_head") and (
             agent_config.get("legacy_single_pass") is True
             or os.environ.get("REVIEW_ENGINE_MODE", "").strip().lower() == "legacy"
         ):
