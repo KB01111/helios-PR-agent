@@ -46,6 +46,7 @@ def _install_fake_httpx(
     llm_responses: list[_Resp] | None = None,
     pr_title: str = "Harden auth verification",
     pr_diff: str = SAMPLE_DIFF,
+    permission: str = "read",
 ):
     queue = list(llm_responses or [_Resp(200, data={"choices": [{"message": {"content": "It guards empty tokens safely."}}]})])
 
@@ -61,6 +62,8 @@ def _install_fake_httpx(
 
         async def get(self, url, headers=None, params=None):
             calls.append({"method": "GET", "url": url, "headers": headers or {}})
+            if url.endswith("/permission"):
+                return _Resp(200, data={"permission": permission})
             accept = (headers or {}).get("Accept", "")
             if accept == "application/vnd.github.diff":
                 return _Resp(200, text=pr_diff)
@@ -705,12 +708,12 @@ def test_fix_unmatched_fingerprint_is_rejected(monkeypatch):
     assert invoked == []
 
 
-def test_fix_push_requires_write_permission(monkeypatch):
+@pytest.mark.parametrize("mode", ["push", "stacked"])
+def test_fix_branch_write_ignores_cached_allow(monkeypatch, mode):
     calls: list[dict] = []
     _install_fake_httpx(monkeypatch, calls)
 
-    async def deny_write(*args, **kwargs):
-        return False
+    store.rset(chat.events._perm_cache_key(REPO, "readonly"), "1")
 
     captured: dict = {}
 
@@ -724,7 +727,6 @@ def test_fix_push_requires_write_permission(monkeypatch):
             "diff": "",
         }
 
-    monkeypatch.setattr(chat.events, "_actor_has_write_permission", deny_write)
     monkeypatch.setattr(chat.autofix_service, "run_pr_fix", fake_run)
     asyncio.run(
         chat.handle_pr_mention(
@@ -733,10 +735,11 @@ def test_fix_push_requires_write_permission(monkeypatch):
             body="@pr-agent fix all-critical",
             author="readonly",
             association="COLLABORATOR",
-            autofix_mode="push",
+            autofix_mode=mode,
         )
     )
     assert captured["mode"] == "preview"
+    assert any(call["url"].endswith("/readonly/permission") for call in calls)
 
 
 def test_fix_fingerprint_forwards_trailing_guidance(monkeypatch):

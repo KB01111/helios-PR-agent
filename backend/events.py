@@ -658,9 +658,8 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
 
 _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _GITHUB_API = "https://api.github.com"
-# Every `/review` and `@pr-agent` comment checks the commenter's permission.
-# Cache the answer briefly; a "no" expires faster so a new collaborator is not
-# locked out for long, and lookup failures are never cached.
+# Cache permission briefly for thread resolution. Branch writes bypass the
+# cache. A denial expires sooner, and lookup failures are never cached.
 _PERM_ALLOW_TTL_S = 300
 _PERM_DENY_TTL_S = 60
 
@@ -669,7 +668,7 @@ def _perm_cache_key(repo: str, actor: str) -> str:
     return f"ghperm:{repo.lower()}:{actor.lower()}"
 
 
-async def _actor_has_write_permission(repo: str, actor: str) -> bool:
+async def _actor_has_write_permission(repo: str, actor: str, *, fresh: bool = False) -> bool:
     """Verify ``actor`` holds write/maintain/admin permission on ``repo`` via GitHub API.
 
     Fails closed when no GitHub token is configured, the actor is empty/bot,
@@ -685,12 +684,13 @@ async def _actor_has_write_permission(repo: str, actor: str) -> bool:
     if not token:
         return False
     cache_key = _perm_cache_key(repo, clean_actor)
-    try:
-        cached = await store.arget(cache_key)
-    except Exception:
-        cached = None
-    if cached in ("1", "0"):
-        return cached == "1"
+    if not fresh:
+        try:
+            cached = await store.arget(cache_key)
+        except Exception:
+            cached = None
+        if cached in ("1", "0"):
+            return cached == "1"
     try:
         url = f"{_GITHUB_API}/repos/{repo}/collaborators/{urllib.parse.quote(clean_actor, safe='')}/permission"
         async with gh_http.client(timeout=10.0) as client:
@@ -958,6 +958,10 @@ async def _push(ctx: EventContext) -> dict[str, Any]:
     if invalidated:
         # Config is read from the base branch only; drop the cache so the next
         # review picks up the new rules.
-        await asyncio.to_thread(store.rdelete, dm.repo_config_key(ctx.repo))
-        await asyncio.to_thread(store.rdelete, dm.repo_config_absent_key(ctx.repo, default))
+        await asyncio.to_thread(
+            store.rdelete,
+            dm.repo_config_key(ctx.repo),
+            dm.repo_config_absent_key(ctx.repo, default),
+            dm.repo_config_probe_key(ctx.repo, default),
+        )
     return {"config_invalidated": invalidated}

@@ -9,9 +9,11 @@ and transparently falls back to a clean pure-Python YAML subset parser.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
+import uuid
 from typing import Any, Literal
 
 
@@ -762,11 +764,20 @@ async def load_repo_config_with_source(
 
     cache_key = dm.repo_config_key(repo)
     absent_key = dm.repo_config_absent_key(repo, base_ref)
+    probe_key = dm.repo_config_probe_key(repo, base_ref)
+    generation = None
     try:
         if use_absent_cache and store.rget(absent_key):
             return RepoConfig(), "default"
+        generation = await store.arget(probe_key)
+        if generation is None:
+            candidate = uuid.uuid4().hex
+            if await store.arset(probe_key, candidate, ex=REPO_CONFIG_ABSENT_TTL_S, nx=True):
+                generation = candidate
+            else:
+                generation = await store.arget(probe_key)
     except Exception as exc:
-        log.debug("review.config: absent-marker lookup failed for %s (%s)", repo, type(exc).__name__)
+        log.debug("review.config: absent-cache lookup failed for %s (%s)", repo, type(exc).__name__)
     cached = store.rget_json(cache_key)
     cached_dict = cached if isinstance(cached, dict) else {}
     all_absent = True
@@ -797,6 +808,12 @@ async def load_repo_config_with_source(
             except Exception as exc:
                 log.warning("review.config: failed fetching %s for %s (%s)", filename, repo, type(exc).__name__)
                 return RepoConfig(), "default"
+
+            if resp.status_code in (200, 304):
+                try:
+                    await asyncio.to_thread(store.rdelete, absent_key, probe_key)
+                except Exception as exc:
+                    log.debug("review.config: could not clear absent cache for %s (%s)", repo, type(exc).__name__)
 
             if resp.status_code == 304 and isinstance(cached_dict.get("config"), dict):
                 try:
@@ -857,9 +874,14 @@ async def load_repo_config_with_source(
         if own and hasattr(client, "aclose"):
             await client.aclose()
 
-    if all_absent:
+    if all_absent and generation is not None:
         try:
-            store.rset(absent_key, "1", ex=REPO_CONFIG_ABSENT_TTL_S)
+            # Invalidation removes the generation and marker atomically.
+            # A probe that started before it cannot restore stale absence.
+            await asyncio.to_thread(
+                store.rcommit_if_lock_held, probe_key, generation,
+                [(absent_key, "1", REPO_CONFIG_ABSENT_TTL_S)],
+            )
         except Exception as exc:
             log.debug("review.config: could not cache absent config for %s (%s)", repo, type(exc).__name__)
     return RepoConfig(), "default"

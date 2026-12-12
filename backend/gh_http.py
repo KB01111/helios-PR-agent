@@ -342,6 +342,14 @@ class GitHubTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+class _GitHubClient(_REAL_ASYNC_CLIENT):
+    def _transport_for_url(self, url: httpx.URL) -> httpx.AsyncBaseTransport:
+        # HTTPX selects and owns the transport, including proxy mounts and
+        # NO_PROXY exceptions. Wrap only the request dispatch to GitHub.
+        transport = super()._transport_for_url(url)
+        return GitHubTransport(transport) if url.host == GITHUB_API_HOST else transport
+
+
 def client(**kwargs: Any) -> httpx.AsyncClient:
     """``httpx.AsyncClient`` whose GitHub requests are rate-limit aware.
 
@@ -351,8 +359,7 @@ def client(**kwargs: Any) -> httpx.AsyncClient:
     factory = httpx.AsyncClient
     if factory is not _REAL_ASYNC_CLIENT:
         return factory(**kwargs)
-    inner = kwargs.pop("transport", None)
-    return factory(transport=GitHubTransport(inner), **kwargs)
+    return _GitHubClient(**kwargs)
 
 
 # ---------------------------------------------------------------------------

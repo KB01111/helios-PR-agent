@@ -804,8 +804,8 @@ _READINESS_FAIL_TTL_S = 6 * 3600
 _DIRTY_SWEEP_BATCH = _env_int("READINESS_SWEEP_BATCH", 10, minimum=1)
 
 
-def _readiness_fail_key(repo: str, pr_number: int) -> str:
-    return f"readinessfail:{repo.lower()}:{int(pr_number)}"
+def _readiness_fail_key(repo: str, pr_number: int, dirty_token: str) -> str:
+    return f"readinessfail:{repo.lower()}:{int(pr_number)}:{dirty_token}"
 
 
 async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
@@ -941,7 +941,9 @@ async def _resolve_readiness_inputs(
 
 async def _bg_recompute_readiness(repo: str, pr_number: int, base_ref: str = "") -> None:
     """Best-effort background merge-readiness recomputation for one PR."""
+    dirty_token = None
     try:
+        dirty_token = await store.arget(dm.dirty_key(repo, pr_number))
         merged_cfg, pr_snapshot = await _resolve_readiness_inputs(repo, pr_number)
         raw_weights = merged_cfg.get("weights")
         weights = raw_weights if isinstance(raw_weights, dict) and raw_weights else None
@@ -954,16 +956,19 @@ async def _bg_recompute_readiness(repo: str, pr_number: int, base_ref: str = "")
         if await asyncio.to_thread(events.is_dirty, repo, pr_number):
             debounce_key = f"readinessdebounce:{repo.lower()}:{int(pr_number)}"
             await store.ardelete(debounce_key)
-        await store.ardelete(_readiness_fail_key(repo, pr_number))
+        if dirty_token is not None:
+            await store.ardelete(_readiness_fail_key(repo, pr_number, dirty_token))
     except Exception as exc:
         log.warning("readiness recompute failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
-        await _note_readiness_failure(repo, pr_number)
+        if dirty_token is not None:
+            await _note_readiness_failure(repo, pr_number, dirty_token)
 
 
-async def _note_readiness_failure(repo: str, pr_number: int) -> None:
-    """Count consecutive recompute failures; clear the dirty marker once the budget is spent."""
+async def _note_readiness_failure(repo: str, pr_number: int, dirty_token: str) -> None:
+    """Count failures for one dirty token; clear it once its budget is spent."""
     try:
-        failures = await store.arincr(_readiness_fail_key(repo, pr_number), 1, ex=_READINESS_FAIL_TTL_S)
+        fail_key = _readiness_fail_key(repo, pr_number, dirty_token)
+        failures = await store.arincr(fail_key, 1, ex=_READINESS_FAIL_TTL_S)
         if failures >= _READINESS_MAX_FAILURES:
             log.warning(
                 "readiness recompute for %s#%d failed %d times; clearing its dirty marker",
@@ -971,8 +976,8 @@ async def _note_readiness_failure(repo: str, pr_number: int) -> None:
                 pr_number,
                 failures,
             )
-            await store.ardelete(dm.dirty_key(repo, pr_number))
-            await store.ardelete(_readiness_fail_key(repo, pr_number))
+            await asyncio.to_thread(store.rdelete_if_equal, dm.dirty_key(repo, pr_number), dirty_token)
+            await store.ardelete(fail_key)
     except Exception as exc:
         log.debug("readiness failure bookkeeping skipped for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
@@ -1138,13 +1143,12 @@ async def _bg_refresh_wiki_on_merge(repo: str) -> None:
         settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
         if not (settings.get("enabled") and settings.get("auto_update_on_merge")):
             return
-        if not gh_http.background_budget_ok() or not await store.arset(
+        pending = f"{repo}:{uuid.uuid4().hex}"
+        await store.arset(_wiki_pending_key(repo), pending, ex=_WIKI_PENDING_TTL_S)
+        if gh_http.background_budget_ok() and await store.arset(
             _wiki_refresh_lock_key(repo), "1", ex=_WIKI_REFRESH_WINDOW_S, nx=True
         ):
-            await store.arset(_wiki_pending_key(repo), repo, ex=_WIKI_PENDING_TTL_S)
-            return
-        await store.ardelete(_wiki_pending_key(repo))
-        await wiki_mod.index_repo(repo, force=False)
+            await _refresh_pending_wiki(repo, pending)
     except Exception as exc:
         log.warning("wiki auto-refresh on merge failed for %s (%s)", repo, type(exc).__name__)
 
@@ -1159,22 +1163,30 @@ async def _sweep_pending_wiki_refreshes() -> None:
         log.warning("wiki pending sweep could not list keys: %s", exc)
         return
     for key in keys[:5]:
-        repo = await store.arget(key)
-        if not repo or not dm.valid_repo(repo):
-            await store.ardelete(key)
+        pending = await store.arget(key)
+        if pending is None:
+            continue
+        # Older pending markers contain only the repository name.
+        repo = pending.split(":", 1)[0]
+        if not dm.valid_repo(repo) or key != _wiki_pending_key(repo):
+            await asyncio.to_thread(store.rdelete_if_equal, key, pending)
             continue
         if await store.arset(_wiki_refresh_lock_key(repo), "1", ex=_WIKI_REFRESH_WINDOW_S, nx=True):
-            await store.ardelete(key)
-            await _bg_refresh_wiki_on_merge_now(repo)
+            try:
+                settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
+                if settings.get("enabled") and settings.get("auto_update_on_merge"):
+                    await _refresh_pending_wiki(repo, pending)
+                else:
+                    await asyncio.to_thread(store.rdelete_if_equal, key, pending)
+            except Exception as exc:
+                log.warning("wiki trailing refresh failed for %s (%s)", repo, type(exc).__name__)
 
 
-async def _bg_refresh_wiki_on_merge_now(repo: str) -> None:
-    try:
-        settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
-        if settings.get("enabled") and settings.get("auto_update_on_merge"):
-            await wiki_mod.index_repo(repo, force=False)
-    except Exception as exc:
-        log.warning("wiki trailing refresh failed for %s (%s)", repo, type(exc).__name__)
+async def _refresh_pending_wiki(repo: str, pending: str) -> None:
+    # Leave the marker available for retry if indexing fails. A successful
+    # refresh only consumes the marker for the merge it started with.
+    await wiki_mod.index_repo(repo, force=False)
+    await asyncio.to_thread(store.rdelete_if_equal, _wiki_pending_key(repo), pending)
 
 
 async def _drafts_allowed_for_repo(repo: str, base_ref: str) -> bool:

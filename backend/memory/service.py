@@ -1580,8 +1580,11 @@ async def bootstrap_repo(
                 if isinstance(e, dict) and e.get("type") == "file"
             }
             contents_access_confirmed = True
-            absent.update(path for path in BOOTSTRAP_FILES if path not in present)
-            to_fetch = tuple(path for path in BOOTSTRAP_FILES if path in present)
+            # GitHub caps directory listings at 1,000 entries. At the cap,
+            # fetch unlisted files individually before declaring them absent.
+            if len(entries) < 1_000:
+                absent.update(path for path in BOOTSTRAP_FILES if path not in present)
+                to_fetch = tuple(path for path in BOOTSTRAP_FILES if path in present)
         for path in to_fetch:
             try:
                 resp = await http.get(

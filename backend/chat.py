@@ -1043,7 +1043,7 @@ async def handle_pr_mention(
         if effective_mode in ("push", "stacked"):
             # Association alone does not prove repository write access; a
             # read-only collaborator must not be able to modify the PR branch.
-            if not await events._actor_has_write_permission(repo, clean_author):
+            if not await events._actor_has_write_permission(repo, clean_author, fresh=True):
                 effective_mode = "preview"
                 permission_downgraded = True
 

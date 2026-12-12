@@ -93,6 +93,10 @@ def repo_config_absent_key(repo: str, ref: str) -> str:
     return f"repo:{_r(repo)}:config:absent:{ref}"
 
 
+def repo_config_probe_key(repo: str, ref: str) -> str:
+    return f"repo:{_r(repo)}:config:probe:{ref}"
+
+
 def memory_key(repo: str, mem_id: str) -> str:
     return f"mem:{_r(repo)}:{mem_id}"
 

@@ -273,20 +273,21 @@ def rincr(key: str, by: int = 1, ex: int | None = None) -> int:
         return nxt
 
 
-def rdelete(key: str) -> int:
+def rdelete(key: str, *other_keys: str) -> int:
+    keys = (key, *other_keys)
     try:
         if _REDIS is not None:
-            return int(_REDIS.delete(key))
+            return int(_REDIS.delete(*keys))
         if _SDK is not None:
-            return int(_SDK.delete(key))  # type: ignore[attr-defined]
+            return int(_SDK.delete(*keys))  # type: ignore[attr-defined]
         if _use_rest():
-            return int(_rest_cmd("DEL", key))  # type: ignore[arg-type]
+            return int(_rest_cmd("DEL", *keys))  # type: ignore[arg-type]
     except Exception as exc:
         log.warning("store.rdelete(%s) failed: %s", key, exc)
         if _REDIS_CONFIGURED:
             raise
     with _MEM_LOCK:
-        return 1 if _MEM.pop(key, None) is not None else 0
+        return sum(_MEM.pop(k, None) is not None for k in keys)
 
 
 def rkeys(pattern: str) -> list[str]:

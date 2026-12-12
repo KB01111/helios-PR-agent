@@ -213,7 +213,7 @@ def test_failing_readiness_recompute_clears_dirty_marker_after_budget(monkeypatc
         assert store.rget(dm.dirty_key("o/r", 5)) == "tok"  # nosec B101
     asyncio.run(main._bg_recompute_readiness("o/r", 5))
     assert store.rget(dm.dirty_key("o/r", 5)) is None  # nosec B101
-    assert store.rget(main._readiness_fail_key("o/r", 5)) is None  # nosec B101
+    assert store.rget(main._readiness_fail_key("o/r", 5, "tok")) is None  # nosec B101
 
 
 def test_successful_recompute_resets_failure_count(monkeypatch):
@@ -227,9 +227,10 @@ def test_successful_recompute_resets_failure_count(monkeypatch):
 
     monkeypatch.setattr(main, "_resolve_readiness_inputs", inputs)
     monkeypatch.setattr(main.merge_mod, "recompute_pr_readiness", recompute)
-    store.rset(main._readiness_fail_key("o/r", 6), "3")
+    store.rset(dm.dirty_key("o/r", 6), "tok")
+    store.rset(main._readiness_fail_key("o/r", 6, "tok"), "3")
     asyncio.run(main._bg_recompute_readiness("o/r", 6))
-    assert store.rget(main._readiness_fail_key("o/r", 6)) is None  # nosec B101
+    assert store.rget(main._readiness_fail_key("o/r", 6, "tok")) is None  # nosec B101
 
 
 def test_dirty_sweep_is_deferred_while_github_is_cooling_down(monkeypatch):
@@ -365,7 +366,7 @@ def test_merge_triggered_wiki_refreshes_are_coalesced(monkeypatch):
     for _ in range(3):
         asyncio.run(main._bg_refresh_wiki_on_merge("o/r"))
     assert runs == ["o/r"]  # nosec B101
-    assert store.rget(main._wiki_pending_key("o/r")) == "o/r"  # nosec B101
+    assert store.rget(main._wiki_pending_key("o/r")).startswith("o/r:")  # nosec B101
 
     # Window still open: the trailing sweep waits.
     asyncio.run(main._sweep_pending_wiki_refreshes())
@@ -422,3 +423,158 @@ def test_memory_bootstrap_lists_root_once_and_skips_absent_files():
     res = asyncio.run(memory.bootstrap_repo("o/r", github_token="tok", client=_Client()))
     assert len(calls) == 1 + len(files)  # nosec B101
     assert res["profile"]["test_commands"]  # nosec B101 - package.json was read
+
+
+def test_client_preserves_environment_proxy_routes(monkeypatch):
+    routed = []
+
+    def transport(route):
+        def handler(request):
+            routed.append((request.url.host, route))
+            return httpx.Response(200, headers=_rl_headers(4321))
+        return httpx.MockTransport(handler)
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", "bypass.example")
+    monkeypatch.setattr(httpx.AsyncClient, "_init_transport", lambda *a, **k: transport("direct"))
+    monkeypatch.setattr(
+        httpx.AsyncClient, "_init_proxy_transport", lambda self, proxy, **kw: transport(proxy.url.host)
+    )
+
+    async def run():
+        async with gh_http.client() as client:
+            await client.get(f"{API}/repos/o/r", headers=AUTH)
+            await client.get("https://openrouter.ai/api/v1/models", headers=AUTH)
+            await client.get("https://bypass.example")
+
+    asyncio.run(run())
+    assert routed == [
+        ("api.github.com", "proxy.example"),
+        ("openrouter.ai", "proxy.example"),
+        ("bypass.example", "direct"),
+    ]
+    assert [bucket["remaining"] for bucket in gh_http.snapshot()["buckets"]] == [4321]
+
+
+def test_readiness_failure_budget_cannot_consume_a_new_dirty_token(monkeypatch):
+    import main
+
+    dirty_key = dm.dirty_key("o/r", 5)
+    calls = 0
+
+    async def fail(*a, **k):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            store.rset(dirty_key, "new")
+        raise RuntimeError("github down")
+
+    monkeypatch.setattr(main, "_READINESS_MAX_FAILURES", 2)
+    monkeypatch.setattr(main, "_resolve_readiness_inputs", fail)
+    store.rset(dirty_key, "old")
+    for _ in range(3):
+        asyncio.run(main._bg_recompute_readiness("o/r", 5))
+    assert store.rget(dirty_key) == "new"
+    asyncio.run(main._bg_recompute_readiness("o/r", 5))
+    assert store.rget(dirty_key) is None
+
+
+@pytest.mark.parametrize("cache_response", [None, 200, 304])
+def test_live_config_lookup_clears_ref_absence(cache_response):
+    from review import config
+
+    absent_key = dm.repo_config_absent_key("o/r", "main")
+    other_key = dm.repo_config_absent_key("o/r", "release")
+    store.rset(absent_key, "1")
+    store.rset(other_key, "1")
+    if cache_response is not None:
+        store.rset_json(dm.repo_config_key("o/r"), {
+            "sha": "abc", "ref": "main", "path": ".pragent.yaml", "config": {"score_threshold": 70},
+        })
+    payload = {"sha": "abc", "content": base64.b64encode(b"score_threshold: 70").decode()}
+    _, source = asyncio.run(config.load_repo_config_with_source(
+        "o/r", "main", "tok", client=_CountingClient(cache_response or 200, payload)
+    ))
+    assert source == "repo"
+    assert store.rget(absent_key) is None
+    assert store.rget(other_key) == "1"
+
+
+def test_config_push_invalidates_an_in_flight_absence_probe():
+    import events
+    from review import config
+
+    class RacingClient(_CountingClient):
+        async def get(self, url, headers=None, params=None):
+            response = await super().get(url, headers, params)
+            if len(self.calls) == len(config.CONFIG_FILENAMES):
+                result = await events.route("push", {
+                    "ref": "refs/heads/main",
+                    "repository": {"full_name": "o/r", "default_branch": "main"},
+                    "commits": [{"added": [".pragent.yaml"]}],
+                }, "config-add")
+                assert result["config_invalidated"]
+            return response
+
+    asyncio.run(config.load_repo_config("o/r", "main", "tok", client=RacingClient()))
+    assert store.rget(dm.repo_config_absent_key("o/r", "main")) is None
+
+
+@pytest.mark.parametrize("first_attempt", ["merge", "sweep"])
+def test_wiki_retries_failures_and_keeps_merges_during_refresh(monkeypatch, first_attempt):
+    import main
+
+    repo = "o/r"
+    pending_key = main._wiki_pending_key(repo)
+    lock_key = main._wiki_refresh_lock_key(repo)
+    attempts = 0
+
+    async def index(repo, force):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("index failed")
+        if attempts == 2:
+            await main._bg_refresh_wiki_on_merge(repo)
+
+    monkeypatch.setattr(main.wiki_mod, "get_wiki_settings", lambda repo: {"enabled": True, "auto_update_on_merge": True})
+    monkeypatch.setattr(main.wiki_mod, "index_repo", index)
+    if first_attempt == "merge":
+        asyncio.run(main._bg_refresh_wiki_on_merge(repo))
+    else:
+        store.rset(pending_key, repo)
+        asyncio.run(main._sweep_pending_wiki_refreshes())
+
+    pending = store.rget(pending_key)
+    assert pending
+    store.rdelete(lock_key)
+    asyncio.run(main._sweep_pending_wiki_refreshes())
+    assert store.rget(pending_key) not in (None, pending)
+    store.rdelete(lock_key)
+    asyncio.run(main._sweep_pending_wiki_refreshes())
+    assert attempts == 3
+    assert store.rget(pending_key) is None
+
+
+def test_memory_bootstrap_probes_unlisted_files_at_directory_limit():
+    import memory
+    from memory.service import BOOTSTRAP_FILES
+
+    calls = []
+
+    class Client:
+        async def get(self, url, headers=None):
+            if url.endswith("/contents"):
+                return httpx.Response(200, json=[
+                    {"type": "file", "path": f"filler{i}"} for i in range(1_000)
+                ])
+            path = url.split("/contents/", 1)[1]
+            calls.append(path)
+            if path == "package.json":
+                content = base64.b64encode(b'{"scripts":{"test":"vitest run"}}').decode()
+                return httpx.Response(200, json={"encoding": "base64", "content": content})
+            return httpx.Response(404)
+
+    result = asyncio.run(memory.bootstrap_repo("o/r", github_token="tok", client=Client()))
+    assert set(calls) == set(BOOTSTRAP_FILES)
+    assert result["profile"]["test_commands"]
