@@ -379,6 +379,30 @@ class SandboxRouter:
                     "pr_comment_posted": False,
                 }
 
+        # A successful ephemeral exec supplies evidence; the review provider
+        # supplies the PR diff, findings and publication outcome.
+        reviewed_after_exec = (
+            mode == "ephemeral"
+            and provider in ("upstash_box", "vercel_sandbox")
+            and result.get("provider") == provider
+            and result.get("status") == "completed"
+        )
+        if reviewed_after_exec:
+            execution_result = result
+            try:
+                result = await instances["review_only"].run(agent_config, pr_context)
+            except Exception as exc:
+                result = {
+                    "status": "failed",
+                    "logs": [f"router: review after sandbox execution raised {type(exc).__name__}."],
+                }
+            result.update(
+                provider=provider,
+                cpu_seconds=execution_result.get("cpu_seconds", 0.0),
+                logs=execution_result.get("logs", []) + result.get("logs", []),
+                execution={"exit_code": 0, "stdout": execution_result.get("diff", "")},
+            )
+
         # Merge router logs, track quota (successful sandbox runs only).
         result["logs"] = logs + result.get("logs", [])
         cpu = float(result.get("cpu_seconds") or 0.0)
@@ -388,7 +412,8 @@ class SandboxRouter:
             _result_provider in ("upstash_box", "vercel_sandbox", "codesandbox")
             and cpu > 0
             and (
-                _status == "completed"
+                reviewed_after_exec
+                or _status == "completed"
                 or (
                     _result_provider == "codesandbox"
                     and _status == "completed_fallback"

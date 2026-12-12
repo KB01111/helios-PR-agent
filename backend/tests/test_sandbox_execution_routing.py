@@ -1,5 +1,7 @@
 """Sandbox execution/routing fixes: test_command plumbing, honest exec, billing, doctor."""
 import asyncio
+import os
+import subprocess
 import sys
 import types
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ import runtime_settings as rs
 import sandboxes.providers_review as review_mod
 import sandboxes.providers_vercel as vercel_mod
 import store
-from sandboxes.providers_box import UpstashBoxProvider, _build_script as box_build_script
+from sandboxes.providers_box import UpstashBoxProvider
 from sandboxes.providers_vercel import _build_command as vercel_build_command
 from sandboxes.router import SandboxRouter
 
@@ -33,14 +35,19 @@ def _clean_sandbox_env(monkeypatch):
 
 @pytest.fixture()
 def fake_review(monkeypatch):
+    calls = []
+
     async def fake_run(self, agent_config, pr_context):
+        calls.append((agent_config, pr_context))
         return {
             "provider": "review_only", "status": "completed", "logs": ["review ok"],
             "diff": "diff", "cpu_seconds": 0.0, "pr_comment_posted": True,
+            "findings": [{"title": "Example finding"}],
+            "review_posted": True,
         }
 
     monkeypatch.setattr(review_mod.ReviewOnlyProvider, "run", fake_run)
-    return fake_run
+    return calls
 
 
 # ---- _repo_test_command ----------------------------------------------------
@@ -252,15 +259,24 @@ AGENT = {"id": "reviewer", "name": "Reviewer"}
 CTX = {"repo": "o/r", "pr_number": 7, "sha": "a" * 40}
 
 
-def test_vercel_build_command_with_test_command():
-    cmd = vercel_build_command(AGENT, {**CTX, "test_command": "  pytest -q  "})
-    assert "{ pytest -q 2>&1; }" in cmd  # nosec B101
-    assert "npm test" not in cmd  # nosec B101
+@pytest.fixture()
+def local_sandbox(tmp_path):
+    git = tmp_path / "git"
+    git.write_text('#!/bin/sh\nif [ "$1" = clone ]; then mkdir work; fi\n')
+    git.chmod(0o755)
+
+    def run(command):
+        return subprocess.run(
+            command, cwd=tmp_path, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            capture_output=True, text=True, timeout=5,
+        )
+
+    return run
 
 
 def test_vercel_build_command_without_test_command_uses_default():
     cmd = vercel_build_command(AGENT, CTX)
-    assert "{ npm run lint 2>&1 || npm test 2>&1; }" in cmd  # nosec B101
+    assert "npm run lint || npm test" in cmd  # nosec B101
 
 
 class _Resp:
@@ -274,7 +290,8 @@ class _Resp:
         return self._data
 
 
-def test_vercel_exec_http_failure_falls_back_honestly(monkeypatch, fake_review):
+@pytest.mark.parametrize("exit_code", [0, 7, None, "http_error"])
+def test_vercel_exec_checks_status(monkeypatch, fake_review, local_sandbox, exit_code):
     calls = []
 
     class FakeClient:
@@ -290,7 +307,13 @@ def test_vercel_exec_http_failure_falls_back_honestly(monkeypatch, fake_review):
         async def post(self, url, headers=None, params=None, json=None):
             calls.append(("POST", url))
             if url.endswith("/exec"):
-                return _Resp(500, {"error": "boom"})
+                if exit_code == "http_error":
+                    return _Resp(500, {"error": "boom"})
+                await asyncio.sleep(0.02)
+                proc = local_sandbox(json["command"])
+                assert proc.returncode == (exit_code or 0)  # nosec B101
+                return _Resp(200, {"exitCode": None if exit_code is None else proc.returncode,
+                                   "stdout": proc.stdout})
             return _Resp(201, {"id": "sb-1234567890"})
 
         async def delete(self, url, headers=None, params=None):
@@ -299,31 +322,23 @@ def test_vercel_exec_http_failure_falls_back_honestly(monkeypatch, fake_review):
 
     monkeypatch.setattr(vercel_mod.httpx, "AsyncClient", FakeClient)
     monkeypatch.setenv("VERCEL_TOKEN", "vercel-token")
-    result = asyncio.run(vercel_mod.VercelSandboxProvider().run(AGENT, CTX))
-    assert result["provider"] == "vercel_sandbox"  # nosec B101
-    assert result["status"] == "completed_fallback"  # failed exec must not report completed  # nosec B101
-    assert result["cpu_seconds"] == 0.0  # nosec B101
-    assert any("exec HTTP 500" in line for line in result["logs"])  # nosec B101
-    assert any(kind == "DELETE" for kind, _url in calls)  # teardown still ran  # nosec B101
+    _assert_ephemeral_result("vercel_sandbox", exit_code, fake_review)
+    assert any(kind == "DELETE" for kind, _url in calls)  # nosec B101
 
 
 # ---- box provider ----------------------------------------------------------
 
-def test_box_build_script_with_test_command():
-    script = box_build_script(AGENT, {**CTX, "test_command": "pytest -q"})
-    assert "{ pytest -q 2>&1; } | head -40;" in script  # nosec B101
-
-
-def test_box_provider_completed_with_fake_sdk(monkeypatch):
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_box_provider_checks_status(monkeypatch, fake_review, local_sandbox, exit_code):
     created = {}
-    commands = []
     deleted = []
 
     class FakeExec:
         async def command(self, cmd):
-            commands.append(cmd)
             await asyncio.sleep(0.02)  # real exec takes measurable time; round(elapsed, 2) > 0
-            return SimpleNamespace(status="completed", result="pytest passed\n0")
+            proc = local_sandbox(["sh", "-c", cmd])
+            assert proc.returncode == exit_code  # nosec B101
+            return SimpleNamespace(status="completed", result=proc.stdout, exit_code=proc.returncode)
 
     class FakeBox:
         def __init__(self):
@@ -348,16 +363,34 @@ def test_box_provider_completed_with_fake_sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, "upstash_box", fake_module)
     monkeypatch.setenv("UPSTASH_BOX_API_KEY", "box-key")
 
-    result = asyncio.run(UpstashBoxProvider().run(
-        AGENT, {**CTX, "test_command": "pytest -q"}))
-    assert result["status"] == "completed"  # nosec B101
-    assert result["provider"] == "upstash_box"  # nosec B101
-    assert result["cpu_seconds"] > 0  # nosec B101
-    assert "pytest passed" in result["diff"]  # nosec B101
+    monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "box")
+    _assert_ephemeral_result("upstash_box", exit_code, fake_review)
     assert created == {"api_key": "box-key", "runtime": "node", "ttl": 600}  # nosec B101
-    assert commands and "pytest -q" in commands[0]  # nosec B101
-    assert commands[0].startswith("bash -c ")  # nosec B101
     assert deleted == [True]  # nosec B101
+
+
+def _assert_ephemeral_result(provider, exit_code, review_calls):
+    # Printing far more than the limit must not SIGPIPE a successful command
+    # or hide a failing one. Include stderr and a shell pipeline in the command.
+    code = exit_code if isinstance(exit_code, int) else 0
+    ctx = {**CTX, "test_command": f"echo test-output >&2; seq 1 1000000 | cat; exit {code}"}
+    agent = {**AGENT, "runtime_mode": "ephemeral"}
+    router = SandboxRouter(None)
+    result = asyncio.run(router.run_pr_agent(agent, ctx))
+    assert result["provider"] == provider  # nosec B101
+    assert review_calls == [(agent, ctx)]  # nosec B101
+    assert result["findings"] == [{"title": "Example finding"}]  # nosec B101
+    assert result["review_posted"] and result["diff"] == "diff"  # nosec B101
+    if exit_code == 0:
+        assert result["status"] == "completed"  # nosec B101
+        assert result["execution"]["exit_code"] == 0  # nosec B101
+        output = result["execution"]["stdout"].splitlines()
+        assert output[:2] == ["test-output", "1"] and "40" not in output  # nosec B101
+        assert router._get_usage(provider) == result["cpu_seconds"] > 0  # nosec B101
+    else:
+        assert result["status"] == "completed_fallback"  # nosec B101
+        assert "execution" not in result  # nosec B101
+        assert router._get_usage(provider) == result["cpu_seconds"] == 0.0  # nosec B101
 
 
 def test_box_provider_missing_key_falls_back(monkeypatch, fake_review):

@@ -17,7 +17,7 @@ import logging
 import os
 import time
 
-from .safety import safe_git_ref, safe_label, safe_repo, shell_quote
+from .safety import CAPTURE_OUTPUT, safe_git_ref, safe_label, safe_repo, shell_quote
 
 log = logging.getLogger(__name__)
 
@@ -53,12 +53,11 @@ class UpstashBoxProvider:
         async with box:
             try:
                 script = _build_script(agent_config, pr_context)
-                result = await box.exec.command(
-                    "bash -c " + shell_quote(script) + '; printf "%s" "$?"'
-                )
+                result = await box.exec.command("bash -c " + shell_quote(script))
                 text = str(result.result or "")
-                if result.status != "completed":
-                    raise RuntimeError(f"upstash_box exec status {result.status}")
+                if result.status != "completed" or result.exit_code != 0:
+                    logs.append(f"upstash_box: exec {result.status} (exit code {result.exit_code}).")
+                    raise RuntimeError("upstash_box exec did not succeed")
                 elapsed = time.monotonic() - started
                 logs.append(f"upstash_box: exec ok ({len(text)} chars output).")
                 logs.extend(text.splitlines()[:50])
@@ -110,11 +109,12 @@ def _build_script(agent_config: dict, pr_context: dict) -> str:
     # single-line value is interpolated.
     test_command = str(pr_context.get("test_command") or "").strip()
     if test_command and "\n" not in test_command and "\r" not in test_command:
-        tail = f"{{ {test_command} 2>&1; }} | head -40;"
+        tail = f"capture 40 bash -c {shell_quote(test_command)}"
     else:
-        tail = f"echo {shell_quote(echo_line)} | head -5"
+        tail = f"capture 5 echo {shell_quote(echo_line)}"
     return (
-        f"git clone --depth 50 {shell_quote(clone_url)} work 2>&1; "
-        f"cd work && git fetch origin {shell_quote(ref)} 2>&1 | head -20 && git checkout FETCH_HEAD 2>&1 | head -5; "
+        CAPTURE_OUTPUT
+        + f"capture 20 git clone --depth 50 {shell_quote(clone_url)} work && "
+        f"cd work && capture 20 git fetch origin {shell_quote(ref)} && capture 5 git checkout FETCH_HEAD && "
         f"{tail}"
     )

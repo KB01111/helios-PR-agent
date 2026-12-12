@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from .safety import safe_git_ref, safe_label, safe_repo, shell_quote
+from .safety import CAPTURE_OUTPUT, safe_git_ref, safe_label, safe_repo, shell_quote
 
 log = logging.getLogger(__name__)
 
@@ -89,7 +89,11 @@ class VercelSandboxProvider:
                 )
                 if exec_resp.status_code in (200, 201):
                     edata = exec_resp.json() if exec_resp.content else {}
-                    output = str(edata.get("output") or edata.get("stdout") or edata)
+                    exit_code = edata.get("exitCode", edata.get("exit_code"))
+                    if type(exit_code) is not int or exit_code != 0:
+                        logs.append(f"vercel_sandbox: exec exit code {exit_code if type(exit_code) is int else 'unavailable'}.")
+                        raise RuntimeError("sandbox exec did not succeed")
+                    output = str(edata.get("output") or edata.get("stdout") or "")
                     logs.append("vercel_sandbox: exec ok.")
                 else:
                     logs.append(f"vercel_sandbox: exec HTTP {exec_resp.status_code}.")
@@ -158,13 +162,14 @@ def _build_command(agent_config: dict, pr_context: dict) -> str:
     # main._repo_test_command), never webhook input; only a stripped
     # single-line value is interpolated.
     test_command = str(pr_context.get("test_command") or "").strip()
-    if test_command and "\n" not in test_command and "\r" not in test_command:
-        test_segment = f"{{ {test_command} 2>&1; }}"
-    else:
-        test_segment = "{ npm run lint 2>&1 || npm test 2>&1; }"
+    test_segment = (
+        test_command if test_command and "\n" not in test_command and "\r" not in test_command
+        else "npm run lint || npm test"
+    )
     return (
-        f"git clone --depth 50 {shell_quote(clone_url)} work 2>&1 | head -5; "
-        f"cd work && git checkout {shell_quote(sha)} 2>&1 | head -5; "
-        f"{test_segment} | head -40; "
+        CAPTURE_OUTPUT
+        + f"capture 5 git clone --depth 50 {shell_quote(clone_url)} work && "
+        f"cd work && capture 5 git checkout {shell_quote(sha)} && "
+        f"capture 40 sh -c {shell_quote(test_segment)} && "
         f"echo {shell_quote(f'agent={agent_id} done')}"
     )
