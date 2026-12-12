@@ -66,6 +66,7 @@ class UpstashBoxProvider:
                     "status": "completed",
                     "logs": logs,
                     "diff": text[:DIFF_TRUNCATE],
+                    "executed_sha": pr_context.get("sha"),
                     "cpu_seconds": round(elapsed, 2),
                     "pr_comment_posted": False,
                 }
@@ -98,8 +99,8 @@ def _build_script(agent_config: dict, pr_context: dict) -> str:
         pr_number = int(pr_context.get("pr_number") or 0)
     except (TypeError, ValueError):
         pr_number = 0
-    # Fork PRs: head_ref is a branch in the fork, so fetch GitHub's PR ref.
-    ref = f"pull/{pr_number}/head" if pr_number > 0 else safe_git_ref(pr_context.get("sha") or "")
+    # Older jobs without a SHA can still fetch GitHub's PR ref, including fork PRs.
+    ref = safe_git_ref(pr_context.get("sha") or (f"pull/{pr_number}/head" if pr_number > 0 else ""))
     prompt = (agent_config.get("system_prompt", "") or "")[:2000]
     agent_id = safe_label(agent_config.get("id") or agent_config.get("name"))
     echo_line = f"agent={agent_id} prompt={prompt[:200]}"

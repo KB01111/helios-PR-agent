@@ -125,6 +125,7 @@ class VercelSandboxProvider:
             "status": "completed",
             "logs": logs,
             "diff": output[:DIFF_TRUNCATE],
+            "executed_sha": pr_context.get("sha"),
             "cpu_seconds": 0.0,  # filled in by caller with elapsed
             "pr_comment_posted": False,
         }

@@ -1196,6 +1196,7 @@ def _review_result(
     findings: list[dict[str, Any]] | None = None,
     new_findings: list[dict[str, Any]] | None = None,
     last_reviewed_sha: str | None = None,
+    reviewed_sha: str | None = None,
     merged_config: dict[str, Any] | None = None,
     stale_head: bool = False,
 ) -> dict[str, Any]:
@@ -1214,6 +1215,8 @@ def _review_result(
     }
     if merged_config is not None:
         out["merged_config"] = merged_config
+    if reviewed_sha:
+        out["reviewed_sha"] = reviewed_sha
     if stale_head:
         out["stale_head"] = True
     return out
@@ -1511,6 +1514,7 @@ async def run_structured_review(
     base_ref = str(pr_context.get("base_ref") or "").strip()
     base_sha = str(pr_context.get("base_sha") or "").strip()
     head_sha = str(pr_context.get("sha") or pr_context.get("head_sha") or "").strip()
+    pin_head = bool(pr_context.get("pin_review_head"))
     title = str(pr_context.get("title") or "").strip()
     description = str(pr_context.get("body") or pr_context.get("description") or "").strip()
     draft = bool(pr_context.get("draft", False))
@@ -1521,7 +1525,7 @@ async def run_structured_review(
     publication = AsyncExitStack()
     try:
         # Best-effort metadata hydration if base_ref or head_sha missing
-        if not base_ref or not head_sha:
+        if not base_ref or not head_sha or (pin_head and not base_sha):
             pr_meta_api = await _fetch_pr_metadata(gh, repo, pr_number, github_token)
             if pr_meta_api:
                 base_obj = pr_meta_api.get("base") if isinstance(pr_meta_api.get("base"), dict) else {}
@@ -1593,6 +1597,7 @@ async def run_structured_review(
                 head_sha,
                 prev_sha,
                 github_token,
+                pin_head=pin_head,
             )
         except DiffFetchError as exc:
             logs.append(f"review_only: {exc}.")
@@ -1643,6 +1648,7 @@ async def run_structured_review(
                     head_sha,
                     prior_reviewed_sha,
                     github_token,
+                    pin_head=pin_head,
                 )
                 if delta_fetched.is_incremental:
                     if delta_fetched.diff.strip():
@@ -1672,6 +1678,7 @@ async def run_structured_review(
                     head_sha,
                     None,
                     github_token,
+                    pin_head=pin_head,
                 )
                 if pr_left_fetched.diff.strip():
                     pr_diff_for_anchors = parse_unified_diff(pr_left_fetched.diff)
@@ -1786,6 +1793,7 @@ async def run_structured_review(
                         findings=list_pr_findings(repo, pr_number, state="open"),
                         new_findings=[],
                         last_reviewed_sha=prior_reviewed_sha,
+                        reviewed_sha=head_sha,
                         merged_config=merged_cfg,
                         stale_head=True,
                     )
@@ -1829,6 +1837,7 @@ async def run_structured_review(
                 findings=list_pr_findings(repo, pr_number, state="open"),
                 new_findings=[],
                 last_reviewed_sha=final_no_diff_sha,
+                reviewed_sha=head_sha,
                 merged_config=merged_cfg,
             )
 
@@ -2033,6 +2042,7 @@ async def run_structured_review(
                             head_sha,
                             None,
                             github_token,
+                            pin_head=pin_head,
                         )
                         if pr_diff_fetched.diff.strip():
                             anchor_diff = parse_unified_diff(pr_diff_fetched.diff)
@@ -2091,6 +2101,7 @@ async def run_structured_review(
                     findings=list_pr_findings(repo, pr_number, state="open"),
                     new_findings=new_findings,
                     last_reviewed_sha=prior_reviewed_sha,
+                    reviewed_sha=head_sha,
                     stale_head=True,
                 )
             if head_status != "match":
@@ -2203,6 +2214,7 @@ async def run_structured_review(
             findings=all_open,
             new_findings=saved_new_updated if delivered else list(pub["findings"]),
             last_reviewed_sha=final_sha,
+            reviewed_sha=head_sha,
             merged_config=merged_cfg,
         )
     finally:

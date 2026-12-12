@@ -44,6 +44,7 @@ def fake_review(monkeypatch):
             "diff": "diff", "cpu_seconds": 0.0, "pr_comment_posted": True,
             "findings": [{"title": "Example finding"}],
             "review_posted": True,
+            "reviewed_sha": pr_context["sha"],
         }
 
     monkeypatch.setattr(review_mod.ReviewOnlyProvider, "run", fake_run)
@@ -129,6 +130,7 @@ def test_dispatch_run_fills_test_command_and_persists_execution(monkeypatch):
     assert seen["test_command"] == "pytest -q"  # nosec B101
     assert seen["run_id"] == "r-dispatch"  # nosec B101
     record = store.rget_json("run:r-dispatch")
+    assert record["sha"] == "a" * 40  # nosec B101
     assert record["execution"] == {"exit_code": 0, "command": ["pytest -q"]}  # nosec B101
 
 
@@ -176,6 +178,7 @@ def test_manual_queued_preserves_ephemeral_mode_and_job_fields(monkeypatch):
     }
     record = store.rget_json(f"run:{body['run_id']}")
     assert record["agent_id"] == "eph-agent"  # nosec B101
+    assert record["sha"] == "c" * 40  # nosec B101
     assert record["status"] == "queued"  # nosec B101
 
 
@@ -402,12 +405,14 @@ def _assert_ephemeral_result(provider, exit_code, review_calls, mode="ephemeral"
     router = SandboxRouter(None)
     result = asyncio.run(router.run_pr_agent(agent, ctx))
     assert result["provider"] == provider  # nosec B101
-    assert review_calls == [(agent, ctx)]  # nosec B101
+    review_context = {**ctx, "pin_review_head": True} if exit_code == 0 else ctx
+    assert review_calls == [(agent, review_context)]  # nosec B101
     assert result["findings"] == [{"title": "Example finding"}]  # nosec B101
     assert result["review_posted"] and result["diff"] == "diff"  # nosec B101
     if exit_code == 0:
         assert result["status"] == "completed"  # nosec B101
         assert result["execution"]["exit_code"] == 0  # nosec B101
+        assert result["execution"]["sha"] == ctx["sha"]  # nosec B101
         output = result["execution"]["stdout"].splitlines()
         assert output[:2] == ["test-output", "1"] and "40" not in output  # nosec B101
         assert router._get_usage(provider) == result["cpu_seconds"] > 0  # nosec B101
@@ -415,6 +420,27 @@ def _assert_ephemeral_result(provider, exit_code, review_calls, mode="ephemeral"
         assert result["status"] == "completed_fallback"  # nosec B101
         assert "execution" not in result  # nosec B101
         assert router._get_usage(provider) == result["cpu_seconds"] == 0.0  # nosec B101
+
+
+def test_box_checkout_prefers_queued_sha():
+    from sandboxes.providers_box import _build_script
+
+    assert f"git fetch origin {CTX['sha']}" in _build_script(AGENT, CTX)  # nosec B101
+    assert "git fetch origin pull/7/head" in _build_script(AGENT, {**CTX, "sha": ""})  # nosec B101
+
+
+def test_router_omits_sandbox_output_from_review_of_another_revision(monkeypatch):
+    import sandboxes.providers_box as box_mod
+
+    box = {"provider": "upstash_box", "status": "completed", "executed_sha": CTX["sha"], "diff": "command output"}
+    review = {"provider": "review_only", "status": "completed", "reviewed_sha": "b" * 40, "diff": "other diff"}
+    monkeypatch.setattr(box_mod, "UpstashBoxProvider", _fake_provider_class("upstash_box", box))
+    monkeypatch.setattr(review_mod, "ReviewOnlyProvider", _fake_provider_class("review_only", review))
+
+    result = asyncio.run(SandboxRouter(None).run_pr_agent({"runtime_mode": "interactive"}, CTX))
+
+    assert result["reviewed_sha"] == "b" * 40  # nosec B101
+    assert result["diff"] == "other diff" and "execution" not in result  # nosec B101
 
 
 def test_box_provider_missing_key_falls_back(monkeypatch, fake_review):

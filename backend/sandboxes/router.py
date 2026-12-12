@@ -388,8 +388,13 @@ class SandboxRouter:
         )
         if reviewed_after_exec:
             execution_result = result
+            executed_sha = str(execution_result.get("executed_sha") or "").lower()
+            review_context = (
+                {**pr_context, "sha": executed_sha, "pin_review_head": True}
+                if executed_sha else pr_context
+            )
             try:
-                result = await instances["review_only"].run(agent_config, pr_context)
+                result = await instances["review_only"].run(agent_config, review_context)
             except Exception as exc:
                 result = {
                     "status": "failed",
@@ -399,8 +404,11 @@ class SandboxRouter:
                 provider=provider,
                 cpu_seconds=execution_result.get("cpu_seconds", 0.0),
                 logs=execution_result.get("logs", []) + result.get("logs", []),
-                execution={"exit_code": 0, "stdout": execution_result.get("diff", "")},
             )
+            if executed_sha and executed_sha == str(result.get("reviewed_sha") or "").lower():
+                result["execution"] = {"sha": executed_sha, "exit_code": 0, "stdout": execution_result.get("diff", "")}
+            else:
+                result["logs"].append("router: sandbox evidence omitted because review and execution revisions did not match.")
 
         # Merge router logs, track quota (successful sandbox runs only).
         result["logs"] = logs + result.get("logs", [])

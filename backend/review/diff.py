@@ -555,9 +555,13 @@ async def fetch_incremental_diff(
     head_sha: str | None,
     last_reviewed_sha: str | None,
     github_token: str,
+    *,
+    pin_head: bool = False,
 ) -> FetchedDiff:
-    """Fetch incremental diff (`compare/{last}...{head}`) when possible,
-    falling back cleanly to the full PR diff (with HTTP 406 PR-files fallback)."""
+    """Fetch the incremental or full PR diff.
+
+    Pinned reviews compare immutable commits even when the incremental fetch fails.
+    """
     notes: list[str] = []
     diverged = False
     diff_headers = {
@@ -568,6 +572,12 @@ async def fetch_incremental_diff(
 
     last_sha = (last_reviewed_sha or "").strip()
     cur_head = (head_sha or "").strip()
+    base = (base_sha or "").strip()
+    if pin_head:
+        if not all(re.fullmatch(r"[a-fA-F0-9]{40}", sha) for sha in (base, cur_head)):
+            raise DiffFetchError("pinned review requires full base and head commit SHAs")
+        if not re.fullmatch(r"[a-fA-F0-9]{40}", last_sha):
+            last_sha = ""
 
     # 1. Incremental fast-path when last_reviewed_sha & head_sha are both valid
     if last_sha and cur_head:
@@ -622,6 +632,14 @@ async def fetch_incremental_diff(
                 notes.append(
                     f"incremental compare failed ({type(exc).__name__}); falling back to full PR diff"
                 )
+
+    if pin_head:
+        # A PR endpoint can move between requests. Compare immutable commits
+        # when this diff will be attributed to sandbox execution.
+        resp = await client.get(f"{GITHUB_API}/repos/{repo}/compare/{base}...{cur_head}", headers=diff_headers)
+        if resp.status_code != 200:
+            raise DiffFetchError(f"pinned diff fetch failed HTTP {resp.status_code}")
+        return FetchedDiff(diff=resp.text or "", diverged=diverged, notes=notes)
 
     # 2. Full PR diff (with existing 406 PR-files fallback)
     resp = await client.get(

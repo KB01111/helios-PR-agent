@@ -1585,6 +1585,9 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             "finished_at": _now_iso(),
             "logs": [str(item) for item in current_logs + result_logs],
         }
+        sha = result.get("reviewed_sha") or pr.get("sha") or current.get("sha") or result.get("last_reviewed_sha")
+        if sha:
+            patch["sha"] = str(sha)
         if isinstance(result.get("walkthrough"), dict):
             patch["walkthrough"] = result["walkthrough"]
         if isinstance(result.get("readiness"), dict):
@@ -4150,6 +4153,7 @@ async def trigger_manual_pr_review(
         test_command = await asyncio.to_thread(_repo_test_command, repo)
         record: dict[str, Any] = {
             "run_id": run_id, "repo": repo, "pr_number": pr_num, "action": "manual",
+            "sha": sha,
             "tenant_id": "default" if _ctx.legacy else _ctx.tenant_id,
             "agent_id": cfg.get("id") or "manual",
             "status": "queued", "created_at": _now_iso(), "logs": [],
