@@ -21,6 +21,7 @@ shared document at most every ``_REFRESH_TTL_S`` seconds.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -262,6 +263,13 @@ def refresh(force: bool = False) -> None:
             _errors = errors
             _undecryptable = broken
             _last_refresh = time.monotonic()
+
+
+async def refresh_periodically() -> None:
+    """Keep idle workers current without making health requests wait on the store."""
+    while True:
+        await asyncio.to_thread(refresh)
+        await asyncio.sleep(_REFRESH_TTL_S)
 
 
 def webhook_secret_locked() -> bool:
