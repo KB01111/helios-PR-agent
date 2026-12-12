@@ -9,6 +9,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import github_app
     import store
     from review.pipeline import LLMCallError, call_llm
@@ -271,7 +277,7 @@ async def run_design_review(
         provider = "review_only"
     headers = _headers(token)
     own_client = github_client is None
-    client = github_client or httpx.AsyncClient(timeout=45.0)
+    client = github_client or gh_http.client(timeout=45.0)
     cpu_seconds = 0.0
     screenshots: list[dict[str, Any]] = []
     try:

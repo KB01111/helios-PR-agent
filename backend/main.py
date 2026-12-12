@@ -87,6 +87,10 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import runtime_settings as runtime_settings  # type: ignore[no-redef]
     from backend import tenancy as tenancy  # type: ignore[no-redef]
     from backend import wiki as wiki_mod  # type: ignore[no-redef]
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
 
 try:
     from sandboxes.providers_review import (
@@ -719,11 +723,10 @@ async def _fetch_pr_head_meta(repo: str, pr_number: int, fallback_title: str) ->
     head_ref = ""
     title = fallback_title
     try:
-        import httpx
 
         gh_tok, _ = await github_app.token_for_repo(repo)
         if gh_tok:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with gh_http.client(timeout=15.0) as client:
                 pr_resp = await client.get(
                     f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
                     headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {gh_tok}"},
@@ -782,7 +785,27 @@ async def _handle_issue_comment_trigger(
         raise
 
 
-_READINESS_DEBOUNCE_S = 12
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+# Leading-edge debounce: CI runs emit one check_run per job, so a short window
+# turned every CI run into several full readiness passes. Anything dropped here
+# stays marked dirty and the sweeper picks it up.
+_READINESS_DEBOUNCE_S = _env_int("READINESS_DEBOUNCE_S", 30, minimum=1)
+# A recompute that keeps raising must not be retried every sweep for the
+# lifetime of the dirty marker (7 days): give up after this many failures.
+_READINESS_MAX_FAILURES = _env_int("READINESS_MAX_FAILURES", 5, minimum=1)
+_READINESS_FAIL_TTL_S = 6 * 3600
+# Dirty PRs recomputed per sweep tick (every REAP_INTERVAL_S).
+_DIRTY_SWEEP_BATCH = _env_int("READINESS_SWEEP_BATCH", 10, minimum=1)
+
+
+def _readiness_fail_key(repo: str, pr_number: int) -> str:
+    return f"readinessfail:{repo.lower()}:{int(pr_number)}"
 
 
 async def _find_repo_agent(repo: str) -> dict[str, Any] | None:
@@ -809,11 +832,10 @@ async def _fetch_pr_snapshot(repo: str, pr_number: int) -> dict[str, Any] | None
         return None
     if github_app.auth_mode() != "none":
         try:
-            import httpx
 
             token, _ = await github_app.token_for_repo(repo)
             if token:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with gh_http.client(timeout=15.0) as client:
                     resp = await client.get(
                         f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
                         headers={
@@ -886,7 +908,7 @@ async def _effective_readiness_config(
         elif resolved_base and github_app.auth_mode() != "none":
             token, _ = await github_app.token_for_repo(repo)
             if token:
-                repo_cfg = await review_mod.load_repo_config(repo, resolved_base, token)
+                repo_cfg = await review_mod.load_repo_config(repo, resolved_base, token, use_absent_cache=True)
             elif pr_number and pr_number > 0:
                 policy_incomplete = True
         elif resolved_base and pr_number and pr_number > 0:
@@ -932,8 +954,27 @@ async def _bg_recompute_readiness(repo: str, pr_number: int, base_ref: str = "")
         if await asyncio.to_thread(events.is_dirty, repo, pr_number):
             debounce_key = f"readinessdebounce:{repo.lower()}:{int(pr_number)}"
             await store.ardelete(debounce_key)
+        await store.ardelete(_readiness_fail_key(repo, pr_number))
     except Exception as exc:
         log.warning("readiness recompute failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
+        await _note_readiness_failure(repo, pr_number)
+
+
+async def _note_readiness_failure(repo: str, pr_number: int) -> None:
+    """Count consecutive recompute failures; clear the dirty marker once the budget is spent."""
+    try:
+        failures = await store.arincr(_readiness_fail_key(repo, pr_number), 1, ex=_READINESS_FAIL_TTL_S)
+        if failures >= _READINESS_MAX_FAILURES:
+            log.warning(
+                "readiness recompute for %s#%d failed %d times; clearing its dirty marker",
+                repo,
+                pr_number,
+                failures,
+            )
+            await store.ardelete(dm.dirty_key(repo, pr_number))
+            await store.ardelete(_readiness_fail_key(repo, pr_number))
+    except Exception as exc:
+        log.debug("readiness failure bookkeeping skipped for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
 
 async def _schedule_readiness_recompute(
@@ -969,12 +1010,15 @@ async def _sweep_dirty_prs() -> None:
         log.warning("pending close sweep failed: %s", exc)
     if github_app.auth_mode() == "none":
         return
+    if not gh_http.background_budget_ok():
+        log.info("dirty PR sweep deferred: GitHub API budget is low or cooling down")
+        return
     try:
         keys = await store.arkeys("prdirty:*")
     except Exception as exc:
         log.warning("dirty PR sweep could not list keys: %s", exc)
         return
-    for key in keys[:20]:
+    for key in keys[:_DIRTY_SWEEP_BATCH]:
         rest = key[len("prdirty:"):]
         if ":" not in rest:
             continue
@@ -985,6 +1029,8 @@ async def _sweep_dirty_prs() -> None:
             continue
         if not dm.valid_repo(repo) or pr_number <= 0:
             continue
+        if not gh_http.background_budget_ok():
+            break  # a recompute in this sweep hit the limit; stop early
         debounce_key = f"readinessdebounce:{repo.lower()}:{pr_number}"
         if await store.arset(debounce_key, "1", ex=_READINESS_DEBOUNCE_S, nx=True):
             await _bg_recompute_readiness(repo, pr_number)
@@ -992,7 +1038,6 @@ async def _sweep_dirty_prs() -> None:
 
 async def _fetch_pr_comments_for_learning(repo: str, pr_number: int) -> list[dict[str, Any]]:
     """Best-effort fetch of PR issue & review comments for merged-PR learning extraction."""
-    import httpx
 
     token, _ = await github_app.token_for_repo(repo)
     if not token:
@@ -1004,7 +1049,7 @@ async def _fetch_pr_comments_for_learning(repo: str, pr_number: int) -> list[dic
     }
     out: list[dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             for url in (
                 f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments",
                 f"https://api.github.com/repos/{repo}/pulls/{pr_number}/comments",
@@ -1071,6 +1116,21 @@ async def _bg_extract_merged_learnings(
         log.warning("merged PR learning extraction failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
 
+# Merge-triggered wiki refreshes are coalesced: at most one per repo per window.
+# Merges inside the window leave a pending marker that the reaper loop turns
+# into one trailing refresh, so the wiki still ends up at the latest merge.
+_WIKI_REFRESH_WINDOW_S = _env_int("WIKI_REFRESH_WINDOW_S", 600, minimum=1)
+_WIKI_PENDING_TTL_S = 24 * 3600
+
+
+def _wiki_refresh_lock_key(repo: str) -> str:
+    return f"wikirefresh:{repo.lower()}"
+
+
+def _wiki_pending_key(repo: str) -> str:
+    return f"wikipending:{repo.lower()}"
+
+
 async def _bg_refresh_wiki_on_merge(repo: str) -> None:
     """Refresh Repo Wiki index in the background after a PR merges, ONLY when
     the repo has explicitly opted in (enabled=True and auto_update_on_merge=True)."""
@@ -1078,9 +1138,43 @@ async def _bg_refresh_wiki_on_merge(repo: str) -> None:
         settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
         if not (settings.get("enabled") and settings.get("auto_update_on_merge")):
             return
+        if not gh_http.background_budget_ok() or not await store.arset(
+            _wiki_refresh_lock_key(repo), "1", ex=_WIKI_REFRESH_WINDOW_S, nx=True
+        ):
+            await store.arset(_wiki_pending_key(repo), repo, ex=_WIKI_PENDING_TTL_S)
+            return
+        await store.ardelete(_wiki_pending_key(repo))
         await wiki_mod.index_repo(repo, force=False)
     except Exception as exc:
         log.warning("wiki auto-refresh on merge failed for %s (%s)", repo, type(exc).__name__)
+
+
+async def _sweep_pending_wiki_refreshes() -> None:
+    """Run the trailing refresh for repos whose merges landed inside a refresh window."""
+    if not gh_http.background_budget_ok():
+        return
+    try:
+        keys = await store.arkeys("wikipending:*")
+    except Exception as exc:
+        log.warning("wiki pending sweep could not list keys: %s", exc)
+        return
+    for key in keys[:5]:
+        repo = await store.arget(key)
+        if not repo or not dm.valid_repo(repo):
+            await store.ardelete(key)
+            continue
+        if await store.arset(_wiki_refresh_lock_key(repo), "1", ex=_WIKI_REFRESH_WINDOW_S, nx=True):
+            await store.ardelete(key)
+            await _bg_refresh_wiki_on_merge_now(repo)
+
+
+async def _bg_refresh_wiki_on_merge_now(repo: str) -> None:
+    try:
+        settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
+        if settings.get("enabled") and settings.get("auto_update_on_merge"):
+            await wiki_mod.index_repo(repo, force=False)
+    except Exception as exc:
+        log.warning("wiki trailing refresh failed for %s (%s)", repo, type(exc).__name__)
 
 
 async def _drafts_allowed_for_repo(repo: str, base_ref: str) -> bool:
@@ -1100,7 +1194,7 @@ async def _drafts_allowed_for_repo(repo: str, base_ref: str) -> bool:
         if base_ref and github_app.auth_mode() != "none":
             token, _ = await github_app.token_for_repo(repo)
             if token:
-                rc = await review_mod.load_repo_config(repo, base_ref, token)
+                rc = await review_mod.load_repo_config(repo, base_ref, token, use_absent_cache=True)
                 return bool(rc.auto_review.drafts)
     except Exception as exc:
         log.debug("draft config lookup failed for %s (%s)", repo, type(exc).__name__)
@@ -1691,6 +1785,10 @@ async def _reap_loop() -> None:
             await _sweep_dirty_prs()
         except Exception as exc:
             log.warning("dirty PR readiness sweep failed: %s", exc)
+        try:  # trailing Repo Wiki refresh for merges coalesced into one window
+            await _sweep_pending_wiki_refreshes()
+        except Exception as exc:
+            log.warning("wiki pending refresh sweep failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -2485,7 +2583,6 @@ def config_status(request: Request) -> dict[str, Any]:
 
 async def _test_github_app() -> dict[str, Any]:
     """Live check of the GitHub App credentials (``GET /app`` with the App JWT)."""
-    import httpx
 
     if not github_app.app_configured():
         return {"configured": False, "ok": None, "details": "GITHUB_APP_ID / private key not set"}
@@ -2494,7 +2591,7 @@ async def _test_github_app() -> dict[str, Any]:
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {github_app.app_jwt()}",
         }
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get("https://api.github.com/app", headers=headers)
         if resp.status_code == 200:
             data = resp.json() or {}
@@ -2526,7 +2623,6 @@ async def _test_github() -> dict[str, Any]:
 
 
 async def _test_github_pat() -> dict[str, Any]:
-    import httpx
 
     secret_set = _configured(_get_webhook_secret())
     token = os.getenv("GITHUB_TOKEN", "").strip()
@@ -2542,7 +2638,7 @@ async def _test_github_pat() -> dict[str, Any]:
             "token_valid": None,
         }
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get(
                 "https://api.github.com/user",
                 headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"},
@@ -2610,7 +2706,6 @@ async def _test_redis() -> dict[str, Any]:
 
 
 async def _test_vercel() -> dict[str, Any]:
-    import httpx
 
     token = (os.getenv("VERCEL_TOKEN", "") or os.getenv("VERCEL_API_TOKEN", "")).strip()
     if not _configured(token, min_len=8):
@@ -2623,7 +2718,7 @@ async def _test_vercel() -> dict[str, Any]:
     if team_id:
         params["teamId"] = team_id
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get(
                 "https://api.vercel.com/v2/user",
                 headers={"Authorization": f"Bearer {token}"},
@@ -2653,7 +2748,6 @@ async def _test_vercel() -> dict[str, Any]:
 
 
 async def _test_upstash_box() -> dict[str, Any]:
-    import httpx
 
     key = os.getenv("UPSTASH_BOX_API_KEY", "").strip()
     if not _configured(key, min_len=8):
@@ -2665,7 +2759,7 @@ async def _test_upstash_box() -> dict[str, Any]:
     # report healthy just because the host answered with 404/405.
     # Never sends the key anywhere except the Box API over TLS, never echoes it.
     last_status: int | None = None
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with gh_http.client(timeout=10.0) as client:
         for url in ("https://api.upstash.com/v2/box", "https://api.upstash.com/v2/boxes"):
             resp = None
             try:
@@ -2709,7 +2803,6 @@ async def _test_codesandbox() -> dict[str, Any]:
     probe decides. Only a 2xx proves the token works; 401/403 means rejected;
     any other answer means reachable-but-unconfirmed (never healthy by guess).
     """
-    import httpx
 
     try:
         from sandboxes.providers_codesandbox import codesandbox_api_base, codesandbox_token
@@ -2725,7 +2818,7 @@ async def _test_codesandbox() -> dict[str, Any]:
     base = codesandbox_api_base()
     last_status: int | None = None
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with gh_http.client(timeout=10.0) as client:
         for url in (f"{base}/sandboxes", f"{base}/users/me"):
             resp = None
             try:
@@ -2761,7 +2854,6 @@ async def _test_codesandbox() -> dict[str, Any]:
 
 
 async def _test_openrouter() -> dict[str, Any]:
-    import httpx
 
     key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if not _configured(key, min_len=8):
@@ -2770,7 +2862,7 @@ async def _test_openrouter() -> dict[str, Any]:
             "details": "OPENROUTER_API_KEY missing — add it on the Integrations card",
         }
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get(
                 "https://openrouter.ai/api/v1/auth/key",
                 headers={"Authorization": f"Bearer {key}"},
@@ -2797,7 +2889,6 @@ async def _test_openrouter() -> dict[str, Any]:
 
 
 async def _test_openai_compatible(provider: str, models_url: str) -> dict[str, Any]:
-    import httpx
 
     label = LLM_PROVIDERS[provider]["label"]
     envs = " or ".join(LLM_PROVIDERS[provider]["key_envs"])
@@ -2808,7 +2899,7 @@ async def _test_openai_compatible(provider: str, models_url: str) -> dict[str, A
             "details": f"{envs} missing — add it on the Integrations card",
         }
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get(
                 models_url,
                 headers={"Authorization": f"Bearer {key}"},
@@ -2844,7 +2935,6 @@ async def _test_opencode_go() -> dict[str, Any]:
 
 async def _test_opencode_zen() -> dict[str, Any]:
     """Zen's model list is public, so validate the key with a tiny real completion."""
-    import httpx
 
     provider = "opencode_zen"
     label = LLM_PROVIDERS[provider]["label"]
@@ -2866,7 +2956,7 @@ async def _test_opencode_zen() -> dict[str, Any]:
         },
     )
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with gh_http.client(timeout=45.0) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", **extra_headers},
@@ -3212,7 +3302,20 @@ async def health() -> dict[str, Any]:
         "redis_source": store.redis_source(),
         "model": _get_llm_model(),
         "durable": {"enabled": durable.enabled()},
+        "github": _github_budget_summary(),
     }
+
+
+def _github_budget_summary() -> dict[str, Any]:
+    snap = gh_http.snapshot()
+    return {"cooling_down": snap["cooling_down"], "background_budget_ok": snap["background_budget_ok"]}
+
+
+@app.get("/github/rate-limit")
+async def github_rate_limit(request: Request) -> dict[str, Any]:
+    """GitHub API budget as seen by this process: per-credential limits, cooldowns, ETag cache hits."""
+    _require_auth(request)
+    return gh_http.snapshot()
 
 
 # ---------------------------------------------------------------------------
@@ -4187,9 +4290,8 @@ async def get_repo_config(
     target_ref = (ref or "").strip()
     if not target_ref and token:
         try:
-            import httpx
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with gh_http.client(timeout=10.0) as client:
                 r = await client.get(
                     f"https://api.github.com/repos/{repo}",
                     headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"},
@@ -4220,10 +4322,9 @@ async def list_repo_pulls(
     token, _ = await github_app.token_for_repo(repo)
     if not token:
         raise HTTPException(status_code=503, detail="no GitHub credentials configured for this repository")
-    import httpx
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with gh_http.client(timeout=15.0) as client:
             resp = await client.get(
                 f"https://api.github.com/repos/{repo}/pulls",
                 headers={

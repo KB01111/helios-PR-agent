@@ -503,7 +503,10 @@ def test_bootstrap_repo_extracts_profile_and_deduplicated_facts(monkeypatch):
     assert "cargo test" in profile["test_commands"]  # nosec B101
     assert "pnpm run build" in profile["build_commands"]  # nosec B101
     assert "cargo build" in profile["build_commands"]  # nosec B101
-    assert len(requested_urls) == len(memory.BOOTSTRAP_FILES)  # nosec B101
+    # The root listing is tried first; this fake does not serve it, so every
+    # bootstrap file is then requested individually (the fallback path).
+    assert requested_urls[0].endswith(f"/repos/{REPO}/contents")  # nosec B101
+    assert len(requested_urls) == len(memory.BOOTSTRAP_FILES) + 1  # nosec B101
 
     # Profile persisted in Redis at repo:{repo}:profile
     saved_profile = memory.get_repo_profile(REPO)

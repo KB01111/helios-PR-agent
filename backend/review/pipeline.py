@@ -16,6 +16,12 @@ from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
 
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
     import redaction
@@ -420,7 +426,7 @@ async def call_llm(
         return response
 
     own = client is None
-    http_client = client or httpx.AsyncClient(timeout=120.0)
+    http_client = client or gh_http.client(timeout=120.0)
     try:
         resp = await _post(http_client, send_model, json_mode)
         if llm_provider == "opencode_go" and send_model == "deepseek-v4.1-flash-free" and resp.status_code == 429:

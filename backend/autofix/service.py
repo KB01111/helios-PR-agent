@@ -28,6 +28,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import datamodel as dm
     import github_app
     import store
@@ -395,7 +401,7 @@ async def _generate_llm_edits(
         {"role": "user", "content": "\n\n".join(parts)},
     ]
 
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=90.0)
     try:
         async with client_cm as http:
             payload: dict[str, Any] = {
@@ -712,7 +718,7 @@ async def run_pr_fix(
         return _save_fix_run(run)
 
     headers = _gh_headers(token)
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=60.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=60.0)
     async with client_cm as http:
         # 2. Fetch PR metadata & enforce fork safety
         pr_resp = await http.get(f"{GITHUB_API}/repos/{repo}/pulls/{pr_num}", headers=headers)

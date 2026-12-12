@@ -9,6 +9,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import github_app
     from design.config import changed_ui_files
     from design.capture import CaptureUnavailable, fetch_archive
@@ -150,7 +156,7 @@ async def run_impeccable_review(
         return _result(status="failed", logs=["impeccable: no GitHub token (App or GITHUB_TOKEN)."])
     headers = _headers(token)
     own_client = github_client is None
-    client = github_client or httpx.AsyncClient(timeout=45.0)
+    client = github_client or gh_http.client(timeout=45.0)
     cpu_seconds = 0.0
     attempted = False
     try:

@@ -21,6 +21,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import datamodel as dm
     import github_app
     import store
@@ -126,6 +132,13 @@ _UPDATABLE_SETTINGS = frozenset({
 _MAX_TREE_FILES = 4000
 _MAX_MODULES = 12
 _MAX_KEY_FILE_BYTES = 16_000
+# Git blobs are immutable, so text read for a blob SHA never goes stale. Caching
+# it means a re-index only downloads key files that actually changed.
+_BLOB_CACHE_TTL_S = 30 * 24 * 3600
+
+
+def _blob_cache_key(repo: str, blob_sha: str) -> str:
+    return f"wikiblob:{repo.lower()}:{blob_sha}"
 
 
 def _now_iso() -> str:
@@ -295,6 +308,13 @@ async def _fetch_file_text(
     *,
     blob_sha: str | None = None,
 ) -> str | None:
+    if blob_sha:
+        try:
+            cached = await store.arget(_blob_cache_key(repo, blob_sha))
+        except Exception:
+            cached = None
+        if isinstance(cached, str):
+            return cached
     try:
         if blob_sha:
             # Read the exact blob from the indexed tree instead of asking for
@@ -312,9 +332,15 @@ async def _fetch_file_text(
         if not isinstance(data, dict) or data.get("encoding") != "base64":
             return None
         raw = base64.b64decode(str(data.get("content") or ""), validate=False)
-        return raw[:_MAX_KEY_FILE_BYTES].decode("utf-8", errors="replace")
+        text = raw[:_MAX_KEY_FILE_BYTES].decode("utf-8", errors="replace")
     except Exception:
         return None
+    if blob_sha:
+        try:
+            await store.arset(_blob_cache_key(repo, blob_sha), text, ex=_BLOB_CACHE_TTL_S)
+        except Exception as exc:
+            log.debug("wiki: could not cache blob %s for %s (%s)", blob_sha[:12], repo, type(exc).__name__)
+    return text
 
 
 async def _synthesize_llm_overview(
@@ -369,7 +395,7 @@ async def _synthesize_llm_overview(
         {"role": "user", "content": prompt},
     ]
 
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=45.0)
     try:
         async with client_cm as http:
             resp = await http.post(
@@ -422,7 +448,7 @@ async def index_repo(
     headers = _gh_headers(token)
     ignored_paths = _norm_ignored_paths(settings.get("ignored_paths"))
 
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
+    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=45.0)
     async with client_cm as http:
         # 1. Fetch repository metadata & default branch
         meta_resp = await http.get(f"{GITHUB_API}/repos/{repo}", headers=headers)
@@ -767,7 +793,7 @@ async def ask_wiki(
             },
             {"role": "user", "content": "\n\n".join(ctx_parts)},
         ]
-        client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=45.0)
+        client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=45.0)
         try:
             async with client_cm as http:
                 resp = await http.post(

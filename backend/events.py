@@ -28,6 +28,10 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+try:  # cwd=backend
     import datamodel as dm
     import github_app
     import store
@@ -654,6 +658,15 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
 
 _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _GITHUB_API = "https://api.github.com"
+# Every `/review` and `@pr-agent` comment checks the commenter's permission.
+# Cache the answer briefly; a "no" expires faster so a new collaborator is not
+# locked out for long, and lookup failures are never cached.
+_PERM_ALLOW_TTL_S = 300
+_PERM_DENY_TTL_S = 60
+
+
+def _perm_cache_key(repo: str, actor: str) -> str:
+    return f"ghperm:{repo.lower()}:{actor.lower()}"
 
 
 async def _actor_has_write_permission(repo: str, actor: str) -> bool:
@@ -671,11 +684,16 @@ async def _actor_has_write_permission(repo: str, actor: str) -> bool:
         return False
     if not token:
         return False
+    cache_key = _perm_cache_key(repo, clean_actor)
     try:
-        import httpx
-
+        cached = await store.arget(cache_key)
+    except Exception:
+        cached = None
+    if cached in ("1", "0"):
+        return cached == "1"
+    try:
         url = f"{_GITHUB_API}/repos/{repo}/collaborators/{urllib.parse.quote(clean_actor, safe='')}/permission"
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with gh_http.client(timeout=10.0) as client:
             resp = await client.get(
                 url,
                 headers={
@@ -688,7 +706,14 @@ async def _actor_has_write_permission(repo: str, actor: str) -> bool:
             return False
         data = resp.json()
         perm = str(data.get("permission") or "").strip().lower() if isinstance(data, dict) else ""
-        return perm in _WRITE_PERMISSIONS
+        allowed = perm in _WRITE_PERMISSIONS
+        try:
+            await store.arset(
+                cache_key, "1" if allowed else "0", ex=_PERM_ALLOW_TTL_S if allowed else _PERM_DENY_TTL_S
+            )
+        except Exception as exc:
+            log.debug("events: could not cache permission for %s on %s (%s)", clean_actor, repo, type(exc).__name__)
+        return allowed
     except Exception as exc:
         log.warning("events: collaborator permission check failed for %s on %s (%s)", clean_actor, repo, type(exc).__name__)
         return False
@@ -934,4 +959,5 @@ async def _push(ctx: EventContext) -> dict[str, Any]:
         # Config is read from the base branch only; drop the cache so the next
         # review picks up the new rules.
         await asyncio.to_thread(store.rdelete, dm.repo_config_key(ctx.repo))
+        await asyncio.to_thread(store.rdelete, dm.repo_config_absent_key(ctx.repo, default))
     return {"config_invalidated": invalidated}

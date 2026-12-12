@@ -14,7 +14,12 @@ import logging
 import re
 from typing import Any, Literal
 
-import httpx
+
+try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 try:  # cwd=backend / PYTHONPATH=backend
@@ -32,6 +37,10 @@ log = logging.getLogger("pr-agent.review.config")
 
 CONFIG_FILENAMES: tuple[str, ...] = (".pragent.yaml", ".pragent.yml")
 REPO_CONFIG_TTL_S = 7 * 24 * 3600
+# Most repos have no config file. Remember that briefly so every readiness pass,
+# review and draft check does not re-probe both filenames (2 x HTTP 404).
+# Pushes to the default branch that touch a config file drop this marker.
+REPO_CONFIG_ABSENT_TTL_S = 10 * 60
 _MAX_CONFIG_BYTES = 64 * 1024
 _TOOL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
@@ -730,12 +739,17 @@ async def load_repo_config_with_source(
     github_token: str,
     *,
     client: Any = None,
+    use_absent_cache: bool = False,
 ) -> tuple[RepoConfig, str]:
     """Fetch `.pragent.yaml` or `.pragent.yml` from `base_ref` ONLY.
 
     Cached in Redis at `datamodel.repo_config_key(repo)` keyed by GitHub blob SHA.
     Returns `(RepoConfig, source)` where `source` is `"repo"` or `"default"`.
     Never reads from the PR head branch and never raises on malformed user config.
+
+    A ref with no config file is remembered for ``REPO_CONFIG_ABSENT_TTL_S``.
+    Hot paths (readiness, draft checks) pass ``use_absent_cache=True`` to skip
+    the re-probe; reviews always look again so a newly added file is honoured.
     """
     if not github_token or not base_ref:
         return RepoConfig(), "default"
@@ -747,8 +761,15 @@ async def load_repo_config_with_source(
         return RepoConfig(), "default"
 
     cache_key = dm.repo_config_key(repo)
+    absent_key = dm.repo_config_absent_key(repo, base_ref)
+    try:
+        if use_absent_cache and store.rget(absent_key):
+            return RepoConfig(), "default"
+    except Exception as exc:
+        log.debug("review.config: absent-marker lookup failed for %s (%s)", repo, type(exc).__name__)
     cached = store.rget_json(cache_key)
     cached_dict = cached if isinstance(cached, dict) else {}
+    all_absent = True
 
     headers = {
         "Accept": "application/vnd.github+json",
@@ -757,7 +778,7 @@ async def load_repo_config_with_source(
     }
 
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     try:
         for filename in CONFIG_FILENAMES:
             req_headers = dict(headers)
@@ -785,6 +806,7 @@ async def load_repo_config_with_source(
 
             if resp.status_code == 404:
                 continue
+            all_absent = False
             if resp.status_code != 200:
                 log.warning("review.config: GitHub returned HTTP %s for %s/%s@%s", resp.status_code, repo, filename, base_ref)
                 return RepoConfig(), "default"
@@ -835,6 +857,11 @@ async def load_repo_config_with_source(
         if own and hasattr(client, "aclose"):
             await client.aclose()
 
+    if all_absent:
+        try:
+            store.rset(absent_key, "1", ex=REPO_CONFIG_ABSENT_TTL_S)
+        except Exception as exc:
+            log.debug("review.config: could not cache absent config for %s (%s)", repo, type(exc).__name__)
     return RepoConfig(), "default"
 
 
@@ -844,9 +871,12 @@ async def load_repo_config(
     github_token: str,
     *,
     client: Any = None,
+    use_absent_cache: bool = False,
 ) -> RepoConfig:
     """Fetch `.pragent.yaml`/`.pragent.yml` from the PR's base branch only."""
-    cfg, _ = await load_repo_config_with_source(repo, base_ref, github_token, client=client)
+    cfg, _ = await load_repo_config_with_source(
+        repo, base_ref, github_token, client=client, use_absent_cache=use_absent_cache
+    )
     return cfg
 
 

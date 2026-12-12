@@ -43,6 +43,12 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend
+    import gh_http
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import gh_http  # type: ignore[no-redef]
+
+
+try:  # cwd=backend
     import store
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import store  # type: ignore[no-redef]
@@ -217,7 +223,7 @@ async def installation_id_for(repo: str, client: httpx.AsyncClient | None = None
     if cached:
         return cached
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     try:
         resp = await client.get(f"{GITHUB_API}/repos/{repo}/installation", headers=_app_headers())
         if resp.status_code == 404:
@@ -253,7 +259,7 @@ async def installation_token(installation_id: int, client: httpx.AsyncClient | N
     if cached:
         return cached
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     try:
         resp = await client.post(
             f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
@@ -426,7 +432,7 @@ async def health(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
             "install_url": install_url() if is_hosted() else None,
         }
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     out: dict[str, Any] = {
         "configured": True, "ok": False, "problems": [],
         "mode": app_mode(), "public": is_public(),
@@ -468,7 +474,7 @@ async def set_webhook_url(base_url: str, client: httpx.AsyncClient | None = None
     if secret:
         body["secret"] = secret
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     try:
         resp = await client.patch(f"{GITHUB_API}/app/hook/config", headers=_app_headers(), json=body)
         if resp.status_code != 200:
@@ -520,7 +526,7 @@ async def list_repositories(client: httpx.AsyncClient | None = None) -> dict[str
         return {"configured": False, "install_url": None, "repositories": [], "problems": [
             "GitHub App credentials are not set on the backend"]}
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15.0)
+    client = client or gh_http.client(timeout=15.0)
     repos: list[dict[str, Any]] = []
     problems: list[str] = []
     try:
