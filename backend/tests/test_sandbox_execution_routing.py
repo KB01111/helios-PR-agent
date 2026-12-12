@@ -1,7 +1,7 @@
 """Sandbox execution/routing fixes: test_command plumbing, honest exec, billing, doctor."""
 import asyncio
-import os
-import subprocess
+import shutil
+import subprocess  # nosec B404
 import sys
 import types
 from types import SimpleNamespace
@@ -272,6 +272,9 @@ CTX = {"repo": "o/r", "pr_number": 7, "sha": "a" * 40}
 
 @pytest.fixture()
 def local_sandbox(tmp_path):
+    shell = shutil.which("sh")
+    if not shell:
+        pytest.skip("local sandbox tests require sh")
     git = tmp_path / "git"
     git.write_bytes(
         b'#!/bin/sh\n'
@@ -284,8 +287,9 @@ def local_sandbox(tmp_path):
     git.chmod(0o755)
 
     def run(command):
-        return subprocess.run(
-            ["sh", "-c", 'export PATH="$PWD:$PATH"; exec "$@"', "sandbox", *command],
+        # Commands are constructed from local test fixtures.
+        return subprocess.run(  # nosec B603
+            [shell, "-c", 'export PATH="$PWD:$PATH"; exec "$@"', "sandbox", *command],
             cwd=tmp_path,
             capture_output=True, text=True, timeout=5,
         )
