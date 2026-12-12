@@ -366,23 +366,22 @@ def _repo_test_command(repo: str) -> str:
     this into a shell command, so a profile entry containing newlines/control
     characters, or longer than 500 chars, is rejected wholesale. Never raises.
     """
+    result = ""
     try:
         profile = memory_mod.get_repo_profile(repo)
-        if not isinstance(profile, dict):
-            return ""
-        commands = profile.get("test_commands")
-        if not isinstance(commands, (list, tuple)):
-            return ""
-        for entry in commands:
-            value = str(entry or "").strip()
-            if not value:
-                continue
-            if len(value) > 500 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-                return ""
-            return value
-        return ""
+        if isinstance(profile, dict):
+            commands = profile.get("test_commands")
+            if isinstance(commands, (list, tuple)):
+                for entry in commands:
+                    value = str(entry or "").strip()
+                    if not value:
+                        continue
+                    if len(value) <= 500 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                        result = value
+                    break
     except Exception:
-        return ""
+        result = ""
+    return result
 
 
 class ApproveBody(BaseModel):

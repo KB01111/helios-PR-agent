@@ -401,8 +401,8 @@ def test_ui_review_is_delivered_through_the_worker_and_replays_with_its_run_id(e
     assert submitted == [out["run_id"]]
     assert local == []  # not left to an in-process background task that a restart would lose
     agent_cfg, pr = durable.load(out["run_id"])
-    assert agent_cfg.get("runtime_mode", "review_only") == "review_only"
-    assert pr == {"repo": "Owner/Repo", "pr_number": 9, "sha": "b" * 40,
+    assert agent_cfg.get("runtime_mode", "review_only") == "review_only"  # nosec B101
+    assert pr == {"repo": "Owner/Repo", "pr_number": 9, "sha": "b" * 40,  # nosec B101
                   "action": "manual", "force_full": True, "test_command": "pytest -q"}
     assert store.rget_json(f"run:{out['run_id']}")["status"] == "queued"
 

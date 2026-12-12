@@ -50,16 +50,16 @@ def test_repo_test_command_first_non_empty(monkeypatch):
         main.memory_mod, "get_repo_profile",
         lambda repo: {"test_commands": ["", "  ", "  pytest -q  ", "npm test"]},
     )
-    assert main._repo_test_command("o/r") == "pytest -q"
+    assert main._repo_test_command("o/r") == "pytest -q"  # nosec B101
 
 
 def test_repo_test_command_no_profile_or_empty(monkeypatch):
     monkeypatch.setattr(main.memory_mod, "get_repo_profile", lambda repo: None)
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
     monkeypatch.setattr(main.memory_mod, "get_repo_profile", lambda repo: {"test_commands": []})
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
     monkeypatch.setattr(main.memory_mod, "get_repo_profile", lambda repo: {})
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
 
 
 def test_repo_test_command_rejects_unsafe_or_long(monkeypatch):
@@ -67,17 +67,17 @@ def test_repo_test_command_rejects_unsafe_or_long(monkeypatch):
         main.memory_mod, "get_repo_profile",
         lambda repo: {"test_commands": ["pytest\nrm -rf /"]},
     )
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
     monkeypatch.setattr(
         main.memory_mod, "get_repo_profile",
         lambda repo: {"test_commands": ["x" * 501]},
     )
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
     monkeypatch.setattr(
         main.memory_mod, "get_repo_profile",
         lambda repo: {"test_commands": ["pytest\x07"]},
     )
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
 
 
 def test_repo_test_command_never_raises(monkeypatch):
@@ -85,7 +85,7 @@ def test_repo_test_command_never_raises(monkeypatch):
         raise RuntimeError("store down")
 
     monkeypatch.setattr(main.memory_mod, "get_repo_profile", boom)
-    assert main._repo_test_command("o/r") == ""
+    assert main._repo_test_command("o/r") == ""  # nosec B101
 
 
 # ---- dispatch_run ----------------------------------------------------------
@@ -119,10 +119,10 @@ def test_dispatch_run_fills_test_command_and_persists_execution(monkeypatch):
         {"repo": "o/r", "pr_number": 7, "sha": "a" * 40},
         "r-dispatch",
     )
-    assert seen["test_command"] == "pytest -q"
-    assert seen["run_id"] == "r-dispatch"
+    assert seen["test_command"] == "pytest -q"  # nosec B101
+    assert seen["run_id"] == "r-dispatch"  # nosec B101
     record = store.rget_json("run:r-dispatch")
-    assert record["execution"] == {"exit_code": 0, "command": ["pytest -q"]}
+    assert record["execution"] == {"exit_code": 0, "command": ["pytest -q"]}  # nosec B101
 
 
 # ---- manual queued review --------------------------------------------------
@@ -159,17 +159,17 @@ def test_manual_queued_preserves_ephemeral_mode_and_job_fields(monkeypatch):
         headers={"Authorization": "Bearer admin-tok"},
         json={"queued": True, "force_full": True},
     )
-    assert out.status_code == 200, out.text
+    assert out.status_code == 200, out.text  # nosec B101
     body = out.json()
-    assert body["status"] == "queued" and body["durable"] is True
-    assert captured["cfg"]["runtime_mode"] == "ephemeral"  # not forced to review_only
-    assert captured["pr_job"] == {
+    assert body["status"] == "queued" and body["durable"] is True  # nosec B101
+    assert captured["cfg"]["runtime_mode"] == "ephemeral"  # not forced to review_only  # nosec B101
+    assert captured["pr_job"] == {  # nosec B101
         "repo": "Owner/Repo", "pr_number": 9, "sha": "c" * 40,
         "action": "manual", "force_full": True, "test_command": "pytest -q",
     }
     record = store.rget_json(f"run:{body['run_id']}")
-    assert record["agent_id"] == "eph-agent"
-    assert record["status"] == "queued"
+    assert record["agent_id"] == "eph-agent"  # nosec B101
+    assert record["status"] == "queued"  # nosec B101
 
 
 # ---- config_status ---------------------------------------------------------
@@ -179,20 +179,20 @@ def test_config_status_csb_alias_and_exec_enabled(monkeypatch):
     monkeypatch.setenv("CSB_API_KEY", "csb-token-123456")
     monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
     body = TestClient(main.app).get("/config/status").json()
-    assert body["codesandbox"]["configured"] is True
-    assert body["codesandbox"]["exec_enabled"] is True
+    assert body["codesandbox"]["configured"] is True  # nosec B101
+    assert body["codesandbox"]["exec_enabled"] is True  # nosec B101
 
     monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "0")
     body = TestClient(main.app).get("/config/status").json()
-    assert body["codesandbox"]["exec_enabled"] is False
+    assert body["codesandbox"]["exec_enabled"] is False  # nosec B101
 
 
 # ---- runtime_settings ------------------------------------------------------
 
 def test_runtime_settings_codesandbox_exec_validation():
-    assert "HELIOS_CODESANDBOX_EXEC" in rs.PLAIN_KEYS
-    assert rs._clean_value("HELIOS_CODESANDBOX_EXEC", "1") == "1"
-    assert rs._clean_value("HELIOS_CODESANDBOX_EXEC", "0") == "0"
+    assert "HELIOS_CODESANDBOX_EXEC" in rs.PLAIN_KEYS  # nosec B101
+    assert rs._clean_value("HELIOS_CODESANDBOX_EXEC", "1") == "1"  # nosec B101
+    assert rs._clean_value("HELIOS_CODESANDBOX_EXEC", "0") == "0"  # nosec B101
     with pytest.raises(rs.SettingsError, match="HELIOS_CODESANDBOX_EXEC must be 0 or 1"):
         rs._clean_value("HELIOS_CODESANDBOX_EXEC", "2")
     with pytest.raises(rs.SettingsError, match="HELIOS_CODESANDBOX_EXEC must be 0 or 1"):
@@ -208,22 +208,22 @@ def _doctor_ids():
 def test_doctor_codesandbox_provider_unconfigured(monkeypatch):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "codesandbox")
     problems = _doctor_ids()
-    assert problems["sandbox_provider_unconfigured"]["severity"] == "error"
-    assert "CODESANDBOX_API_TOKEN" in problems["sandbox_provider_unconfigured"]["fix"]
+    assert problems["sandbox_provider_unconfigured"]["severity"] == "error"  # nosec B101
+    assert "CODESANDBOX_API_TOKEN" in problems["sandbox_provider_unconfigured"]["fix"]  # nosec B101
 
 
 def test_doctor_codesandbox_exec_disabled_warning(monkeypatch):
     monkeypatch.setenv("CSB_API_KEY", "csb-token")
     problems = _doctor_ids()
-    assert problems["codesandbox_exec_disabled"]["severity"] == "warning"
-    assert "HELIOS_CODESANDBOX_EXEC=1" in problems["codesandbox_exec_disabled"]["fix"]
+    assert problems["codesandbox_exec_disabled"]["severity"] == "warning"  # nosec B101
+    assert "HELIOS_CODESANDBOX_EXEC=1" in problems["codesandbox_exec_disabled"]["fix"]  # nosec B101
 
 
 def test_doctor_codesandbox_node_and_sdk_missing(monkeypatch):
     monkeypatch.setenv("CSB_API_KEY", "csb-token")
     monkeypatch.setenv("HELIOS_CODESANDBOX_EXEC", "1")
     monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
-    assert "codesandbox_node_missing" in _doctor_ids()
+    assert "codesandbox_node_missing" in _doctor_ids()  # nosec B101
 
     class _FakePath:
         def __init__(self, *args):
@@ -238,12 +238,12 @@ def test_doctor_codesandbox_node_and_sdk_missing(monkeypatch):
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/usr/bin/node")
     monkeypatch.setattr(doctor, "Path", _FakePath)
     problems = _doctor_ids()
-    assert problems["codesandbox_sdk_missing"]["severity"] == "error"
-    assert "npm ci" in problems["codesandbox_sdk_missing"]["fix"]
+    assert problems["codesandbox_sdk_missing"]["severity"] == "error"  # nosec B101
+    assert "npm ci" in problems["codesandbox_sdk_missing"]["fix"]  # nosec B101
 
 
 def test_doctor_no_sandbox_config_no_problems():
-    assert doctor._sandbox_problems() == []
+    assert doctor._sandbox_problems() == []  # nosec B101
 
 
 # ---- vercel _build_command + exec honesty ----------------------------------
@@ -254,13 +254,13 @@ CTX = {"repo": "o/r", "pr_number": 7, "sha": "a" * 40}
 
 def test_vercel_build_command_with_test_command():
     cmd = vercel_build_command(AGENT, {**CTX, "test_command": "  pytest -q  "})
-    assert "{ pytest -q 2>&1; }" in cmd
-    assert "npm test" not in cmd
+    assert "{ pytest -q 2>&1; }" in cmd  # nosec B101
+    assert "npm test" not in cmd  # nosec B101
 
 
 def test_vercel_build_command_without_test_command_uses_default():
     cmd = vercel_build_command(AGENT, CTX)
-    assert "{ npm run lint 2>&1 || npm test 2>&1; }" in cmd
+    assert "{ npm run lint 2>&1 || npm test 2>&1; }" in cmd  # nosec B101
 
 
 class _Resp:
@@ -300,18 +300,18 @@ def test_vercel_exec_http_failure_falls_back_honestly(monkeypatch, fake_review):
     monkeypatch.setattr(vercel_mod.httpx, "AsyncClient", FakeClient)
     monkeypatch.setenv("VERCEL_TOKEN", "vercel-token")
     result = asyncio.run(vercel_mod.VercelSandboxProvider().run(AGENT, CTX))
-    assert result["provider"] == "vercel_sandbox"
-    assert result["status"] == "completed_fallback"  # failed exec must not report completed
-    assert result["cpu_seconds"] == 0.0
-    assert any("exec HTTP 500" in line for line in result["logs"])
-    assert any(kind == "DELETE" for kind, _url in calls)  # teardown still ran
+    assert result["provider"] == "vercel_sandbox"  # nosec B101
+    assert result["status"] == "completed_fallback"  # failed exec must not report completed  # nosec B101
+    assert result["cpu_seconds"] == 0.0  # nosec B101
+    assert any("exec HTTP 500" in line for line in result["logs"])  # nosec B101
+    assert any(kind == "DELETE" for kind, _url in calls)  # teardown still ran  # nosec B101
 
 
 # ---- box provider ----------------------------------------------------------
 
 def test_box_build_script_with_test_command():
     script = box_build_script(AGENT, {**CTX, "test_command": "pytest -q"})
-    assert "{ pytest -q 2>&1; } | head -40;" in script
+    assert "{ pytest -q 2>&1; } | head -40;" in script  # nosec B101
 
 
 def test_box_provider_completed_with_fake_sdk(monkeypatch):
@@ -350,27 +350,27 @@ def test_box_provider_completed_with_fake_sdk(monkeypatch):
 
     result = asyncio.run(UpstashBoxProvider().run(
         AGENT, {**CTX, "test_command": "pytest -q"}))
-    assert result["status"] == "completed"
-    assert result["provider"] == "upstash_box"
-    assert result["cpu_seconds"] > 0
-    assert "pytest passed" in result["diff"]
-    assert created == {"api_key": "box-key", "runtime": "node", "ttl": 600}
-    assert commands and "pytest -q" in commands[0]
-    assert commands[0].startswith("bash -c ")
-    assert deleted == [True]
+    assert result["status"] == "completed"  # nosec B101
+    assert result["provider"] == "upstash_box"  # nosec B101
+    assert result["cpu_seconds"] > 0  # nosec B101
+    assert "pytest passed" in result["diff"]  # nosec B101
+    assert created == {"api_key": "box-key", "runtime": "node", "ttl": 600}  # nosec B101
+    assert commands and "pytest -q" in commands[0]  # nosec B101
+    assert commands[0].startswith("bash -c ")  # nosec B101
+    assert deleted == [True]  # nosec B101
 
 
 def test_box_provider_missing_key_falls_back(monkeypatch, fake_review):
     monkeypatch.delenv("UPSTASH_BOX_API_KEY", raising=False)
     result = asyncio.run(UpstashBoxProvider().run(AGENT, CTX))
-    assert result["provider"] == "upstash_box"
-    assert result["status"] == "completed_fallback"
-    assert result["cpu_seconds"] == 0.0
-    assert any("missing" in line for line in result["logs"])
+    assert result["provider"] == "upstash_box"  # nosec B101
+    assert result["status"] == "completed_fallback"  # nosec B101
+    assert result["cpu_seconds"] == 0.0  # nosec B101
+    assert any("missing" in line for line in result["logs"])  # nosec B101
 
 
 def test_box_provider_has_no_rest_fallback():
-    assert not hasattr(UpstashBoxProvider, "_run_via_rest")
+    assert not hasattr(UpstashBoxProvider, "_run_via_rest")  # nosec B101
 
 
 # ---- router billing --------------------------------------------------------
@@ -414,8 +414,8 @@ def test_router_bills_verified_codesandbox_completed_fallback(monkeypatch):
     })
     router = SandboxRouter(None)
     result = asyncio.run(router.run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert result["status"] == "completed_fallback"
-    assert router._get_usage("codesandbox") == 7.5
+    assert result["status"] == "completed_fallback"  # nosec B101
+    assert router._get_usage("codesandbox") == 7.5  # nosec B101
 
 
 def test_router_does_not_bill_unverified_codesandbox_fallback(monkeypatch):
@@ -427,4 +427,4 @@ def test_router_does_not_bill_unverified_codesandbox_fallback(monkeypatch):
     })
     router = SandboxRouter(None)
     asyncio.run(router.run_pr_agent({"id": "a", "runtime_mode": "ephemeral"}, CTX))
-    assert router._get_usage("codesandbox") == 0.0
+    assert router._get_usage("codesandbox") == 0.0  # nosec B101

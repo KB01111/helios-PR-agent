@@ -382,10 +382,10 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
         "/repos/Owner/Allowed/pulls/3/review", headers=operator, json={"queued": True, "force_full": True}
     ).json()
     assert queued["status"] == "queued"
-    assert queued["durable"] is False
-    assert len(review_calls) == 2  # sync calls only; queued no longer uses the manual-review task
-    assert dispatched[-1][2] == queued["run_id"]
-    assert dispatched[-1][1] == {
+    assert queued["durable"] is False  # nosec B101
+    assert len(review_calls) == 2  # sync calls only; queued no longer uses the manual-review task  # nosec B101
+    assert dispatched[-1][2] == queued["run_id"]  # nosec B101
+    assert dispatched[-1][1] == {  # nosec B101
         "repo": "Owner/Allowed", "pr_number": 3, "sha": "d" * 40,
         "action": "manual", "force_full": True, "test_command": "pytest -q",
     }

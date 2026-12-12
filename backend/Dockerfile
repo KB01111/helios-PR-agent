@@ -16,7 +16,9 @@ RUN pip install -r requirements.txt
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*
 
 COPY . .
-RUN cd sandboxes && npm ci --omit=dev && node --version && test -d node_modules/@codesandbox/sdk && chmod -R a+rX node_modules
+WORKDIR /app/sandboxes
+RUN npm ci --omit=dev && node --version && test -d node_modules/@codesandbox/sdk && chmod -R a+rX node_modules
+WORKDIR /app
 RUN useradd --system --uid 10001 app && chown -R app /app
 USER app
 
