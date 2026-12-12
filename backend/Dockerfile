@@ -1,6 +1,7 @@
 # Self-hosted PR-Agent backend (Dokploy, Docker, any container host).
 # Build context: this directory.  docker build -t pr-agent-backend backend/
-FROM python:3.12-slim
+# Pin the Debian release so the apt nodejs version matches expectations.
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,8 +11,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
+# Node is needed at runtime for the CodeSandbox cloud exec helper
+# (node codesandbox_exec.mjs + @codesandbox/sdk; see sandboxes/).
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*
 
 COPY . .
+RUN cd sandboxes && npm ci --omit=dev && node --version && test -d node_modules/@codesandbox/sdk && chmod -R a+rX node_modules
 RUN useradd --system --uid 10001 app && chown -R app /app
 USER app
 

@@ -8,7 +8,9 @@ import store
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    for name in ("PI_DURABLE_URL", "PI_DURABLE_TOKEN", "REDIS_URL", "UPSTASH_REDIS_REST_URL"):
+    for name in ("PI_DURABLE_URL", "PI_DURABLE_TOKEN", "REDIS_URL", "UPSTASH_REDIS_REST_URL",
+                 "SANDBOX_DEFAULT_PROVIDER", "CODESANDBOX_API_TOKEN", "CODESANDBOX_TOKEN",
+                 "CSB_API_KEY", "HELIOS_CODESANDBOX_EXEC", "HELIOS_NODE_BIN"):
         monkeypatch.delenv(name, raising=False)
     doctor.reset_for_tests()
     yield

@@ -383,12 +383,21 @@ class SandboxRouter:
         result["logs"] = logs + result.get("logs", [])
         cpu = float(result.get("cpu_seconds") or 0.0)
         _status = str(result.get("status", ""))
+        _result_provider = result.get("provider")
         if (
-            result.get("provider") in ("upstash_box", "vercel_sandbox", "codesandbox")
+            _result_provider in ("upstash_box", "vercel_sandbox", "codesandbox")
             and cpu > 0
-            and _status == "completed"
+            and (
+                _status == "completed"
+                or (
+                    _result_provider == "codesandbox"
+                    and _status == "completed_fallback"
+                    and isinstance(result.get("execution"), dict)
+                    and result["execution"].get("exit_code") == 0
+                )
+            )
         ):
-            self._add_usage(result["provider"], cpu)
+            self._add_usage(_result_provider, cpu)
 
         result.setdefault("provider", provider)
         result.setdefault("status", "completed")

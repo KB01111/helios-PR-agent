@@ -1,19 +1,21 @@
-"""Upstash Box provider: warm-box reuse for interactive agent runs.
+"""Upstash Box provider: ephemeral box (via the ``upstash_box`` SDK) for agent runs.
 
-Best-effort implementation: tries the ``upstash_box`` Python SDK if
-installed, otherwise falls back to a REST attempt via httpx. If no
-``UPSTASH_BOX_API_KEY`` is configured or the Box API fails, it degrades
-gracefully to review-only logic (marked as provider ``upstash_box`` with
-an estimated CPU cost) and never raises.
+Execution goes through ``AsyncEphemeralBox`` (``upstash_box`` 0.4.x): create
+an ephemeral box, ``await box.exec.command(...)``, then delete it (bounded,
+with a deferred-cleanup log line on failure; the sandbox TTL is the
+backstop). This is the same proven pattern as ``backend/design/capture.py``.
+
+Fail-soft: if ``UPSTASH_BOX_API_KEY`` is missing or the SDK/exec fails, it
+degrades gracefully to review-only logic (marked as provider
+``upstash_box`` with status ``completed_fallback`` and 0 CPU) and never
+raises. There is no warm-box reuse.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-import re
-from typing import Any
-
-import httpx
+import time
 
 from .safety import safe_git_ref, safe_label, safe_repo, shell_quote
 
@@ -22,116 +24,58 @@ log = logging.getLogger(__name__)
 DIFF_TRUNCATE = 24000
 
 
-def _repo_box_name(repo: str) -> str:
-    safe = re.sub(r"[^a-zA-Z0-9-]", "-", repo).strip("-")[:48]
-    return f"pr-agent-{safe}" if safe else "pr-agent-default"
-
-
 class UpstashBoxProvider:
     provider_name = "upstash_box"
 
     async def run(self, agent_config: dict, pr_context: dict) -> dict:
         logs: list[str] = []
-        agent_name = agent_config.get("name", agent_config.get("id", "pr-agent"))
-        repo = pr_context.get("repo", "")
-        box_name = _repo_box_name(repo)
         api_key = os.environ.get("UPSTASH_BOX_API_KEY")
-
-        logs.append(f"upstash_box: reusing warm box '{box_name}' (1h idle free).")
 
         if not api_key:
             logs.append("upstash_box: UPSTASH_BOX_API_KEY missing — review fallback.")
             return await self._review_fallback(agent_config, pr_context, logs)
 
-        # Try SDK first (optional dependency).
+        logs.append("upstash_box: creating ephemeral box via SDK.")
         try:
-            from upstash_box import Box  # type: ignore
-
-            logs.append("upstash_box: SDK available, executing via SDK.")
-            result = await self._run_via_sdk(Box, api_key, box_name, agent_config, pr_context, logs)
+            result = await self._run_via_sdk(api_key, agent_config, pr_context, logs)
             return result
-        except ImportError:
-            logs.append("upstash_box: SDK not installed, trying REST.")
         except Exception as exc:
             logs.append(f"upstash_box: SDK error ({type(exc).__name__}) — review fallback.")
             return await self._review_fallback(agent_config, pr_context, logs)
 
-        try:
-            result = await self._run_via_rest(api_key, box_name, agent_config, pr_context, logs)
-            return result
-        except Exception as exc:
-            logs.append(f"upstash_box: REST error ({type(exc).__name__}) — review fallback.")
-            return await self._review_fallback(agent_config, pr_context, logs)
-
-    async def _run_via_sdk(self, Box: Any, api_key: str, box_name: str,
-                           agent_config: dict, pr_context: dict,
+    async def _run_via_sdk(self, api_key: str, agent_config: dict, pr_context: dict,
                            logs: list[str]) -> dict:
-        """Execute agent steps inside the warm box via the Python SDK."""
-        try:
-            box = Box(api_key=api_key, name=box_name)  # type: ignore[call-arg]
-            script = _build_script(agent_config, pr_context)
-            # SDK surface may vary; call generically and capture output.
-            if hasattr(box, "exec"):
-                out = box.exec(script)  # type: ignore[attr-defined]
-                if hasattr(out, "__await__"):
-                    out = await out
-                text = str(getattr(out, "output", out))
-            elif hasattr(box, "run"):
-                out = box.run(script)  # type: ignore[attr-defined]
-                if hasattr(out, "__await__"):
-                    out = await out
-                text = str(getattr(out, "output", out))
-            else:
-                raise RuntimeError("upstash_box SDK has no exec/run method")
-            logs.append(f"upstash_box: exec ok ({len(text)} chars output).")
-            logs.extend(text.splitlines()[:50])
-            return {
-                "provider": "upstash_box",
-                "status": "completed",
-                "logs": logs,
-                "diff": text[:DIFF_TRUNCATE],
-                "cpu_seconds": 60.0,
-                "pr_comment_posted": False,
-            }
-        except Exception as exc:
-            logs.append(f"upstash_box: SDK exec failed ({type(exc).__name__}).")
-            raise
+        """Execute agent steps inside an ephemeral box via the Python SDK."""
+        from upstash_box import AsyncEphemeralBox
 
-    async def _run_via_rest(self, api_key: str, box_name: str,
-                            agent_config: dict, pr_context: dict,
-                            logs: list[str]) -> dict:
-        """Best-effort generic Box REST exec attempt."""
-        script = _build_script(agent_config, pr_context)
-        endpoints = [
-            "https://api.upstash.com/v2/box/exec",
-            "https://api.upstash.com/box/exec",
-        ]
-        last_status: int | None = None
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            for url in endpoints:
+        started = time.monotonic()
+        box = await AsyncEphemeralBox.create(api_key=api_key, runtime="node", ttl=600)
+        async with box:
+            try:
+                script = _build_script(agent_config, pr_context)
+                result = await box.exec.command(
+                    "bash -c " + shell_quote(script) + '; printf "%s" "$?"'
+                )
+                text = str(result.result or "")
+                if result.status != "completed":
+                    raise RuntimeError(f"upstash_box exec status {result.status}")
+                elapsed = time.monotonic() - started
+                logs.append(f"upstash_box: exec ok ({len(text)} chars output).")
+                logs.extend(text.splitlines()[:50])
+                return {
+                    "provider": "upstash_box",
+                    "status": "completed",
+                    "logs": logs,
+                    "diff": text[:DIFF_TRUNCATE],
+                    "cpu_seconds": round(elapsed, 2),
+                    "pr_comment_posted": False,
+                }
+            finally:
                 try:
-                    resp = await client.post(
-                        url,
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        json={"name": box_name, "command": script},
-                    )
-                    last_status = resp.status_code
-                    if resp.status_code == 200:
-                        text = resp.text
-                        logs.append("upstash_box: REST exec ok.")
-                        logs.extend(text.splitlines()[:50])
-                        return {
-                            "provider": "upstash_box",
-                            "status": "completed",
-                            "logs": logs,
-                            "diff": text[:DIFF_TRUNCATE],
-                            "cpu_seconds": 60.0,
-                            "pr_comment_posted": False,
-                        }
-                    logs.append(f"upstash_box: REST {url} -> HTTP {resp.status_code}.")
-                except Exception as exc:
-                    logs.append(f"upstash_box: REST {url} error ({type(exc).__name__}).")
-        raise RuntimeError(f"Box REST exec failed (last HTTP {last_status})")
+                    async with asyncio.timeout(10):
+                        await box.delete()
+                except Exception:
+                    logs.append("upstash_box: Box cleanup deferred to the sandbox TTL.")
 
     async def _review_fallback(self, agent_config: dict, pr_context: dict,
                                logs: list[str]) -> dict:
@@ -161,8 +105,16 @@ def _build_script(agent_config: dict, pr_context: dict) -> str:
     agent_id = safe_label(agent_config.get("id") or agent_config.get("name"))
     echo_line = f"agent={agent_id} prompt={prompt[:200]}"
     clone_url = f"https://github.com/{repo}.git"
+    # test_command is server-derived from the repo profile (see
+    # main._repo_test_command), never webhook input; only a stripped
+    # single-line value is interpolated.
+    test_command = str(pr_context.get("test_command") or "").strip()
+    if test_command and "\n" not in test_command and "\r" not in test_command:
+        tail = f"{{ {test_command} 2>&1; }} | head -40;"
+    else:
+        tail = f"echo {shell_quote(echo_line)} | head -5"
     return (
         f"git clone --depth 50 {shell_quote(clone_url)} work 2>&1; "
         f"cd work && git fetch origin {shell_quote(ref)} 2>&1 | head -20 && git checkout FETCH_HEAD 2>&1 | head -5; "
-        f"echo {shell_quote(echo_line)} | head -5"
+        f"{tail}"
     )

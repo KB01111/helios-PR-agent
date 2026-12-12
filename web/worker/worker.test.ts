@@ -515,6 +515,28 @@ describe("handleApi role gate (remote JWKS stubbed)", () => {
     }
   });
 
+  it("backend 302 (e.g. Cloudflare Access redirect) -> 502 JSON detail, not a bare 302", async () => {
+    const f = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes("/.well-known/jwks.json")) {
+        return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(null, { status: 302, headers: { Location: "https://b.dev/cdn-cgi/access/login" } });
+    });
+    vi.stubGlobal("fetch", f);
+    try {
+      const tok = await tokenWithKid({ sub: "user_m", o: { id: "org_1", rol: "org:member" } });
+      const res = await handleApi(apiReq(tok, "/agents"), apiEnv());
+      expect(res.status).toBe(502);
+      expect(res.headers.get("Location")).toBeNull();
+      const body = (await res.json()) as { detail: string };
+      expect(body.detail).toMatch(/backend redirected \(HTTP 302\)/);
+      expect(body.detail).toMatch(/Cloudflare Access service token/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("/me includes tenantId, role and selfServe", async () => {
     stubFetch();
     try {

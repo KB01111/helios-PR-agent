@@ -47,7 +47,7 @@ _REFRESH_TTL_S = 10.0
 # Non-secret: safe to show back to the desktop app.
 PLAIN_KEYS: frozenset[str] = frozenset(
     {"LLM_PROVIDER", "LLM_MODEL", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID", "GITHUB_APP_ID", "GITHUB_APP_SLUG",
-     "SANDBOX_DEFAULT_PROVIDER", "CODESANDBOX_TEAM_ID", "CODESANDBOX_API_BASE"}
+     "SANDBOX_DEFAULT_PROVIDER", "CODESANDBOX_TEAM_ID", "CODESANDBOX_API_BASE", "HELIOS_CODESANDBOX_EXEC"}
 )
 # Encrypted at rest, never returned (only whether they are set).
 SECRET_KEYS: frozenset[str] = frozenset(
@@ -155,6 +155,9 @@ def _clean_value(key: str, raw: str) -> str:
         raise SettingsError("GITHUB_APP_ID must be numeric")
     elif key == "GITHUB_APP_SLUG" and not _SLUG_RE.match(value):
         raise SettingsError("GITHUB_APP_SLUG is not a valid App slug")
+    elif key == "HELIOS_CODESANDBOX_EXEC":
+        if value not in {"0", "1"}:
+            raise SettingsError("HELIOS_CODESANDBOX_EXEC must be 0 or 1")
     elif key == "SANDBOX_DEFAULT_PROVIDER":
         value = value.lower()
         if value not in {"auto", "vercel", "box", "codesandbox", "review_only"}:

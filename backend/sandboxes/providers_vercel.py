@@ -75,11 +75,14 @@ class VercelSandboxProvider:
             sandbox_id = str(data.get("id") or data.get("sandboxId") or "")
             logs.append(f"vercel_sandbox: ephemeral sandbox created id={sandbox_id[:12] or '?'}.")
 
+            if not sandbox_id:
+                raise RuntimeError("sandbox create returned no id")
+
             # 2. Exec agent steps
             output = ""
             try:
                 exec_resp = await client.post(
-                    f"{SANDBOX_API}/{sandbox_id}/exec" if sandbox_id else f"{SANDBOX_API}/exec",
+                    f"{SANDBOX_API}/{sandbox_id}/exec",
                     headers=headers,
                     params=params,
                     json={"command": ["sh", "-c", script]},
@@ -91,8 +94,14 @@ class VercelSandboxProvider:
                 else:
                     logs.append(f"vercel_sandbox: exec HTTP {exec_resp.status_code}.")
                     output = exec_resp.text
+                    # Honest failure: caller (run) falls back to review-only
+                    # instead of reporting a failed exec as completed.
+                    raise RuntimeError(f"sandbox exec HTTP {exec_resp.status_code}")
+            except RuntimeError:
+                raise
             except Exception as exc:
                 logs.append(f"vercel_sandbox: exec error ({type(exc).__name__}).")
+                raise
             finally:
                 # 3. Teardown always runs, on its own client and task, so
                 # cancellation (or closing this client) can't interrupt it.
@@ -145,9 +154,17 @@ def _build_command(agent_config: dict, pr_context: dict) -> str:
     sha = safe_git_ref(pr_context.get("sha", ""))
     agent_id = safe_label(agent_config.get("id") or agent_config.get("name"))
     clone_url = f"https://github.com/{repo}.git"
+    # test_command is server-derived from the repo profile (see
+    # main._repo_test_command), never webhook input; only a stripped
+    # single-line value is interpolated.
+    test_command = str(pr_context.get("test_command") or "").strip()
+    if test_command and "\n" not in test_command and "\r" not in test_command:
+        test_segment = f"{{ {test_command} 2>&1; }}"
+    else:
+        test_segment = "{ npm run lint 2>&1 || npm test 2>&1; }"
     return (
         f"git clone --depth 50 {shell_quote(clone_url)} work 2>&1 | head -5; "
         f"cd work && git checkout {shell_quote(sha)} 2>&1 | head -5; "
-        f"{{ npm run lint 2>&1 || npm test 2>&1; }} | head -40; "
+        f"{test_segment} | head -40; "
         f"echo {shell_quote(f'agent={agent_id} done')}"
     )
