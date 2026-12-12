@@ -22,7 +22,7 @@ const clerkAppearance = {
     colorDanger: "var(--destructive)",
     colorSuccess: "var(--success)",
     colorRing: "var(--ring)",
-    borderRadius: "0.625rem",
+    borderRadius: "0.5rem",
     fontFamily: '"Plus Jakarta Sans", "Inter Variable", ui-sans-serif, system-ui, sans-serif',
   },
 };

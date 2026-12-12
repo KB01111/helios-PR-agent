@@ -205,7 +205,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
             label: "Generation",
             value:
               data.generation != null ? (
-                <span className="font-mono tabular-nums">{String(data.generation)}</span>
+                <span className="tabular-nums">{String(data.generation)}</span>
               ) : (
                 <span className="text-muted-foreground">Not reported</span>
               ),
@@ -227,7 +227,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
           { label: "Budget mode", value: budgetMode ?? <span className="text-muted-foreground">Not reported</span> },
           {
             label: "Budget remaining",
-            value: budgetRemaining ? <span className="font-mono tabular-nums">{budgetRemaining}</span> : <span className="text-muted-foreground">Not reported</span>,
+            value: budgetRemaining ? <span className="tabular-nums">{budgetRemaining}</span> : <span className="text-muted-foreground">Not reported</span>,
           },
         ]}
       />
@@ -273,7 +273,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium text-foreground">Validation:</span>
                 {validationCounts.map(([state, n]) => (
-                  <Badge key={state} className="font-mono tabular-nums">
+                  <Badge key={state} className="tabular-nums">
                     {humanize(state)} ×{n}
                   </Badge>
                 ))}
@@ -281,7 +281,7 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium text-foreground">Remediation:</span>
                 {remediationCounts.map(([state, n]) => (
-                  <Badge key={state} className="font-mono tabular-nums">
+                  <Badge key={state} className="tabular-nums">
                     {humanize(state)} ×{n}
                   </Badge>
                 ))}

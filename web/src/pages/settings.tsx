@@ -41,8 +41,8 @@ const PROVIDERS = [
     label: "OpenRouter",
     key: "OPENROUTER_API_KEY",
     presets: [
-      { id: "thinkingmachines/inkling-2-small:free", label: "Inkling 2 Small (free default)" },
-      { id: "openrouter/free", label: "OpenRouter Auto Free" },
+      { id: "meta/muse-ember-1.1:free", label: "Muse Ember 1.1 Free (default)" },
+      { id: "thinkingmachines/inkling-2-small:free", label: "Inkling 2 Small (free fallback)" },
       { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
       { id: "openai/gpt-4.1-mini", label: "GPT-4.1 Mini" },
     ],
@@ -509,7 +509,7 @@ export default function SettingsPage() {
           title="Encrypted secrets"
           description="Write-only (Fernet-encrypted in Redis). Click any row to set or update."
           badge={
-            <Badge tone="neutral" className="font-mono tabular-nums">
+            <Badge tone="neutral" className="tabular-nums">
               {secretsConfiguredCount}/{secretEntries.length} set
             </Badge>
           }
@@ -749,7 +749,7 @@ export default function SettingsPage() {
           description="Run live checks from the backend without exposing secrets."
           badge={
             testedValues.length > 0 ? (
-              <Badge tone={passedTests === testedValues.length ? "success" : "warning"} className="font-mono tabular-nums">
+              <Badge tone={passedTests === testedValues.length ? "success" : "warning"} className="tabular-nums">
                 {passedTests}/{testedValues.length} passed
               </Badge>
             ) : undefined

@@ -43,10 +43,10 @@ import { AiFixDialog, BAND } from "./inbox";
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
 const SEV_EDGE: Record<Finding["severity"], string> = {
-  critical: "border-l-destructive",
-  major: "border-l-warning",
-  minor: "border-l-info/70",
-  nit: "border-l-border",
+  critical: "border-destructive/40",
+  major: "border-warning/40",
+  minor: "border-border",
+  nit: "border-border",
 };
 
 function parsePath(path: string): { owner: string; repoName: string; repo: string; prNumber: number } | null {
@@ -363,7 +363,7 @@ export default function PrDetailPage() {
                   return (
                     <tr key={`${p}-${i}`} className="border-b border-border/60 last:border-0">
                       <td className="px-3 py-2 font-mono text-foreground">{p || "—"}</td>
-                      <td className="px-3 py-2 font-mono tabular-nums whitespace-nowrap">
+                      <td className="px-3 py-2 tabular-nums whitespace-nowrap">
                         {adds != null || dels != null ? <><span className="text-success">+{adds ?? 0}</span> <span className="text-destructive">-{dels ?? 0}</span></> : ch != null ? `${ch} lines` : "—"}
                       </td>
                       <td className="px-3 py-2 text-muted-foreground">{desc || "—"}</td>
@@ -405,7 +405,7 @@ export default function PrDetailPage() {
             {shownFindings.map((f) => {
               const location = `${f.file}:${f.start_line}${f.end_line > f.start_line ? `-${f.end_line}` : ""}`;
               return (
-                <li key={f.fingerprint} className={cn("surface-panel rounded-xl border border-border border-l-2 bg-card p-4 text-sm", SEV_EDGE[f.severity] ?? SEV_EDGE.minor)}>
+                <li key={f.fingerprint} className={cn("surface-panel rounded-xl border bg-card p-4 text-sm", SEV_EDGE[f.severity] ?? SEV_EDGE.minor)}>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge><Badge>{f.category}</Badge>
                     {f.source === "tool" && <Badge tone="info"><Wrench className="size-3" /> static scanner</Badge>}

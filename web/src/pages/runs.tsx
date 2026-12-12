@@ -214,7 +214,7 @@ export default function RunsPage() {
       <PageTitle
         title="Review runs"
         badge={
-          <Badge tone={counts.failed > 0 ? "danger" : counts.queued > 0 ? "warning" : "neutral"} className="font-mono tabular-nums">
+          <Badge tone={counts.failed > 0 ? "danger" : counts.queued > 0 ? "warning" : "neutral"} className="tabular-nums">
             {counts.all} recorded
           </Badge>
         }
@@ -234,7 +234,7 @@ export default function RunsPage() {
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="kpi-strip grid grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Total runs"
           value={counts.all}

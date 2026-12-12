@@ -1690,7 +1690,7 @@ function WikiWorkspaceContent({
                               </div>
                             </div>
                             <div className="flex items-center gap-2 text-xs">
-                              <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                              <Badge tone={confidenceTone(pct)} className="tabular-nums">
                                 {pct}% conf
                               </Badge>
                             </div>
@@ -2138,7 +2138,7 @@ function ConventionsSection({
                             {g}
                           </CodeChip>
                         ))}
-                        <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                        <Badge tone={confidenceTone(pct)} className="tabular-nums">
                           {pct}% confidence
                         </Badge>
                         <span className="text-muted-foreground">
@@ -2339,7 +2339,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
                           {g}
                         </CodeChip>
                       ))}
-                      <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                      <Badge tone={confidenceTone(pct)} className="tabular-nums">
                         {pct}% conf
                       </Badge>
                       <span className="text-muted-foreground">
@@ -2371,7 +2371,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
                 <div key={cat} className="grid gap-1">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-mono text-foreground">{cat}</span>
-                    <span className="font-mono tabular-nums text-muted-foreground">{count}</span>
+                    <span className="tabular-nums text-muted-foreground">{count}</span>
                   </div>
                   <ProgressBar value={count} max={maxCat} tone="accent" />
                 </div>

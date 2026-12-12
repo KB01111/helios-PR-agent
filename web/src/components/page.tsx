@@ -5,7 +5,6 @@ export function PageTitle({
   title,
   description,
   actions,
-  eyebrow,
   badge,
   meta,
   className,
@@ -13,18 +12,18 @@ export function PageTitle({
   title: string;
   description?: ReactNode;
   actions?: ReactNode;
+  /** @deprecated The breadcrumb in the top bar already names the section; ignored. */
   eyebrow?: ReactNode;
   badge?: ReactNode;
   meta?: ReactNode;
   className?: string;
 }) {
   return (
-    <div className={cn("mb-6 flex flex-col gap-3 border-b border-border/70 pb-5", className)}>
-      <div className="flex flex-wrap items-end justify-between gap-4">
+    <div className={cn("mb-6 flex flex-col gap-3", className)}>
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
         <div className="min-w-0">
-          {eyebrow && <div className="mb-1 text-xs font-medium text-muted-foreground">{eyebrow}</div>}
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">{title}</h1>
             {badge}
           </div>
           {description && <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-muted-foreground">{description}</p>}

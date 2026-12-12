@@ -71,16 +71,12 @@ export function CardHeader({
   className?: string;
 }) {
   return (
-    <div className={cn("flex flex-wrap items-start justify-between gap-3 border-b border-border/80 px-5 py-4", className)}>
+    <div className={cn("flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/60 px-5 py-3.5", className)}>
       <div className="flex min-w-0 items-start gap-2.5">
-        {icon && (
-          <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-surface-subtle text-muted-foreground [&_svg]:size-4">
-            {icon}
-          </div>
-        )}
+        {icon && <div className="mt-[3px] shrink-0 text-muted-foreground [&_svg]:size-4">{icon}</div>}
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{title}</h2>
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>
             {badge}
           </div>
           {description && <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</p>}
@@ -125,7 +121,7 @@ export function Input({ className, ...p }: ComponentProps<"input">) {
     <input
       {...p}
       className={cn(
-        "h-9 w-full min-w-0 rounded-lg border border-input bg-surface-subtle/80 px-3 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring/25 aria-[invalid=true]:border-destructive",
+        "h-9 w-full min-w-0 rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 aria-[invalid=true]:border-destructive",
         className,
       )}
     />
@@ -137,7 +133,7 @@ export function Textarea({ className, ...p }: ComponentProps<"textarea">) {
     <textarea
       {...p}
       className={cn(
-        "min-h-20 w-full rounded-lg border border-input bg-surface-subtle/80 px-3 py-2 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring/25",
+        "min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground shadow-2xs transition-colors outline-none placeholder:text-muted-foreground/75 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
         className,
       )}
     />
@@ -149,7 +145,7 @@ export function Select({ className, ...p }: ComponentProps<"select">) {
     <select
       {...p}
       className={cn(
-        "h-9 rounded-lg border border-input bg-card px-2.5 text-sm text-foreground shadow-2xs transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
+        "h-9 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground shadow-2xs transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25",
         className,
       )}
     />
@@ -313,29 +309,25 @@ export function KpiCard({
   className?: string;
 }) {
   const iconTone: Record<Tone, string> = {
-    neutral: "bg-surface-subtle text-muted-foreground border-border/80",
-    success: "bg-success/10 text-success border-success/20",
-    warning: "bg-warning/10 text-warning border-warning/20",
-    danger: "bg-destructive/10 text-destructive border-destructive/20",
-    info: "bg-info/10 text-info border-info/20",
-    accent: "bg-primary/10 text-primary-ink border-primary/20",
+    neutral: "text-muted-foreground",
+    success: "text-success",
+    warning: "text-warning",
+    danger: "text-destructive",
+    info: "text-info",
+    accent: "text-primary-ink",
   };
 
   const inner = (
     <>
-      <div className="flex items-start justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{label}</span>
-        {icon && (
-          <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border [&_svg]:size-3.5", iconTone[tone])}>
-            {icon}
-          </span>
-        )}
+      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        {icon && <span className={cn("shrink-0 [&_svg]:size-3.5", iconTone[tone])}>{icon}</span>}
+        <span className="truncate">{label}</span>
       </div>
-      <div className="mt-2 flex items-baseline justify-between gap-2">
-        <div className="font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</div>
+      <div className="mt-2 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+        <div className="text-[1.7rem] leading-none font-semibold tracking-tight tabular-nums text-foreground">{value}</div>
         {delta && <Badge tone={delta.tone ?? "neutral"}>{delta.label}</Badge>}
       </div>
-      {hint && <p className="mt-1.5 text-xs text-muted-foreground">{hint}</p>}
+      {hint && <p className="mt-2 text-xs leading-snug text-muted-foreground">{hint}</p>}
     </>
   );
 
@@ -345,7 +337,7 @@ export function KpiCard({
         type="button"
         onClick={onClick}
         className={cn(
-          "surface-panel group w-full cursor-pointer rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/40 hover:bg-surface-elevated focus-visible:ring-2 focus-visible:ring-ring/60",
+          "surface-panel group w-full cursor-pointer rounded-xl border border-border bg-card p-4 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring/60",
           className,
         )}
       >
@@ -361,12 +353,7 @@ export const StatCard = KpiCard;
 
 export function FilterBar({ children, actions, className }: { children: ReactNode; actions?: ReactNode; className?: string }) {
   return (
-    <div
-      className={cn(
-        "flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-surface-subtle/60 px-3 py-2.5",
-        className,
-      )}
-    >
+    <div className={cn("flex flex-wrap items-center justify-between gap-2.5", className)}>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{children}</div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>

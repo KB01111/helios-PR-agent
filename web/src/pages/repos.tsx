@@ -257,7 +257,7 @@ export default function ReposPage() {
         title="Repositories"
         badge={
           <StatusPill tone={enabledCount > 0 ? "success" : "neutral"}>
-            <span className="font-mono tabular-nums">
+            <span className="tabular-nums">
               {enabledCount}/{rows.length}
             </span>{" "}
             active
@@ -346,7 +346,7 @@ export default function ReposPage() {
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="kpi-strip grid sm:grid-cols-3">
         <KpiCard
           label="Active repositories"
           value={enabledCount}
