@@ -132,8 +132,8 @@ def test_review_only_mode_unaffected_by_preference(monkeypatch, providers):
 def test_interactive_mode_unaffected_by_preference(monkeypatch, providers):
     monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "codesandbox")
     result = asyncio.run(SandboxRouter(None).run_pr_agent({"id": "a", "runtime_mode": "interactive"}, CTX))
-    assert providers == ["upstash_box", "review_only"]
-    assert result["provider"] == "upstash_box"
+    assert providers == ["upstash_box", "review_only"]  # nosec B101
+    assert result["provider"] == "upstash_box"  # nosec B101
 
 
 def test_review_only_preference_honored_for_ephemeral(monkeypatch, providers):
