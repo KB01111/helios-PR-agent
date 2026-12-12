@@ -3,6 +3,8 @@
   "name": "pr-agent-dashboard",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // Production hostname (zone kbhelios.dpdns.org must be on this Cloudflare account).
+  "routes": [{ "pattern": "dashboard.kbhelios.dpdns.org", "custom_domain": true }],
   "assets": {
     "not_found_handling": "single-page-application",
     // Only the API runs the Worker; everything else is a static asset.
