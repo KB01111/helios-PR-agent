@@ -409,7 +409,9 @@ def _safety_reasons(pr_title: str, files: list[dict[str, Any]]) -> list[str]:
         flags = [str(x) for x in (f.get("flags") or [])]
         flagged = any(fl in flags for fl in decider.SAFETY_FLAGS)
         if flagged or decider._kind(path) == "sensitive":
-            reasons.append(f"`{path}` ({_safety_label(path, flags)})")
+            # Paths are attacker-controlled: strip anything that could break the code span or inject links/newlines.
+            safe_path = re.sub(r"[`\[\]()<>\r\n]", "", path)[:120]
+            reasons.append(f"`{safe_path}` ({_safety_label(path, flags)})")
     if len(reasons) > _SAFETY_REASON_LIMIT:
         extra = len(reasons) - _SAFETY_REASON_LIMIT
         reasons = reasons[:_SAFETY_REASON_LIMIT] + [f"and {extra} more"]

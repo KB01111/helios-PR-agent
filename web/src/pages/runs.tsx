@@ -242,7 +242,7 @@ export default function RunsPage() {
           icon={<PlayCircle />}
           tone="accent"
           onClick={() => setTab("all")}
-          className={tab === "all" ? "border-primary/45" : undefined}
+          selected={tab === "all"}
         />
         <KpiCard
           label="Queued"
@@ -251,7 +251,7 @@ export default function RunsPage() {
           icon={<Clock />}
           tone={counts.queued > 0 ? "warning" : "neutral"}
           onClick={() => setTab("queued")}
-          className={tab === "queued" ? "border-warning/50" : undefined}
+          selected={tab === "queued"}
         />
         <KpiCard
           label="Completed"
@@ -260,7 +260,7 @@ export default function RunsPage() {
           icon={<CheckCircle />}
           tone="success"
           onClick={() => setTab("completed")}
-          className={tab === "completed" ? "border-success/50" : undefined}
+          selected={tab === "completed"}
         />
         <KpiCard
           label="Failed"
@@ -269,7 +269,7 @@ export default function RunsPage() {
           icon={<Warning />}
           tone={counts.failed > 0 ? "danger" : "neutral"}
           onClick={() => setTab("failed")}
-          className={tab === "failed" ? "border-destructive/50" : undefined}
+          selected={tab === "failed"}
         />
       </div>
 

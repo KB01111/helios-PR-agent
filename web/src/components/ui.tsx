@@ -297,6 +297,7 @@ export function KpiCard({
   icon,
   tone = "neutral",
   onClick,
+  selected,
   className,
 }: {
   label: string;
@@ -306,6 +307,8 @@ export function KpiCard({
   icon?: ReactNode;
   tone?: Tone;
   onClick?: () => void;
+  /** Marks a clickable KPI as the active filter (announced + washed in a strip). */
+  selected?: boolean;
   className?: string;
 }) {
   const iconTone: Record<Tone, string> = {
@@ -336,6 +339,7 @@ export function KpiCard({
       <button
         type="button"
         onClick={onClick}
+        aria-pressed={selected}
         className={cn(
           "surface-panel group w-full cursor-pointer rounded-xl border border-border bg-card p-4 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring/60",
           className,

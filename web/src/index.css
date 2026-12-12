@@ -174,10 +174,20 @@
   box-shadow: none;
 }
 
+.dark .kpi-strip > * {
+  box-shadow: none;
+}
+
+/* Two-column strips only: let an odd last cell fill the row instead of exposing the divider colour. */
 @media (max-width: 1023px) {
-  .kpi-strip > :last-child:nth-child(odd) {
+  .kpi-strip.grid-cols-2 > :last-child:nth-child(odd) {
     grid-column: 1 / -1;
   }
+}
+
+/* Selected KPI cell (the border is removed inside a strip, so use a wash). */
+.kpi-strip > [aria-pressed="true"] {
+  background: color-mix(in oklab, var(--primary) 9%, var(--card));
 }
 
 .surface-elevated-shadow {

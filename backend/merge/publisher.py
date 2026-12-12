@@ -187,7 +187,7 @@ def get_stored_readiness(repo: str, pr_number: int) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def _readiness_summary(report: dm.ReadinessReport) -> str:
+def _readiness_summary(report: dm.ReadinessReport, *, partial: bool = False) -> str:
     """One-line plain-English verdict so the comment explains the score at a glance."""
     open_items = [i for i in report.items if not i.done]
     blockers = sum(1 for i in open_items if i.kind == "blocker")
@@ -197,6 +197,8 @@ def _readiness_summary(report: dm.ReadinessReport) -> str:
     def plural(n: int, word: str) -> str:
         return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
+    if partial and report.band in ("ready", "ready_with_nits"):
+        return ""  # never claim readiness while signals are missing
     if report.band == "ready":
         return "> **Ready to merge.**" + (f" {plural(nits, 'optional suggestion')} remaining." if nits else "")
     if report.band == "ready_with_nits":
@@ -211,6 +213,11 @@ def _readiness_summary(report: dm.ReadinessReport) -> str:
         return (
             f"> **Not ready to merge:** {plural(blockers, 'blocker')} must be resolved first "
             f"(any open blocker caps the score below 50).{tail}"
+        )
+    if report.band == "blocked":
+        return (
+            f"> **Not ready to merge:** the readiness score ({report.score}/100) is below the blocking floor "
+            f"({plural(should_fix, 'should-fix item')} and {plural(nits, 'nice-to-have')} open)."
         )
     if should_fix or nits:
         return f"> **Needs work:** {plural(should_fix, 'should-fix item')} and {plural(nits, 'nice-to-have')} open."
@@ -239,7 +246,7 @@ def render_readiness_comment(
         )
         lines.append("")
 
-    summary = _readiness_summary(report)
+    summary = _readiness_summary(report, partial=bool(incomplete))
     if summary:
         lines.append(summary)
         lines.append("")

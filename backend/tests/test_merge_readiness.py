@@ -1830,7 +1830,28 @@ def test_readiness_comment_explains_safety_blocker_and_verdict():
     md = render_readiness_comment(report)
     assert "Not ready to merge:** 1 blocker must be resolved first" in md
     assert "flagged: `.github/workflows/pr-agent.yml` (CI workflow)" in md
-    assert "human reviewer must approve the current commit" in md
+    assert "approval of the current commit" in md
 
     ready = render_readiness_comment(compute_readiness(REPO, 5, SHA, MergeSignals()))
     assert "**Ready to merge.**" in ready
+
+
+def test_readiness_summary_edge_cases():
+    # Score-based "blocked" without hard-blocker items is not described as "Needs work".
+    majors = [{"severity": "major", "category": "bug", "title": f"m{i}"} for i in range(5)]
+    report = compute_readiness(REPO, 5, SHA, MergeSignals(open_findings=majors))
+    assert report.band == "blocked"
+    assert "Not ready to merge" in render_readiness_comment(report)
+
+    # No affirmative verdict while signals are incomplete.
+    clean = compute_readiness(REPO, 5, SHA, MergeSignals())
+    md = render_readiness_comment(clean, incomplete_signals=["reviews"])
+    assert "Ready to merge" not in md
+
+
+def test_safety_reasons_sanitise_attacker_controlled_paths():
+    from merge.signals import _safety_reasons
+
+    files = [{"filename": ".github/workflows/x`](https://evil.example)\n.yml", "patch": "+a"}]
+    reasons = _safety_reasons("t", files)
+    assert reasons and "](" not in reasons[0] and "\n" not in reasons[0]

@@ -5,7 +5,7 @@
 //   GITHUB_TOKEN=...             (required, needs repo + pull-request read/write)
 //   OPENROUTER_API_KEY=...       (required)
 //   REPOS="owner/repo,owner/repo2" (required)
-//   BOX_NAME="pr-agent-runner"   MODEL="thinkingmachines/inkling-2-small:free"
+//   BOX_NAME="pr-agent-runner"   MODEL="meta/muse-ember-1.1:free"
 //   PR_CRON="*/15 * * * *"      (5-field UTC cron; default every 15 min)
 //   BOX_SIZE="small"
 //   BACKEND_URL / BACKEND_API_TOKEN  (optional) let the box claim each PR head commit at
@@ -21,7 +21,7 @@ import { Box } from "@upstash/box";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MODE_STATUS = process.argv.includes("--status");
 const BOX_NAME = process.env.BOX_NAME || "pr-agent-runner";
-const MODEL = process.env.MODEL || "thinkingmachines/inkling-2-small:free";
+const MODEL = process.env.MODEL || "meta/muse-ember-1.1:free";
 const PR_CRON = process.env.PR_CRON || "*/15 * * * *";
 const BOX_SIZE = process.env.BOX_SIZE || "small";
 const RUN_CMD = "python3 /workspace/home/auto-review.py >> /workspace/home/auto-review.log 2>&1";
