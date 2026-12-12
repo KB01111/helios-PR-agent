@@ -53,20 +53,21 @@ export const BAND: Record<Band, { label: string; tone: "success" | "info" | "war
   blocked: { label: "Blocked", tone: "danger" },
 };
 
-const BAND_EDGE: Record<Band, string> = {
-  ready: "border-l-success/65",
-  ready_with_nits: "border-l-info/65",
-  needs_work: "border-l-warning/75",
-  blocked: "border-l-destructive",
+/** Row wash for a PR that needs a human: a tint, not a side bar. */
+const BAND_WASH: Record<Band, string> = {
+  ready: "",
+  ready_with_nits: "",
+  needs_work: "",
+  blocked: "bg-destructive/[0.045]",
 };
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
 
 const SEV_EDGE: Record<Finding["severity"], string> = {
-  critical: "border-l-destructive",
-  major: "border-l-warning",
-  minor: "border-l-info/70",
-  nit: "border-l-border",
+  critical: "border-destructive/40",
+  major: "border-warning/40",
+  minor: "border-border",
+  nit: "border-border",
 };
 
 const DISMISS_PRESETS = [
@@ -166,7 +167,7 @@ export default function InboxPage() {
       <PageTitle
         title="PR inbox"
         badge={
-          <Badge tone={bandCounts.blocked > 0 ? "danger" : "neutral"} className="font-mono tabular-nums">
+          <Badge tone={bandCounts.blocked > 0 ? "danger" : "neutral"} className="tabular-nums">
             {items.length} PR{items.length === 1 ? "" : "s"}
           </Badge>
         }
@@ -174,9 +175,6 @@ export default function InboxPage() {
         className="mb-0"
         actions={
           <>
-            <Button onClick={() => setReviewOpen(true)}>
-              <Sparkle /> Review a PR
-            </Button>
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
               <ArrowsClockwise /> Refresh
             </Button>
@@ -303,11 +301,11 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
   const api = useApi();
   const { busy, run } = useAction();
   const band = BAND[pr.band] ?? BAND.needs_work;
-  const edge = BAND_EDGE[pr.band] ?? BAND_EDGE.needs_work;
+  const wash = BAND_WASH[pr.band] ?? "";
   const counts = pr.findings_counts;
 
   return (
-    <li className={cn("border-l-2 transition-colors", open || pr.band === "blocked" ? edge : "border-l-transparent")}>
+    <li className={cn("transition-colors", wash)}>
       <div
         className={cn(
           "flex flex-wrap items-center gap-3 px-4 py-3.5 transition-colors",
@@ -335,17 +333,17 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
         <div className="flex flex-wrap items-center gap-1.5">
           <StatusPill tone={band.tone}>{band.label}</StatusPill>
           {counts.critical > 0 && (
-            <Badge tone="danger" className="font-mono tabular-nums">
+            <Badge tone="danger" className="tabular-nums">
               {counts.critical} critical
             </Badge>
           )}
           {counts.major > 0 && (
-            <Badge tone="warning" className="font-mono tabular-nums">
+            <Badge tone="warning" className="tabular-nums">
               {counts.major} major
             </Badge>
           )}
           {counts.minor + counts.nit > 0 && (
-            <Badge className="font-mono tabular-nums">{counts.minor + counts.nit} minor</Badge>
+            <Badge className="tabular-nums">{counts.minor + counts.nit} minor</Badge>
           )}
         </div>
 
@@ -442,7 +440,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
         <div className="flex flex-wrap items-center gap-2">
           <span>Merge gate</span>
           <CodeChip>{pr.merge_gate}</CodeChip>
-          <span className="font-mono tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
+          <span className="tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
           {activity_stale && <StatusPill tone="warning">Activity updated — recompute recommended</StatusPill>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -655,7 +653,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
               return (
                 <li
                   key={f.fingerprint}
-                  className={cn("surface-panel rounded-xl border border-border border-l-2 bg-card p-4 text-sm", SEV_EDGE[f.severity])}
+                  className={cn("surface-panel rounded-xl border bg-card p-4 text-sm", SEV_EDGE[f.severity])}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge>

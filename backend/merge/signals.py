@@ -64,6 +64,8 @@ class MergeSignals(BaseModel):
     changes_requested: int = Field(default=0, ge=0)
     safety_flagged: bool = False
     safety_human_approved: bool = False
+    # Human-readable "why" for safety_flagged, e.g. "`.github/workflows/ci.yml` (CI workflow)".
+    safety_reasons: list[str] = Field(default_factory=list)
     source_changed_without_tests: bool = False
     behind_by: int = Field(default=0, ge=0)
     weak_description: bool = False
@@ -371,6 +373,49 @@ def _load_findings_and_blocking_memories(
                 })
 
     return open_findings, resolved_findings, blocking_violations
+
+
+_SAFETY_REASON_LIMIT = 5
+
+
+def _safety_label(path: str, flags: list[str]) -> str:
+    """Short reason a changed file trips the safety policy."""
+    lowered = path.lower()
+    if decider.FLAG_SECRET in flags:
+        return "added line looks like a secret or credential"
+    if decider.FLAG_SHELL_PIPE in flags:
+        return "added line pipes a download into a shell"
+    if ".github/workflows/" in lowered or ".github/actions/" in lowered:
+        return "CI workflow"
+    if "dockerfile" in lowered:
+        return "container build"
+    if lowered.endswith(("codeowners",)):
+        return "code ownership rules"
+    if lowered.endswith((".pem", ".key", ".p12", ".pfx")) or "id_rsa" in lowered:
+        return "key material"
+    if re.search(r"(^|/)\.env", lowered):
+        return "environment file"
+    return "auth / secrets / crypto-related path"
+
+
+def _safety_reasons(pr_title: str, files: list[dict[str, Any]]) -> list[str]:
+    """List the files/patterns that make a PR safety-sensitive (for the readiness comment)."""
+    if not files:
+        return []
+    facts = decider.extract_facts(pr_title, files)
+    reasons: list[str] = []
+    for f in facts.get("files", []):
+        path = str(f.get("path") or "")
+        flags = [str(x) for x in (f.get("flags") or [])]
+        flagged = any(fl in flags for fl in decider.SAFETY_FLAGS)
+        if flagged or decider._kind(path) == "sensitive":
+            # Paths are attacker-controlled: strip anything that could break the code span or inject links/newlines.
+            safe_path = re.sub(r"[`\[\]()<>\r\n]", "", path)[:120]
+            reasons.append(f"`{safe_path}` ({_safety_label(path, flags)})")
+    if len(reasons) > _SAFETY_REASON_LIMIT:
+        extra = len(reasons) - _SAFETY_REASON_LIMIT
+        reasons = reasons[:_SAFETY_REASON_LIMIT] + [f"and {extra} more"]
+    return reasons
 
 
 def _analyze_diff_files(
@@ -710,6 +755,8 @@ async def collect_signals(
             if dec.get("reason_code") == "SAFETY_FLAGGED":
                 safety_flagged = True
 
+    safety_reasons = _safety_reasons(pr_title, files or []) if safety_flagged else []
+
     # Safety-sensitive changes require a human approval matching the current head revision.
     safety_human_approved = bool(
         safety_flagged and head_sha and head_approvals > 0 and changes_requested == 0
@@ -750,6 +797,7 @@ async def collect_signals(
         changes_requested=changes_requested,
         safety_flagged=safety_flagged,
         safety_human_approved=safety_human_approved,
+        safety_reasons=safety_reasons,
         source_changed_without_tests=source_changed_without_tests,
         behind_by=behind_by,
         weak_description=weak_description,

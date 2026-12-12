@@ -175,7 +175,7 @@ export default function AgentsPage() {
         badge={
           q.data ? (
             <StatusPill tone={stats.total > 0 ? "accent" : "neutral"}>
-              <span className="font-mono tabular-nums">{stats.total}</span> configured
+              <span className="tabular-nums">{stats.total}</span> configured
             </StatusPill>
           ) : undefined
         }
@@ -233,7 +233,7 @@ export default function AgentsPage() {
         </Card>
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="kpi-strip grid sm:grid-cols-3">
             <KpiCard
               label="Active fleet"
               value={stats.total}
@@ -264,9 +264,7 @@ export default function AgentsPage() {
                 <Card key={a.id} className="flex flex-col overflow-hidden transition-colors hover:border-border/90">
                   <div className="flex items-start justify-between gap-3 px-5 pt-5">
                     <div className="flex min-w-0 items-start gap-3">
-                      <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
-                        <Robot className="size-4" />
-                      </span>
+                      <Robot className="mt-[3px] size-4 shrink-0 text-primary-ink" />
                       <div className="min-w-0">
                         <h2 className="truncate text-[15px] font-semibold tracking-tight text-foreground">{a.name}</h2>
                         <div className="mt-1">
@@ -296,21 +294,21 @@ export default function AgentsPage() {
                   </div>
 
                   {/* Structured Policy Strip */}
-                  <div className="mx-5 mt-4 grid grid-cols-3 divide-x divide-border/80 rounded-lg border border-border/80 bg-surface-subtle/60">
-                    <div className="px-3 py-2">
+                  <div className="mx-5 mt-4 grid grid-cols-3 gap-x-4 border-t border-border/60 pt-3">
+                    <div className="min-w-0">
                       <span className="block text-[11px] text-muted-foreground">Trigger</span>
                       <span className="mt-0.5 block truncate text-xs font-medium text-foreground">{TRIGGER_LABEL(a)}</span>
                     </div>
-                    <div className="px-3 py-2">
+                    <div className="min-w-0">
                       <span className="block text-[11px] text-muted-foreground">{a.agent_kind === "design" ? "Agent type" : "Merge gate"}</span>
-                      <span className="mt-0.5 flex items-center gap-1 font-mono text-xs font-medium tabular-nums">
+                      <span className="mt-0.5 flex items-center gap-1 text-xs font-medium tabular-nums">
                         <Badge tone={gateTone} dot className="px-1.5 py-0 text-[11px]">
                           {a.agent_kind === "design" ? "Design add-on" : a.merge_gate}
                           {a.agent_kind !== "design" && a.merge_gate !== "off" ? ` ≥${a.score_threshold}` : ""}
                         </Badge>
                       </span>
                     </div>
-                    <div className="px-3 py-2">
+                    <div className="min-w-0">
                       <span className="block text-[11px] text-muted-foreground">{a.agent_kind === "design" ? "Capture" : "Profile / runtime"}</span>
                       <span className="mt-0.5 block truncate text-xs font-medium text-foreground">
                         {a.agent_kind === "design" ? designSandboxLabel(a) : `${a.profile} (${RUNTIME_LABEL[a.runtime_mode]})`}
@@ -341,17 +339,17 @@ export default function AgentsPage() {
                         </Badge>
                       ))}
                     {a.tools.filter((t) => t !== "security").length > 3 && (
-                      <Badge className="font-mono">+{a.tools.filter((t) => t !== "security").length - 3} tools</Badge>
+                      <Badge>+{a.tools.filter((t) => t !== "security").length - 3} tools</Badge>
                     )}
                     {a.path_instructions.length > 0 && (
-                      <Badge className="font-mono tabular-nums">
+                      <Badge className="tabular-nums">
                         {a.path_instructions.length} path rule{a.path_instructions.length > 1 ? "s" : ""}
                       </Badge>
                     )}
                   </div>}
 
                   {a.system_prompt && (
-                    <div className="mx-5 mt-3 rounded-lg border border-border/70 bg-surface-subtle/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                    <div className="mx-5 mt-3 text-xs leading-relaxed text-muted-foreground">
                       <p className="line-clamp-2">“{a.system_prompt}”</p>
                     </div>
                   )}
@@ -361,7 +359,7 @@ export default function AgentsPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-surface-subtle/35 px-5 py-3 text-xs">
                       {a.target_repos.length ? (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono font-medium tabular-nums text-foreground">
+                          <span className="font-medium tabular-nums text-foreground">
                             {a.target_repos.length} repo{a.target_repos.length > 1 ? "s" : ""}
                           </span>
                           {a.target_repos.slice(0, 4).map((r) => (
@@ -370,7 +368,7 @@ export default function AgentsPage() {
                             </CodeChip>
                           ))}
                           {a.target_repos.length > 4 && (
-                            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">+{a.target_repos.length - 4} more</span>
+                            <span className="text-[11px] tabular-nums text-muted-foreground">+{a.target_repos.length - 4} more</span>
                           )}
                         </div>
                       ) : (

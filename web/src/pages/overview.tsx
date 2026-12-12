@@ -47,7 +47,7 @@ import { QuickConnectAppButton, startManifest } from "./github-app";
 function HealthRow({ ok, label, detail }: { ok: boolean | null; label: string; detail?: ReactNode }) {
   const Icon = ok === null ? Prohibit : ok ? CheckCircle : Warning;
   return (
-    <div className="flex items-start justify-between gap-3 px-5 py-3">
+    <div className="flex items-start justify-between gap-3 px-5 py-2.5">
       <div className="flex min-w-0 items-start gap-2.5">
         <Icon
           className={cn(
@@ -60,12 +60,6 @@ function HealthRow({ ok, label, detail }: { ok: boolean | null; label: string; d
           {detail && <div className="mt-0.5 text-xs break-words text-muted-foreground">{detail}</div>}
         </div>
       </div>
-      <span
-        className={cn(
-          "mt-1 size-1.5 shrink-0 rounded-full",
-          ok === null ? "bg-muted-foreground/45" : ok ? "bg-success" : "bg-warning",
-        )}
-      />
     </div>
   );
 }
@@ -203,9 +197,6 @@ export default function OverviewPage() {
         }
         actions={
           <>
-            <Button onClick={() => setReviewOpen(true)}>
-              <Sparkle /> Review a PR
-            </Button>
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
               <ArrowsClockwise /> Refresh
             </Button>
@@ -219,7 +210,7 @@ export default function OverviewPage() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="text-[15px] font-semibold tracking-tight text-foreground">Getting started</h2>
-                <Badge tone="accent" className="font-mono tabular-nums">
+                <Badge tone="accent" className="tabular-nums">
                   {setupDoneCount}/{setupSteps.length} complete
                 </Badge>
               </div>
@@ -273,7 +264,7 @@ export default function OverviewPage() {
         </Card>
       )}
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="kpi-strip grid grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Repositories covered"
           value={repos.length}
@@ -320,12 +311,11 @@ export default function OverviewPage() {
           description="Pull requests, queued runs, and repository learnings waiting on review or approval."
           icon={<ShieldWarning className="text-warning" />}
           badge={
-            <Badge tone="warning" className="font-mono tabular-nums">
+            <Badge tone="warning" className="tabular-nums">
               {blockedPrs.length + (queuedRuns.length > 0 ? 1 : 0) + (pendingMem > 0 ? 1 : 0)} items
             </Badge>
           }
           padded={false}
-          className="border-warning/35"
         >
           <div className="divide-y divide-border/80 text-sm">
             {blockedPrs.slice(0, 3).map((pr) => (
@@ -386,7 +376,7 @@ export default function OverviewPage() {
             icon={<Pulse />}
             actions={
               analytics.findings.signal_rate !== null && (
-                <Badge tone={analytics.findings.signal_rate >= 75 ? "success" : "warning"} className="font-mono tabular-nums">
+                <Badge tone={analytics.findings.signal_rate >= 75 ? "success" : "warning"} className="tabular-nums">
                   {analytics.findings.signal_rate}% signal rate
                 </Badge>
               )
@@ -396,7 +386,7 @@ export default function OverviewPage() {
               <div>
                 <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
                   <span className="font-medium text-foreground/90">PR readiness distribution</span>
-                  <span className="font-mono tabular-nums">{bandSum} tracked</span>
+                  <span className="tabular-nums">{bandSum} tracked</span>
                 </div>
                 {bandSum > 0 ? (
                   <>
@@ -418,7 +408,7 @@ export default function OverviewPage() {
                         <span key={b.key} className="inline-flex items-center gap-1.5">
                           <span className={cn("size-2 rounded-full", b.dot)} />
                           <span>{b.label}</span>
-                          <strong className="font-mono tabular-nums text-foreground">{bandTotals[b.key]}</strong>
+                          <strong className="tabular-nums text-foreground">{bandTotals[b.key]}</strong>
                         </span>
                       ))}
                     </div>
@@ -430,43 +420,43 @@ export default function OverviewPage() {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 border-t border-border/70 pt-4 sm:grid-cols-4">
+              <dl className="grid grid-cols-2 gap-y-4 border-t border-border/60 pt-4 sm:grid-cols-4 sm:divide-x sm:divide-border/60">
                 {(
                   [
-                    ["Critical", analytics.findings.by_severity.critical, "text-destructive", "border-l-destructive/75"],
-                    ["Major", analytics.findings.by_severity.major, "text-warning", "border-l-warning/75"],
-                    ["Minor", analytics.findings.by_severity.minor, "text-info", "border-l-info/75"],
-                    ["Nit", analytics.findings.by_severity.nit, "text-muted-foreground", "border-l-muted-foreground/45"],
+                    ["Critical", analytics.findings.by_severity.critical, "bg-destructive"],
+                    ["Major", analytics.findings.by_severity.major, "bg-warning"],
+                    ["Minor", analytics.findings.by_severity.minor, "bg-info"],
+                    ["Nit", analytics.findings.by_severity.nit, "bg-muted-foreground/60"],
                   ] as const
-                ).map(([lbl, n, cls, accentBorder]) => (
-                  <div
-                    key={lbl}
-                    className={cn("rounded-lg border border-border/80 border-l-2 bg-surface-subtle/75 px-3 py-2.5", accentBorder)}
-                  >
-                    <p className={cn("font-mono text-lg font-semibold tabular-nums", cls)}>{n}</p>
-                    <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">{lbl}</p>
+                ).map(([lbl, n, dot]) => (
+                  <div key={lbl} className="sm:px-4 sm:first:pl-0">
+                    <dt className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                      <span className={cn("size-1.5 rounded-full", dot)} />
+                      {lbl}
+                    </dt>
+                    <dd className="mt-1 text-xl font-semibold tabular-nums text-foreground">{n}</dd>
                   </div>
                 ))}
-              </div>
+              </dl>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface-subtle/50 px-3.5 py-2.5 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-4 text-xs text-muted-foreground">
                 <div className="flex flex-wrap items-center gap-3">
                   <span>
-                    LLM <strong className="font-mono tabular-nums text-foreground">{analytics.findings.by_source.llm}</strong>
+                    LLM <strong className="tabular-nums text-foreground">{analytics.findings.by_source.llm}</strong>
                   </span>
                   <span>
-                    Scanner <strong className="font-mono tabular-nums text-foreground">{analytics.findings.by_source.tool}</strong>
+                    Scanner <strong className="tabular-nums text-foreground">{analytics.findings.by_source.tool}</strong>
                   </span>
                   <span>
-                    Memory <strong className="font-mono tabular-nums text-foreground">{analytics.findings.by_source.memory}</strong>
+                    Memory <strong className="tabular-nums text-foreground">{analytics.findings.by_source.memory}</strong>
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <span>
-                    Resolved <strong className="font-mono tabular-nums text-success">{analytics.findings.by_state.resolved}</strong>
+                    Resolved <strong className="tabular-nums text-success">{analytics.findings.by_state.resolved}</strong>
                   </span>
                   <span>
-                    Dismissed <strong className="font-mono tabular-nums text-foreground">{analytics.findings.by_state.dismissed}</strong>
+                    Dismissed <strong className="tabular-nums text-foreground">{analytics.findings.by_state.dismissed}</strong>
                   </span>
                 </div>
               </div>
@@ -504,19 +494,19 @@ export default function OverviewPage() {
               <div className="grid gap-2">
                 <p className="text-xs font-medium text-foreground/90">Most applied conventions</p>
                 {analytics.memory.top_learnings.length > 0 ? (
-                  <div className="grid gap-2">
+                  <div className="-mx-2 grid divide-y divide-border/60">
                     {analytics.memory.top_learnings.slice(0, 3).map((m) => (
                       <button
                         key={`${m.repo}:${m.id}`}
                         type="button"
                         onClick={() => navigate(`/memory?repo=${encodeURIComponent(m.repo)}`)}
-                        className="group flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-border/80 bg-surface-subtle/60 px-3.5 py-2.5 text-left text-xs transition-colors hover:border-primary/40 hover:bg-surface-subtle"
+                        className="group flex cursor-pointer items-start justify-between gap-3 rounded-md px-2 py-2.5 text-left text-xs transition-colors hover:bg-accent/50"
                       >
                         <span className="min-w-0 flex-1">
                           <span className="line-clamp-2 font-medium text-foreground">{m.text}</span>
-                          <span className="mt-1 inline-block font-mono text-[11px] text-muted-foreground">{m.repo}</span>
+                          <span className="mt-1 inline-block text-[11px] text-muted-foreground">{m.repo}</span>
                         </span>
-                        <Badge tone={m.blocking ? "danger" : "neutral"} className="shrink-0 font-mono tabular-nums">
+                        <Badge tone={m.blocking ? "danger" : "neutral"} className="shrink-0 tabular-nums">
                           {m.hits} hits
                         </Badge>
                       </button>
@@ -573,62 +563,46 @@ export default function OverviewPage() {
         description="Structured repository context and learned conventions that sharpen every pull request review."
       >
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="surface-panel group relative overflow-hidden rounded-xl border border-border bg-card p-5 transition-colors hover:border-primary/40">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary-ink">
-                  <BookOpen className="size-4.5" />
-                </span>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-semibold tracking-tight text-foreground">Repo Wiki</h3>
-                    <FeaturePreviewBadge label="New" tone="accent" />
-                  </div>
-                  <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                    {repos.length} connected repositor{repos.length === 1 ? "y" : "ies"}
-                  </p>
-                </div>
-              </div>
-              <Button size="sm" variant="subtle" onClick={() => navigate("/wiki")}>
+          <SectionCard
+            title="Repo Wiki"
+            description={`${repos.length} connected repositor${repos.length === 1 ? "y" : "ies"}`}
+            icon={<BookOpen />}
+            badge={<FeaturePreviewBadge label="New" tone="accent" />}
+            actions={
+              <Button size="sm" variant="outline" onClick={() => navigate("/wiki")}>
                 Open wiki <ArrowUpRight />
               </Button>
-            </div>
-            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+            }
+          >
+            <p className="text-sm leading-relaxed text-muted-foreground">
               Browse live repository facts, detected stack profiles, configuration summaries, and auto-maintained architecture documentation.
             </p>
-          </div>
+          </SectionCard>
 
-          <div className="surface-panel group relative overflow-hidden rounded-xl border border-border bg-card p-5 transition-colors hover:border-info/45">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-info/25 bg-info/10 text-info">
-                  <Brain className="size-4.5" />
-                </span>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-semibold tracking-tight text-foreground">Better Memory</h3>
-                    <Badge tone="info" className="font-mono tabular-nums">
-                      {activeLearnings} active
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                    {pendingMem > 0 ? `${pendingMem} pending approval` : "Confidence-scored review rules"}
-                  </p>
-                </div>
-              </div>
+          <SectionCard
+            title="Better Memory"
+            description={pendingMem > 0 ? `${pendingMem} pending approval` : "Confidence-scored review rules"}
+            icon={<Brain />}
+            badge={
+              <Badge tone="info" className="tabular-nums">
+                {activeLearnings} active
+              </Badge>
+            }
+            actions={
               <Button size="sm" variant="outline" onClick={() => navigate("/memory")}>
                 Manage memory <ArrowUpRight />
               </Button>
-            </div>
-            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+            }
+          >
+            <p className="text-sm leading-relaxed text-muted-foreground">
               Curate team conventions, dismissal patterns, and path-scoped guidelines that prevent noisy findings across future PRs.
             </p>
-          </div>
+          </SectionCard>
         </div>
       </PageSection>
 
       <PageSection title="Infrastructure health" description="Backend connectivity, GitHub App permissions, and sandbox compute quota.">
-        <div className="grid gap-6 lg:grid-cols-3">
+        <div className="grid items-start gap-4 lg:grid-cols-3">
           <SectionCard
             title="Backend"
             description={health ? `Store: ${health.store}` : undefined}
@@ -715,7 +689,7 @@ export default function OverviewPage() {
                     <div key={name} className="grid gap-1.5">
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-medium text-foreground">{name}</span>
-                        <span className="font-mono tabular-nums text-muted-foreground">
+                        <span className="tabular-nums text-muted-foreground">
                           {Math.round(qv.used).toLocaleString()} / {Math.round(qv.limit).toLocaleString()}s ({pct}%)
                         </span>
                       </div>

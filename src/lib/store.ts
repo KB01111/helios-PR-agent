@@ -91,7 +91,7 @@ export const TAB_IDS: TabId[] = [
   "settings",
 ];
 
-export const DEFAULT_MODEL = "openrouter/thinkingmachines/inkling-2-small:free";
+export const DEFAULT_MODEL = "openrouter/meta/muse-ember-1.1:free";
 
 export interface ReviewConfig {
   llmProvider: string; // an LLM_PROVIDERS id
@@ -371,7 +371,7 @@ export const useApp = create<AppState>((set, get) => ({
     llmProvider: "openrouter",
     modelChoice: DEFAULT_MODEL,
     customModel: "",
-    fallbacks: "openrouter/free",
+    fallbacks: "openrouter/thinkingmachines/inkling-2-small:free",
     maxTokens: "200000",
     effort: "low",
     autoDescribe: true,
@@ -431,7 +431,7 @@ export const LLM_PROVIDERS: Record<LlmProviderId, LlmProvider> = {
     keyPlaceholder: "sk-or-…",
     models: [
       { value: DEFAULT_MODEL, label: `${DEFAULT_MODEL} (default)` },
-      { value: "openrouter/free", label: "openrouter/free (router)" },
+      { value: "openrouter/thinkingmachines/inkling-2-small:free", label: "openrouter/thinkingmachines/inkling-2-small:free" },
       { value: "openrouter/auto", label: "openrouter/auto (router)" },
     ],
   },

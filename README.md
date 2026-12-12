@@ -17,7 +17,7 @@ memory, merge-readiness gating, and `@pr-agent` PR chat — or use the zero-host
   simplest zero-host GitHub Action reviewer.
 
 Both paths run on **OpenRouter free models** by default
-(`thinkingmachines/inkling-2-small:free`). No paid API needed. The app also supports
+(`meta/muse-ember-1.1:free`; OpenCode Zen serves it as `muse-ember-1.1-free`). No paid API needed. The app also supports
 **Command Code** and **OpenCode Go** keys for local and backend reviews.
 
 ## Download (Windows)
@@ -38,7 +38,7 @@ The installers are unsigned, so Windows SmartScreen may ask for confirmation.
 | `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, full PR-detail/walkthrough pages, runs, memory, team & audit, and settings (incl. external sandboxes), and enable the agent on more repositories. The Worker verifies the Clerk session, enforces per-tenant RBAC, and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
 | `durable/` | Optional [Pi Durable](https://earendil.com/posts/pi-durable/) worker (Node, SQLite): crash-safe delivery of review runs so a backend restart or deploy no longer loses queued runs. Off unless `PI_DURABLE_URL` is set. See [`durable/README.md`](durable/README.md) |
 | `upstash-box/` | Node provisioner + Python cron script that auto-reviews open PRs on a schedule (runs on Upstash Box free tier) |
-| `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model + `openrouter/free` fallback) |
+| `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model `meta/muse-ember-1.1:free` + `thinkingmachines/inkling-2-small:free` fallback) |
 | `.github/workflows/pr-agent.yml` | PR-Agent GitHub Action for this repo |
 
 ## Run the app
@@ -714,7 +714,7 @@ defaults.
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `GITHUB_APP_PRIVATE_KEY_PATH`), `GITHUB_APP_SLUG` | GitHub App mode: per-repo installation tokens, bot identity, Check Runs. Created by Integrations → **GitHub App** | unset = PAT mode |
 | `GITHUB_APP_WEBHOOK_SECRET` | the App's webhook secret, accepted alongside `GITHUB_WEBHOOK_SECRET` (also set it on the Cloudflare worker) | — |
 | `LLM_PROVIDER` | selects the review LLM: `openrouter`, `commandcode`, or `opencode_go` | `openrouter` |
-| `LLM_MODEL` | override the selected provider's model | blank = provider default (`thinkingmachines/inkling-2-small:free`, `openai/deepseek/deepseek-v4-flash`, or `openai/kimi-k3`) |
+| `LLM_MODEL` | override the selected provider's model | blank = provider default (`meta/muse-ember-1.1:free`, `openai/deepseek/deepseek-v4-flash`, or `openai/kimi-k3`) |
 | `OPENROUTER_API_KEY` | OpenRouter reviews | — |
 | `COMMANDCODE_API_KEY` (or `CMD_API_KEY`) | Command Code reviews | — |
 | `OPENCODE_GO_API_KEY` (or `OPENCODE_API_KEY`) | OpenCode Go reviews | — |

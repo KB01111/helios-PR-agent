@@ -259,7 +259,7 @@ fn default_llm_model(provider: &str) -> &'static str {
     match provider {
         "commandcode" => "openai/deepseek/deepseek-v4-flash",
         "opencode_go" => "openai/kimi-k3",
-        _ => "openrouter/thinkingmachines/inkling-2-small:free",
+        _ => "openrouter/meta/muse-ember-1.1:free",
     }
 }
 
@@ -273,7 +273,7 @@ fn validate_run_provider(raw: &str, provider: &str) -> Result<(), String> {
     if saved_provider != provider
         || (provider != "openrouter"
             && model.is_none_or(|m| {
-                m.starts_with("openrouter/") || m == "thinkingmachines/inkling-2-small:free"
+                m.starts_with("openrouter/") || m == "thinkingmachines/inkling-2-small:free" || m == "meta/muse-ember-1.1:free"
             }))
     {
         return Err("Save config with the selected provider and a matching model before running a local review.".into());
@@ -729,7 +729,7 @@ jobs:
           llm_provider: openrouter
           llm_api_url: https://openrouter.ai/api/v1
           llm_api_key: ${{ secrets.LLM_API_KEY }}
-          llm_model: thinkingmachines/inkling-2-small:free
+          llm_model: meta/muse-ember-1.1:free
           review_mode: both
           tone_mode: balanced
 "#;

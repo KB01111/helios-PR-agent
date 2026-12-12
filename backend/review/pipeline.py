@@ -21,6 +21,7 @@ try:  # cwd=backend / PYTHONPATH=backend
     import redaction
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
@@ -38,6 +39,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import redaction  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
+        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
         LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
@@ -299,7 +301,7 @@ def resolve_llm_runtime(
     configured_model = (model if model is not None else os.environ.get("LLM_MODEL", "")).strip()
     if not configured_model or (
         llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
     return llm_provider, configured_model, llm_key, llm_key_env

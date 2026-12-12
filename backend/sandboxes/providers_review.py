@@ -26,8 +26,10 @@ GITHUB_API = "https://api.github.com"
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 OPENROUTER_URL = f"{OPENROUTER_API_BASE}/chat/completions"
 DEFAULT_LLM_PROVIDER = "openrouter"
-DEFAULT_LLM_MODEL = "thinkingmachines/inkling-2-small:free"
-OPENROUTER_FALLBACK_MODEL = "openrouter/free"
+DEFAULT_LLM_MODEL = "meta/muse-ember-1.1:free"
+# Previous default; still recognised so a stale LLM_MODEL is reset on provider switch.
+LEGACY_DEFAULT_LLM_MODELS = ("thinkingmachines/inkling-2-small:free",)
+OPENROUTER_FALLBACK_MODEL = "openrouter/free"  # internal last-resort retry router; not a user-facing default
 DEFAULT_SYSTEM_PROMPT = (
     "You are a senior code reviewer. Report only defects that would matter after merge; "
     "silence is the right answer for a clean change.\n"
@@ -542,7 +544,11 @@ class ReviewOnlyProvider:
         configured_model = os.environ.get("LLM_MODEL", "").strip()
         if not configured_model or (
             llm_provider != "openrouter"
-            and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+            and (
+                configured_model == DEFAULT_LLM_MODEL
+                or configured_model in LEGACY_DEFAULT_LLM_MODELS
+                or configured_model.startswith("openrouter/")
+            )
         ):
             configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
         llm_model = configured_model

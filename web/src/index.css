@@ -4,8 +4,8 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.625rem;
-  --background: oklch(0.975 0.006 255);
+  --radius: 0.5rem;
+  --background: oklch(0.972 0.007 255);
   --foreground: oklch(0.18 0.03 262);
   --card: oklch(1 0 0);
   --card-foreground: oklch(0.18 0.03 262);
@@ -19,14 +19,14 @@
   --secondary: oklch(0.94 0.012 255);
   --secondary-foreground: oklch(0.24 0.04 262);
   --muted: oklch(0.95 0.01 255);
-  --muted-foreground: oklch(0.47 0.03 260);
+  --muted-foreground: oklch(0.46 0.03 260);
   --accent: oklch(0.935 0.02 258);
   --accent-foreground: oklch(0.22 0.05 262);
   --info: oklch(0.55 0.12 225);
   --destructive: oklch(0.56 0.22 25);
   --success: oklch(0.52 0.155 150);
   --warning: oklch(0.59 0.16 62);
-  --border: oklch(0.905 0.015 255);
+  --border: oklch(0.9 0.014 255);
   --input: oklch(0.87 0.02 255);
   --ring: oklch(0.5 0.17 263);
   --sidebar: oklch(0.955 0.012 255);
@@ -40,13 +40,13 @@
 }
 
 .dark {
-  --background: oklch(0.155 0.035 264);
+  --background: oklch(0.148 0.03 264);
   --foreground: oklch(0.965 0.008 255);
-  --card: oklch(0.2 0.04 264);
+  --card: oklch(0.195 0.034 264);
   --card-foreground: oklch(0.965 0.008 255);
   --popover: oklch(0.23 0.045 264);
   --popover-foreground: oklch(0.965 0.008 255);
-  --surface-subtle: oklch(0.175 0.038 264);
+  --surface-subtle: oklch(0.172 0.032 264);
   --surface-elevated: oklch(0.25 0.048 264);
   --primary: oklch(0.57 0.2 263);
   --primary-ink: oklch(0.76 0.13 263);
@@ -61,10 +61,10 @@
   --destructive: oklch(0.66 0.2 24);
   --success: oklch(0.73 0.165 152);
   --warning: oklch(0.79 0.16 74);
-  --border: oklch(0.7 0.06 262 / 16%);
+  --border: oklch(0.72 0.05 262 / 17%);
   --input: oklch(0.7 0.06 262 / 22%);
   --ring: oklch(0.68 0.17 263);
-  --sidebar: oklch(0.175 0.04 265);
+  --sidebar: oklch(0.168 0.034 265);
   --sidebar-foreground: oklch(0.965 0.008 255);
   --sidebar-primary: oklch(0.57 0.2 263);
   --sidebar-primary-foreground: oklch(0.99 0 0);
@@ -77,6 +77,7 @@
 @theme inline {
   --font-sans: "Plus Jakarta Sans", "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --tracking-tight: -0.012em;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -146,11 +147,47 @@
 }
 
 .surface-panel {
-  box-shadow: 0 1px 2px 0 rgb(10 20 60 / 0.05);
+  box-shadow:
+    0 1px 2px 0 rgb(10 20 60 / 0.05),
+    0 2px 6px -2px rgb(10 20 60 / 0.04);
 }
 
 .dark .surface-panel {
-  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.28);
+  box-shadow:
+    inset 0 1px 0 0 oklch(1 0 0 / 0.035),
+    0 1px 2px 0 rgb(0 0 0 / 0.3),
+    0 4px 10px -4px rgb(0 0 0 / 0.28);
+}
+
+/* KPI strip: one panel with hairline dividers instead of a row of separate tiles. */
+.kpi-strip {
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--border);
+}
+
+.kpi-strip > * {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.dark .kpi-strip > * {
+  box-shadow: none;
+}
+
+/* Two-column strips only: let an odd last cell fill the row instead of exposing the divider colour. */
+@media (max-width: 1023px) {
+  .kpi-strip.grid-cols-2 > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Selected KPI cell (the border is removed inside a strip, so use a wash). */
+.kpi-strip > [aria-pressed="true"] {
+  background: color-mix(in oklab, var(--primary) 9%, var(--card));
 }
 
 .surface-elevated-shadow {
@@ -173,6 +210,14 @@
 }
 
 @layer base {
+  :root {
+    accent-color: var(--primary);
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 38%, transparent) transparent;
+  }
+  input,
+  textarea {
+    caret-color: var(--primary-ink);
+  }
   * {
     @apply border-border outline-ring/50;
   }
@@ -184,6 +229,12 @@
   body {
     @apply bg-background text-foreground font-sans antialiased selection:bg-primary/20 selection:text-foreground;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  h1,
+  h2,
+  h3 {
+    word-spacing: 0.06em;
+    text-wrap: balance;
   }
   code {
     @apply rounded-md border border-border/70 bg-surface-subtle px-1.5 py-0.5 font-mono text-[0.82em] text-foreground;

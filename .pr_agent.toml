@@ -1,7 +1,7 @@
 [config]
-# Free OpenRouter model - Thinking Machines Inkling 2 Small
-model = "openrouter/thinkingmachines/inkling-2-small:free"
-fallback_models = ["openrouter/free"]
+# Free OpenRouter model - Meta Muse Ember 1.1 (fallback: Thinking Machines Inkling 2 Small)
+model = "openrouter/meta/muse-ember-1.1:free"
+fallback_models = ["openrouter/thinkingmachines/inkling-2-small:free"]
 # Inkling 2 Small advertises ~1M context / 131k output.
 # PR-Agent doesn't know this new model yet, so set explicit budget.
 max_model_tokens = 200000
