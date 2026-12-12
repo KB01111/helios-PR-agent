@@ -50,6 +50,7 @@ import { forgetSecrets, hydrateFromVault, useVaultHydrated } from "@/lib/session
 import { useApp, type TabId } from "@/lib/store";
 import { nextTheme, themeLabel, useThemeEffect } from "@/lib/theme";
 import { tauriInvoke } from "@/lib/tauri";
+import { BrandMark } from "@/components/brand-mark";
 import { AgentsPage } from "@/pages/agents";
 import { AutoReviewPage } from "@/pages/auto-review";
 import { AutonomyPage } from "@/pages/autonomy";
@@ -191,8 +192,8 @@ function AppSidebar({ resolvedTheme }: { resolvedTheme: "light" | "dark" }) {
     <Sidebar collapsible="icon">
       <SidebarHeader>
         <div className="flex items-center gap-2.5 px-2 py-1.5">
-          <div className="bg-primary text-primary-foreground flex size-8 shrink-0 items-center justify-center rounded-lg">
-            <ScanSearch className="size-4" />
+          <div className="brand-link flex items-center">
+            <BrandMark />
           </div>
           <div className="grid leading-tight group-data-[collapsible=icon]:hidden">
             <span className="text-sm font-semibold">PR Agent</span>

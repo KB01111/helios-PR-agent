@@ -232,7 +232,7 @@ export function Page({
   // Pages stay mounted so long-running flows (device sign-in, setup batches,
   // timers) keep running while the user looks at another tab.
   return (
-    <div hidden={!active} className={cn("mx-auto grid w-full max-w-4xl gap-5", className)}>
+    <div hidden={!active} className={cn("animate-page-in mx-auto grid w-full max-w-4xl gap-5", className)}>
       {children}
     </div>
   );

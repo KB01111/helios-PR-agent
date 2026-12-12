@@ -202,10 +202,245 @@
     0 6px 18px -4px rgb(0 0 0 / 0.45);
 }
 
+/* ---------- Motion system ---------- */
+:root {
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slide-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes brand-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes brand-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes badge-pop {
+  0% {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes glow-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, 4%, 0) scale(1.08);
+  }
+}
+
+.animate-page-in {
+  animation: page-in 320ms var(--ease-out-expo) backwards;
+}
+
+.animate-fade-in {
+  animation: fade-in 180ms ease-out backwards;
+}
+
+.animate-slide-in-left {
+  animation: slide-in-left 260ms var(--ease-out-expo) backwards;
+}
+
+.animate-rise-in {
+  animation: rise-in 420ms var(--ease-out-expo) backwards;
+  animation-delay: calc(var(--i, 0) * 70ms);
+}
+
+.animate-badge-pop {
+  animation: badge-pop 320ms var(--ease-spring) backwards;
+}
+
+/* Children enter one after another. Use on grids, strips and lists. */
+.stagger > *,
+.kpi-strip > * {
+  animation: rise-in 420ms var(--ease-out-expo) backwards;
+}
+
+.stagger > :nth-child(1),
+.kpi-strip > :nth-child(1) {
+  animation-delay: 30ms;
+}
+.stagger > :nth-child(2),
+.kpi-strip > :nth-child(2) {
+  animation-delay: 80ms;
+}
+.stagger > :nth-child(3),
+.kpi-strip > :nth-child(3) {
+  animation-delay: 130ms;
+}
+.stagger > :nth-child(4),
+.kpi-strip > :nth-child(4) {
+  animation-delay: 180ms;
+}
+.stagger > :nth-child(5),
+.kpi-strip > :nth-child(5) {
+  animation-delay: 230ms;
+}
+.stagger > :nth-child(n + 6),
+.kpi-strip > :nth-child(n + 6) {
+  animation-delay: 280ms;
+}
+
+/* Skeleton: soft sweep on top of the pulse. */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--foreground) 7%, transparent), transparent);
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
+/* Interactive cards lift slightly under the pointer. */
+.card-lift {
+  transition:
+    transform 200ms var(--ease-out-expo),
+    box-shadow 200ms var(--ease-out-expo),
+    border-color 200ms ease;
+}
+.card-lift:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
+}
+
+/* Brand mark: the branch draws itself in, then the approval check pops. */
+.brand-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: brand-draw 700ms var(--ease-out-expo) forwards;
+  animation-delay: calc(var(--d, 0) * 1ms);
+}
+.brand-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation: brand-pop 420ms var(--ease-spring) forwards;
+  animation-delay: calc(var(--d, 0) * 1ms);
+}
+.brand-mark {
+  transition:
+    transform 260ms var(--ease-spring),
+    box-shadow 260ms ease;
+}
+.brand-link:hover .brand-mark {
+  transform: rotate(-4deg) scale(1.06);
+}
+.brand-link:hover .brand-check {
+  animation: brand-pop 420ms var(--ease-spring) both;
+}
+.brand-check {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* Ambient colour wash behind the signed-out hero. */
+.hero-glow {
+  position: absolute;
+  inset: -20% -10% auto auto;
+  width: 60%;
+  height: 70%;
+  border-radius: 9999px;
+  background: radial-gradient(closest-side, color-mix(in oklab, var(--primary) 22%, transparent), transparent);
+  filter: blur(40px);
+  pointer-events: none;
+  animation: glow-drift 14s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-toast-in,
-  .animate-dialog-in {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .brand-draw {
+    stroke-dashoffset: 0;
+  }
+  .brand-node {
+    opacity: 1;
+  }
+  .card-lift:hover {
+    transform: none;
   }
 }
 

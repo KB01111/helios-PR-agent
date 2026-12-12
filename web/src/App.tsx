@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { CommandPalette } from "./components/command-palette";
 import { ReviewPrDialog } from "./components/review-pr-dialog";
 import {
@@ -89,30 +89,35 @@ export default function App() {
 }
 
 function BrandMark({ size = "sm" }: { size?: "sm" | "lg" }) {
-  const dim = size === "lg" ? "size-10 rounded-xl" : "size-8 rounded-lg";
+  const lg = size === "lg";
+  const delay = (ms: number) => ({ "--d": ms }) as CSSProperties;
   return (
     <div
       className={cn(
-        "relative flex shrink-0 items-center justify-center bg-primary text-primary-foreground",
-        dim,
+        "brand-mark relative flex shrink-0 items-center justify-center overflow-hidden bg-linear-to-br from-[#4f7bff] via-[#2748d6] to-[#16276b] text-white shadow-[0_6px_16px_-6px_rgb(39_72_214/0.65),inset_0_1px_0_rgb(255_255_255/0.28)]",
+        lg ? "size-11 rounded-[13px]" : "size-8 rounded-[10px]",
       )}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 24 24" className={size === "lg" ? "size-5" : "size-4"} fill="none" stroke="currentColor" strokeWidth="2.1">
-        <circle cx="7" cy="6.5" r="2.2" />
-        <circle cx="7" cy="17.5" r="2.2" />
-        <circle cx="17" cy="17.5" r="2.2" />
-        <path d="M7 8.7v6.6" strokeLinecap="round" />
-        <path d="M17 15.3V11a3.5 3.5 0 0 0-3.5-3.5H11" strokeLinecap="round" />
-        <path d="m13 5.5-2 2 2 2" strokeLinecap="round" strokeLinejoin="round" />
+      <span className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-linear-to-b from-white/25 to-transparent" />
+      <svg viewBox="88 80 336 338" className={cn("relative", lg ? "size-6" : "size-[18px]")} fill="none">
+        <g stroke="currentColor" strokeWidth="30" strokeLinecap="round" strokeLinejoin="round">
+          <path className="brand-draw" pathLength={1} style={delay(0)} d="M164 188V324" />
+          <path className="brand-draw" pathLength={1} style={delay(220)} d="M348 190V236a80 80 0 0 1-80 80H164" />
+          <circle className="brand-node" style={delay(80)} cx="164" cy="142" r="38" />
+          <circle className="brand-node" style={delay(160)} cx="164" cy="370" r="38" />
+        </g>
+        <g className="brand-node" style={delay(520)}>
+          <circle cx="348" cy="142" r="54" fill="currentColor" />
+          <path className="brand-check" d="M326 142l16 16 30-32" stroke="#2748d6" strokeWidth="24" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
       </svg>
     </div>
   );
 }
-
 function Brand({ large }: { large?: boolean }) {
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="brand-link flex items-center gap-2.5">
       <BrandMark size={large ? "lg" : "sm"} />
       <div className="leading-tight">
         <span className={cn("block font-semibold tracking-tight text-foreground", large ? "text-xl" : "text-sm")}>PR Agent</span>
@@ -141,7 +146,8 @@ function SignedOutLanding() {
 
   return (
     <div className="relative grid min-h-full bg-background lg:grid-cols-[1.15fr_0.85fr]">
-      <div className="relative flex flex-col justify-between border-b border-border px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
+      <div className="relative flex flex-col justify-between overflow-hidden border-b border-border px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
+        <div className="hero-glow" aria-hidden="true" />
         <div className="flex items-center justify-between gap-4">
           <Brand large />
           <div className="lg:hidden">
@@ -150,14 +156,14 @@ function SignedOutLanding() {
         </div>
 
         <div className="my-10 max-w-xl">
-          <h1 className="text-3xl font-semibold tracking-tight text-balance text-foreground sm:text-4xl sm:leading-[1.14]">
+          <h1 style={{ "--i": 1 } as CSSProperties} className="animate-rise-in text-3xl font-semibold tracking-tight text-balance text-foreground sm:text-4xl sm:leading-[1.14]">
             Code review intelligence built for high-velocity teams.
           </h1>
-          <p className="mt-4 max-w-lg text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
+          <p style={{ "--i": 2 } as CSSProperties} className="animate-rise-in mt-4 max-w-lg text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
             Catch production bugs before merge, keep repository documentation alive automatically, and compound your team’s review standards over time.
           </p>
 
-          <div className="mt-8 overflow-hidden rounded-lg border border-border bg-card">
+          <div style={{ "--i": 3 } as CSSProperties} className="animate-rise-in surface-panel mt-8 overflow-hidden rounded-lg border border-border bg-card">
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
               <span className="font-mono text-xs font-medium text-foreground">acme/payments-api#418</span>
               <Badge tone="warning">1 major</Badge>
@@ -173,7 +179,7 @@ function SignedOutLanding() {
             </div>
           </div>
 
-          <dl className="mt-8 divide-y divide-border border-y border-border text-sm">
+          <dl style={{ "--i": 4 } as CSSProperties} className="animate-rise-in mt-8 divide-y divide-border border-y border-border text-sm">
             {pillars.map(({ title, description }) => (
               <div key={title} className="grid gap-1 py-3 sm:grid-cols-[10rem_1fr] sm:gap-6">
                 <dt className="font-medium text-foreground">{title}</dt>
@@ -188,7 +194,7 @@ function SignedOutLanding() {
         <div className="absolute top-6 right-6 hidden lg:block">
           <ThemeToggle theme={theme} setTheme={setTheme} />
         </div>
-        <div className="grid w-full max-w-md justify-items-center gap-5">
+        <div style={{ "--i": 2 } as CSSProperties} className="animate-rise-in grid w-full max-w-md justify-items-center gap-5">
           <SignIn routing="hash" />
         </div>
       </div>
@@ -388,17 +394,18 @@ function Shell({ me }: { me: Me }) {
                     }}
                     aria-current={isActive ? "page" : undefined}
                     className={cn(
-                      "group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors",
+                      "group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-[background-color,color,transform] duration-150 active:scale-[0.985]",
                       isActive
                         ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
                         : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground",
                     )}
                   >
-                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:text-foreground")} />
+                    {isActive && <span aria-hidden className="animate-badge-pop absolute inset-y-1.5 -left-1.5 w-[3px] rounded-full bg-primary" />}
+                    <Icon className={cn("size-4 shrink-0 transition-[color,transform] duration-200", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:-translate-y-px group-hover:scale-110 group-hover:text-foreground")} />
                     <span className="flex-1 truncate">{label}</span>
                     {pill && <FeaturePreviewBadge label={pill} className="px-1.5 py-0 text-[10px]" />}
                     {b && (
-                      <span className={cn("rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none font-semibold tabular-nums", b.tone)}>
+                      <span key={b.count} className={cn("animate-badge-pop rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none font-semibold tabular-nums", b.tone)}>
                         {b.count}
                       </span>
                     )}
@@ -424,6 +431,7 @@ function Shell({ me }: { me: Me }) {
         >
           <span className="relative flex size-2 shrink-0">
             <span className={cn("relative inline-flex size-2 rounded-full", healthOk ? "bg-success" : "bg-destructive")} />
+            {healthOk && <span className="absolute inline-flex size-2 animate-ping rounded-full bg-success opacity-50" />}
           </span>
           <span className="min-w-0 flex-1 truncate font-mono text-foreground/85">{modelName || "backend online"}</span>
         </div>
@@ -454,7 +462,7 @@ function Shell({ me }: { me: Me }) {
               e.preventDefault();
               navigate("/");
             }}
-            className="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="brand-link rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Brand />
           </a>
@@ -465,8 +473,8 @@ function Shell({ me }: { me: Me }) {
 
       {/* Mobile Slide-Over Drawer */}
       {open && (
-        <div className="fixed inset-0 z-40 bg-black/60 md:hidden" onClick={() => setOpen(false)}>
-          <aside className="flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-40 animate-fade-in bg-black/60 backdrop-blur-[2px] md:hidden" onClick={() => setOpen(false)}>
+          <aside className="animate-slide-in-left flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
               <Brand />
               <Button variant="ghost" size="xs" aria-label="Close menu" onClick={() => setOpen(false)}>
@@ -482,7 +490,7 @@ function Shell({ me }: { me: Me }) {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Utility Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background px-4 sm:px-6">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background/80 px-4 backdrop-blur-md supports-[backdrop-filter]:bg-background/70 sm:px-6">
           <Button variant="ghost" size="xs" className="md:hidden" aria-label="Open menu" onClick={() => setOpen(true)}>
             <List />
           </Button>
@@ -534,7 +542,7 @@ function Shell({ me }: { me: Me }) {
         </header>
 
         <main className="min-w-0 flex-1">
-          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
+          <div key={path} className="animate-page-in mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
         </main>
       </div>
 

@@ -369,35 +369,34 @@ class ApproveBody(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    if _lightweight_only():
-        yield
-        return
-    # Import the router once up front: concurrent first-time imports from
-    # worker threads can hit Python's import-lock deadlock detection.
-    try:
+    tasks: list[asyncio.Task[None]] = []
+    if not _lightweight_only():
+        # Import the router once up front: concurrent first-time imports from
+        # worker threads can hit Python's import-lock deadlock detection.
         try:
-            import sandboxes.router  # noqa: F401  (cwd=backend)
-        except ImportError:
-            import backend.sandboxes.router  # type: ignore[no-redef]  # noqa: F401
-    except Exception as exc:
-        log.warning("router preload failed: %s", exc)
-    await asyncio.to_thread(runtime_settings.refresh, True)
-    await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
-    _reap_stale_queued_runs()
-    try:  # restore open-evaluation markers lost to a crash (or predating the index)
-        await asyncio.to_thread(store.eval_reindex)
-    except Exception as exc:
-        log.warning("evaluation reindex failed: %s", exc)
-    reap_task = asyncio.create_task(_reap_loop())
-    application.state.reap_task = reap_task
+            try:
+                import sandboxes.router  # noqa: F401  (cwd=backend)
+            except ImportError:
+                import backend.sandboxes.router  # type: ignore[no-redef]  # noqa: F401
+        except Exception as exc:
+            log.warning("router preload failed: %s", exc)
+        await asyncio.to_thread(runtime_settings.refresh, True)
+        await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
+        _reap_stale_queued_runs()
+        try:  # restore open-evaluation markers lost to a crash (or predating the index)
+            await asyncio.to_thread(store.eval_reindex)
+        except Exception as exc:
+            log.warning("evaluation reindex failed: %s", exc)
+        reap_task = asyncio.create_task(_reap_loop())
+        application.state.reap_task = reap_task
+        tasks.append(reap_task)
+    tasks.append(asyncio.create_task(runtime_settings.refresh_periodically()))
     try:
         yield
     finally:
-        reap_task.cancel()
-        try:
-            await reap_task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="PR-Agent Cloud Backend", version="0.2.0", lifespan=_lifespan)
@@ -3158,7 +3157,8 @@ def quota(request: Request) -> dict[str, Any]:
 
 
 @app.get("/health")
-def health() -> dict[str, Any]:
+async def health() -> dict[str, Any]:
+    # Report the last applied settings; the lifespan refreshes them outside the probe.
     return {
         "ok": True,
         "store": store.backend_mode(),
