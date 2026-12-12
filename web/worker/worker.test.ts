@@ -461,7 +461,7 @@ describe("handleApi role gate (remote JWKS stubbed)", () => {
     return { backendCalls, f };
   }
 
-  const apiEnv = (over: Partial<AuthEnv> = {}) =>
+  const apiEnv = (over: Partial<Env> = {}) =>
     ({
       CLERK_PUBLISHABLE_KEY: PK,
       ALLOWED_ORG_IDS: "org_1",
