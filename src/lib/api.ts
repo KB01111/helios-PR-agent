@@ -166,24 +166,44 @@ export interface WorkflowValidationVerdict {
   [k: string]: unknown;
 }
 
+export interface WorkflowFixVerification {
+  file?: string;
+  verdict?: string;
+  confidence?: number;
+  objections?: string[];
+  attempts?: number;
+  available?: boolean;
+  reason?: string;
+  [k: string]: unknown;
+}
+
 export interface WorkflowFix {
   id: string;
   status: string;
   branch?: string | null;
   commit_sha?: string | null;
   pr_url?: string | null;
+  verification?: WorkflowFixVerification[];
+  iterations?: number;
   verification_verdict?: string | null;
   verification_objections?: string[];
   [k: string]: unknown;
 }
 
 export interface WorkflowSandboxLastResult {
+  ok?: boolean;
+  smoke_verified?: boolean;
+  execution_gate_satisfied?: boolean;
   provider?: string;
+  status?: string;
   commit_sha?: string | null;
   exit_code?: number | null;
   outcome?: string;
   duration_s?: number | null;
   cleaned_up?: boolean;
+  error?: string | null;
+  operator_action?: string | null;
+  gate_note?: string | null;
   [k: string]: unknown;
 }
 
@@ -212,6 +232,8 @@ export interface WorkflowCiRepair {
 }
 
 export interface WorkflowEnforcement {
+  repo?: string | null;
+  branch?: string | null;
   checked?: boolean;
   enforcement_active?: boolean;
   check_required?: boolean;
@@ -301,47 +323,80 @@ export interface WorkflowOperatorResponse {
   message?: string;
   detail?: string;
   workflow?: WorkflowIntelligence | null;
+  verification?: WorkflowSandboxLastResult | null;
   [k: string]: unknown;
 }
 
 export interface SandboxSmokeTestResult {
-  ok?: boolean;
-  available?: boolean;
-  provider?: string | null;
-  exit_code?: number | null;
-  outcome?: string;
-  duration_s?: number | null;
-  cleaned_up?: boolean;
-  error?: string | null;
-  providers?: Record<string, WorkflowSandboxProviderStatus>;
+  ok: boolean;
+  smoke_test?: WorkflowSandboxLastResult | null;
+  provider_health?: {
+    checked_at?: string;
+    providers?: Record<string, WorkflowSandboxProviderStatus>;
+    available_providers?: string[];
+    cloud_providers_available?: string[];
+    operator_actions?: string[];
+    [k: string]: unknown;
+  } | null;
   [k: string]: unknown;
 }
 
 export interface WorkflowReputationResponse {
-  repo?: string | null;
+  tenant_id?: string | null;
+  providers?: Record<string, unknown>;
   reviewers?: Array<{
     provider?: string;
     role?: string;
     precision?: number | null;
+    smoothed_precision?: number | null;
+    duplicate_rate?: number | null;
     total?: number;
     confirmed?: number;
+    false_positives?: number;
+    duplicates?: number;
     dismissed?: number;
     [k: string]: unknown;
   }>;
+  dimensions?: Record<string, unknown>;
+  routing_hints?: unknown;
+  [k: string]: unknown;
+}
+
+export interface WorkflowLearningProposal {
+  proposal_id: string;
+  tenant_id?: string;
+  source_repo?: string;
+  source_pr?: number | null;
+  source_head_sha?: string;
+  finding_ids?: string[];
+  evidence_refs?: string[];
+  rule_text: string;
+  category?: string;
+  target_scope?: string;
+  status?: string;
+  version?: number;
+  evaluation_score?: number | null;
+  evaluation_notes?: string;
+  created_at?: string;
   [k: string]: unknown;
 }
 
 export interface WorkflowLearningResponse {
-  repo?: string | null;
-  items?: Array<{
-    id: string;
-    status?: string;
-    summary?: string;
-    rule?: string;
-    confidence?: number;
-    created_at?: string;
+  tenant_id?: string | null;
+  items?: WorkflowLearningProposal[];
+  [k: string]: unknown;
+}
+
+export interface PullDetailSummary {
+  repo?: string;
+  pr_number?: number;
+  pr?: {
+    title?: string;
+    base_ref?: string;
+    head_ref?: string;
+    head_sha?: string;
     [k: string]: unknown;
-  }>;
+  } | null;
   [k: string]: unknown;
 }
 
@@ -352,6 +407,10 @@ export function repoApiPath(repo: string): string {
 
 export function getPullWorkflow(repo: string, pr: number, timeoutMs = 20000): Promise<WorkflowIntelligence> {
   return apiGet<WorkflowIntelligence>(`${repoApiPath(repo)}/pulls/${pr}/workflow`, undefined, timeoutMs);
+}
+
+export function getPullDetail(repo: string, pr: number, timeoutMs = 15000): Promise<PullDetailSummary> {
+  return apiGet<PullDetailSummary>(`${repoApiPath(repo)}/pulls/${pr}/detail`, undefined, timeoutMs);
 }
 
 export function reconcileWorkflow(
@@ -399,7 +458,7 @@ export function cancelWorkflow(
 export function verifyWorkflow(
   repo: string,
   pr: number,
-  body?: { deeper?: boolean; commands?: string[] },
+  body?: { provider?: string },
 ): Promise<WorkflowOperatorResponse> {
   return apiMut<WorkflowOperatorResponse>(
     "POST",
@@ -423,18 +482,17 @@ export function setWorkflowBudget(
   );
 }
 
-export function getMergeGateEnforcement(repo: string): Promise<WorkflowEnforcement> {
-  return apiGet<WorkflowEnforcement>(`${repoApiPath(repo)}/merge-gate/enforcement`);
+export function getMergeGateEnforcement(repo: string, branch?: string): Promise<WorkflowEnforcement> {
+  const query = branch?.trim() ? `?branch=${encodeURIComponent(branch.trim())}` : "";
+  return apiGet<WorkflowEnforcement>(`${repoApiPath(repo)}/merge-gate/enforcement${query}`);
 }
 
-export function runSandboxSmokeTest(body?: { provider?: string; repo?: string }): Promise<SandboxSmokeTestResult> {
+export function runSandboxSmokeTest(body?: { provider?: string }): Promise<SandboxSmokeTestResult> {
   return apiMut<SandboxSmokeTestResult>("POST", "/sandboxes/smoke-test", body ?? {}, undefined, undefined, 60000);
 }
 
-export function getWorkflowReputation(repo?: string): Promise<WorkflowReputationResponse> {
-  return apiGet<WorkflowReputationResponse>(
-    `/workflow/reputation${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`,
-  );
+export function getWorkflowReputation(): Promise<WorkflowReputationResponse> {
+  return apiGet<WorkflowReputationResponse>("/workflow/reputation");
 }
 
 export function getWorkflowLearning(repo?: string): Promise<WorkflowLearningResponse> {

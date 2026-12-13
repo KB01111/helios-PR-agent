@@ -3,6 +3,15 @@ import { timingSafeEqual } from "node:crypto";
 import type { Runner } from "./runner.ts";
 
 const RUN_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const WORKFLOW_TASK_ID = /^[A-Za-z0-9_.:/#-]{1,256}$/;
+
+function isValidWorkflowTaskId(id: unknown): id is string {
+  return typeof id === "string" && WORKFLOW_TASK_ID.test(id) && !id.includes("..");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -44,7 +53,14 @@ export function createApi(runner: Runner, token: string, backendStatus: () => st
       if (req.method === "GET" && url.pathname === "/v1/stats") return send(res, 200, await runner.stats());
 
       if (req.method === "POST" && url.pathname === "/v1/runs") {
-        const body = (await readJson(req)) as { run_id?: unknown; max_age_s?: unknown };
+        let rawBody: unknown;
+        try {
+          rawBody = await readJson(req);
+        } catch {
+          return send(res, 400, { error: "bad run_id" });
+        }
+        if (!isPlainObject(rawBody)) return send(res, 400, { error: "bad run_id" });
+        const body = rawBody as { run_id?: unknown; max_age_s?: unknown };
         if (typeof body.run_id !== "string" || !RUN_ID.test(body.run_id)) return send(res, 400, { error: "bad run_id" });
         // The backend owns the deadline, so the two sides can never disagree. Clamped to a sane range.
         const age = typeof body.max_age_s === "number" && Number.isFinite(body.max_age_s) ? body.max_age_s : undefined;
@@ -55,14 +71,26 @@ export function createApi(runner: Runner, token: string, backendStatus: () => st
 
       const cancel = /^\/v1\/runs\/([^/]+)\/cancel$/.exec(url.pathname);
       if (req.method === "POST" && cancel) {
-        const runId = decodeURIComponent(cancel[1] ?? "");
+        let runId: string;
+        try {
+          runId = decodeURIComponent(cancel[1] ?? "");
+        } catch {
+          return send(res, 400, { error: "bad run_id" });
+        }
         if (!RUN_ID.test(runId)) return send(res, 400, { error: "bad run_id" });
         return send(res, 200, { cancelled: await runner.cancel(runId) });
       }
 
       if (req.method === "POST" && url.pathname === "/v1/workflows") {
-        const body = (await readJson(req)) as { task_id?: unknown; max_age_s?: unknown };
-        if (typeof body.task_id !== "string" || !RUN_ID.test(body.task_id)) return send(res, 400, { error: "bad task_id" });
+        let rawBody: unknown;
+        try {
+          rawBody = await readJson(req);
+        } catch {
+          return send(res, 400, { error: "bad task_id" });
+        }
+        if (!isPlainObject(rawBody)) return send(res, 400, { error: "bad task_id" });
+        const body = rawBody as { task_id?: unknown; max_age_s?: unknown };
+        if (!isValidWorkflowTaskId(body.task_id)) return send(res, 400, { error: "bad task_id" });
         const age = typeof body.max_age_s === "number" && Number.isFinite(body.max_age_s) ? body.max_age_s : undefined;
         const maxAgeMs = age === undefined ? undefined : Math.min(Math.max(age, 60), 7 * 86_400) * 1000;
         const out = await runner.submitWorkflow(body.task_id, maxAgeMs);
@@ -71,8 +99,13 @@ export function createApi(runner: Runner, token: string, backendStatus: () => st
 
       const wfCancel = /^\/v1\/workflows\/([^/]+)\/cancel$/.exec(url.pathname);
       if (req.method === "POST" && wfCancel) {
-        const taskId = decodeURIComponent(wfCancel[1] ?? "");
-        if (!RUN_ID.test(taskId)) return send(res, 400, { error: "bad task_id" });
+        let taskId: string;
+        try {
+          taskId = decodeURIComponent(wfCancel[1] ?? "");
+        } catch {
+          return send(res, 400, { error: "bad task_id" });
+        }
+        if (!isValidWorkflowTaskId(taskId)) return send(res, 400, { error: "bad task_id" });
         return send(res, 200, { cancelled: await runner.cancelWorkflow(taskId) });
       }
 

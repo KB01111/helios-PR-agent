@@ -12,7 +12,6 @@ Covers:
 """
 from __future__ import annotations
 
-import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -66,6 +65,7 @@ def _webhook_client(monkeypatch) -> TestClient:
     monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
     monkeypatch.delenv("HELIOS_WORKFLOW_ENABLED", raising=False)
     monkeypatch.delenv("HELIOS_WORKFLOW_SHADOW_ONLY", raising=False)
+    monkeypatch.delenv("HELIOS_COLLECTOR_ENABLED", raising=False)
     return TestClient(main.app)
 
 
@@ -132,12 +132,21 @@ def test_tenancy_admin_endpoints_and_cross_tenant_claim_guard(client):
     )
     assert denied_bind.status_code == 403  # nosec B101
 
-    # Admin binds installation 501 to org_alpha
-    bound = client.post(
+    # Restricted tenant admin cannot self-bind an arbitrary GitHub installation
+    denied_tenant_bind = client.post(
         "/tenancy/installations/bind",
         headers=org_a_admin,
+        json={"installation_id": 501, "repos": ["alpha/core"]},
+    )
+    assert denied_tenant_bind.status_code == 403  # nosec B101
+
+    # Platform operator binds installation 501 to org_alpha
+    bound = client.post(
+        "/tenancy/installations/bind",
+        headers=_auth(),
         json={
             "installation_id": 501,
+            "tenant_id": "org_alpha",
             "account_login": "alpha",
             "account_type": "Organization",
             "repos": ["alpha/core"],
@@ -404,7 +413,12 @@ def test_webhook_ingests_external_review_and_reopens_on_late_critical_and_ci_fai
     ext_findings = wf_scheduler.load_findings(REPO, 25, HEAD_1)
     assert len(ext_findings) == 1  # nosec B101
     assert ext_findings[0]["provider"] == "coderabbit"  # nosec B101
-    # Late critical finding invalidated MERGE_READY (reopened new generation or ledged late_finding_reopened)
+    # Late critical finding invalidated MERGE_READY: old task is SUPERSEDED and pointer advances to new generation
+    old_reloaded = tm.get_task(t.task_id)
+    assert old_reloaded is not None and old_reloaded.stage is Stage.SUPERSEDED  # nosec B101
+    cur_after_late = tm.current_task(REPO, 25)
+    assert cur_after_late is not None and cur_after_late.task_id != t.task_id  # nosec B101
+    assert cur_after_late.head_sha == HEAD_1 and cur_after_late.generation > t.generation  # nosec B101
     ledger = Ledger(StoreAdapter(store))
     kinds = [e.kind for e in ledger.events(REPO, 25, HEAD_1)]
     assert "late_finding_reopen" in kinds or "late_finding_reopened" in kinds  # nosec B101
@@ -719,7 +733,7 @@ def test_branch_protection_enforcement_and_sandbox_smoke_test(client, monkeypatc
             return httpx.Response(
                 200,
                 json={
-                    "required_status_checks": {"contexts": ["PR Agent / Merge Readiness"]},
+                    "required_status_checks": {"contexts": ["PR Agent · Merge readiness"]},
                     "enforce_admins": {"enabled": True},
                     "required_pull_request_reviews": {"required_approving_review_count": 1},
                     "required_conversation_resolution": {"enabled": True},

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import sandboxes.providers_codesandbox as csb_mod
 import sandboxes.providers_review as review_mod
 import sandboxes.providers_vercel as vercel_mod
 from sandboxes.execution import (
@@ -31,7 +30,6 @@ from workflow.verification import (
     RepoVerificationPlan,
     TestOutcomeClass as OutcomeClass,
     VerificationCategory,
-    VerificationCommand,
     build_repo_verification_plan,
     classify_test_outcome,
     compare_perf,
@@ -511,6 +509,27 @@ def test_vercel_private_repo_token_safety_and_teardown_on_timeout_and_cancel(mon
     _run(cancel_scenario())
     assert any("sb-timeout-1" in url for url in deleted_ids)
 
+    # Scenario C: completing exec that echoes the dummy credential -> scrubbed from logs & diff.
+    deleted_ids.clear()
+
+    class CompletingClient(SlowClient):
+        async def post(self, url, headers=None, params=None, json=None):
+            if url.endswith("/exec"):
+                return _Resp(
+                    200,
+                    {
+                        "exitCode": 0,
+                        "stdout": f"leaked {SECRET_GH_TOKEN}\nvercel-secret-tok\n---DIFF---\ndiff {SECRET_GH_TOKEN}",
+                    },
+                )
+            return _Resp(201, {"id": "sb-complete-1"})
+
+    monkeypatch.setattr(vercel_mod.httpx, "AsyncClient", CompletingClient)
+    ok_result = _run(VercelSandboxProvider().run(agent, {**ctx, "test_timeout_s": 5.0}))
+    assert any("sb-complete-1" in url for url in deleted_ids)
+    assert SECRET_GH_TOKEN not in json.dumps(ok_result)
+    assert "vercel-secret-tok" not in json.dumps(ok_result)
+
 
 def test_box_private_repo_token_safety_and_teardown_on_timeout_and_cancel(monkeypatch):
     ctx = {
@@ -598,6 +617,27 @@ def test_box_private_repo_token_safety_and_teardown_on_timeout_and_cancel(monkey
     _run(cancel_scenario())
     assert deleted == [True]
 
+    # Completing exec that echoes the dummy credential -> scrubbed from logs & diff.
+    deleted.clear()
+
+    class FastExec:
+        async def command(self, cmd: str):
+            return SimpleNamespace(
+                status="completed",
+                result=f"output {SECRET_GH_TOKEN} box-secret-key\n---DIFF---\n+{SECRET_GH_TOKEN}",
+                exit_code=0,
+            )
+
+    class FastBox(FakeBox):
+        def __init__(self):
+            self.exec = FastExec()
+
+    fake_module.AsyncEphemeralBox = FastBox
+    ok_res = _run(UpstashBoxProvider().run(agent, {**ctx, "test_timeout_s": 5.0}))
+    assert deleted == [True]
+    assert SECRET_GH_TOKEN not in json.dumps(ok_res)
+    assert "box-secret-key" not in json.dumps(ok_res)
+
 
 def test_codesandbox_passes_git_access_token_safely_and_scrubs_logs(monkeypatch):
     seen_init: dict = {}
@@ -657,8 +697,8 @@ def test_codesandbox_passes_git_access_token_safely_and_scrubs_logs(monkeypatch)
     res = _run(CodeSandboxProvider().run({"id": "reviewer"}, ctx))
     assert seen_init == {"repo": "private-org/secret-repo", "git_access_token": SECRET_GH_TOKEN}
     assert destroyed == [True]
-    assert SECRET_GH_TOKEN not in " ".join(res["logs"])
-    assert "csb-secret-tok" not in " ".join(res["logs"])
+    assert SECRET_GH_TOKEN not in json.dumps(res)
+    assert "csb-secret-tok" not in json.dumps(res)
 
 
 # ---------------------------------------------------------------------------

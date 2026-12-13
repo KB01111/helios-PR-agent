@@ -373,7 +373,7 @@ class RepoConfig(BaseModel):
                 out["merge_gate_policy"] = {**mg_dict, **existing_policy}
             else:
                 out["merge_gate_policy"] = mg_dict
-            out["merge_gate"] = _map_merge_gate_mode_to_legacy(mg_dict.get("mode"))
+            out["merge_gate"] = _map_merge_gate_mode_to_legacy(out["merge_gate_policy"].get("mode"))
         # Clean invalid/empty tool names rather than failing the whole repo config
         if isinstance(out.get("tools"), list):
             out["tools"] = [
@@ -1091,7 +1091,10 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
     # Export structured Section 21 merge_gate policy under `merge_gate:` so
     # round-tripping preserves both legacy string and structured dict shapes.
     if "merge_gate_policy" in raw:
-        raw["merge_gate"] = raw.pop("merge_gate_policy")
+        policy_export = dict(raw.pop("merge_gate_policy"))
+        if isinstance(raw.get("merge_gate"), str) and "mode" not in policy_export:
+            policy_export["mode"] = raw["merge_gate"]
+        raw["merge_gate"] = policy_export
 
     field_order = (
         "profile",
@@ -1415,6 +1418,8 @@ def merge_agent_and_repo_config(
         "profile": profile,
         "merge_gate": merge_gate,
         "merge_gate_policy": rc.merge_gate_policy.model_dump(),
+        "required_approvals": int(rc.merge_gate_policy.require_approvals),
+        "require_approval": bool(agent.get("require_approval", False) or int(rc.merge_gate_policy.require_approvals) > 0),
         "workflow_gate": rc.workflow_gate if "workflow_gate" in repo_set else agent.get("workflow_gate"),
         "workflow": rc.workflow.model_dump(),
         "external_reviews": rc.external_reviews.model_dump(),

@@ -142,7 +142,7 @@ def _module_available(name: str) -> bool:
 
 def select_execution_provider(
     *,
-    quota_remaining: dict[str, float] | None = None,
+    quota_remaining: dict[str, float | None] | None = None,
     runtime: str = "python",
     isolation: str = "standard",
     reliability_scores: dict[str, float] | None = None,
@@ -204,21 +204,50 @@ def select_execution_provider(
             elif (os.environ.get("HELIOS_CODESANDBOX_EXEC") or "").strip() != "1":
                 eligible = False
                 reasons.append("exec_flag_disabled")
+            else:
+                try:
+                    from .providers_codesandbox_cloud import (
+                        _availability_reason as _csb_availability_reason,
+                        _default_helper_path as _csb_default_helper_path,
+                        _resolve_node_bin as _csb_resolve_node_bin,
+                        codesandbox_token as _csb_token,
+                    )
+                except ImportError:  # pragma: no cover
+                    from backend.sandboxes.providers_codesandbox_cloud import (  # type: ignore[no-redef]
+                        _availability_reason as _csb_availability_reason,
+                        _default_helper_path as _csb_default_helper_path,
+                        _resolve_node_bin as _csb_resolve_node_bin,
+                        codesandbox_token as _csb_token,
+                    )
+                csb_reason = _csb_availability_reason(
+                    _csb_token(), _csb_resolve_node_bin(), _csb_default_helper_path()
+                )
+                if csb_reason:
+                    eligible = False
+                    reasons.append(csb_reason)
 
         # 2. Quota scoring & gating.
         if name == "local":
             quota_score = 1.0
         else:
             if quota_remaining is not None and name in quota_remaining:
-                rem = float(quota_remaining[name])
+                raw_rem = quota_remaining[name]
+                if raw_rem is None:
+                    eligible = False
+                    reasons.append("quota_unreadable")
+                    quota_score = 0.0
+                    rem = None
+                else:
+                    rem = float(raw_rem)
             else:
                 rem = float(LIMIT)
-            if rem <= 0.0 or (est_s > 0.0 and rem < est_s):
-                eligible = False
-                reasons.append("insufficient_quota")
-                quota_score = 0.0
-            else:
-                quota_score = min(1.0, max(0.0, rem / float(LIMIT)))
+            if rem is not None:
+                if rem <= 0.0 or (est_s > 0.0 and rem < est_s):
+                    eligible = False
+                    reasons.append("insufficient_quota")
+                    quota_score = 0.0
+                else:
+                    quota_score = min(1.0, max(0.0, rem / float(LIMIT)))
 
         # 3. Runtime compatibility.
         runtime_table = _RUNTIME_COMPATIBILITY.get(name, {})
@@ -313,7 +342,7 @@ class SandboxRouter:
     def select_execution_provider(
         self,
         *,
-        quota_remaining: dict[str, float] | None = None,
+        quota_remaining: dict[str, float | None] | None = None,
         runtime: str = "python",
         isolation: str = "standard",
         reliability_scores: dict[str, float] | None = None,
@@ -322,10 +351,11 @@ class SandboxRouter:
     ) -> dict[str, Any]:
         """Score execution-capable providers using this router's live quota counters."""
         if quota_remaining is None:
-            quota_remaining = {
-                p: max(0.0, float(self.limit) - self._get_usage(p))
-                for p in ("vercel_sandbox", "upstash_box", "codesandbox")
-            }
+            resolved_quota: dict[str, float | None] = {}
+            for p in ("vercel_sandbox", "upstash_box", "codesandbox"):
+                usage, ok = self._try_get_usage(p)
+                resolved_quota[p] = max(0.0, float(self.limit) - usage) if ok else None
+            quota_remaining = resolved_quota
         return select_execution_provider(
             quota_remaining=quota_remaining,
             runtime=runtime,
@@ -336,19 +366,24 @@ class SandboxRouter:
         )
 
     # -- quota helpers -------------------------------------------------
-    def _get_usage(self, provider: str) -> float:
+    def _try_get_usage(self, provider: str) -> tuple[float, bool]:
+        """Return ``(usage, ok)``; ``ok=False`` when the backing store read fails."""
         if self.store is None:
-            return self._mem.get(_month_key(provider), 0.0)
+            return self._mem.get(_month_key(provider), 0.0), True
         if hasattr(self.store, "get_quota"):
             try:
-                return float(self.store.get_quota(provider) or 0)
+                return float(self.store.get_quota(provider) or 0), True
             except Exception:
-                return 0.0
+                return 0.0, False
         try:  # raw Redis-like
             val = self.store.get(_month_key(provider))
-            return float(val or 0)
+            return float(val or 0), True
         except Exception:
-            return 0.0
+            return 0.0, False
+
+    def _get_usage(self, provider: str) -> float:
+        usage, _ok = self._try_get_usage(provider)
+        return usage
 
     def _add_usage(self, provider: str, seconds: float) -> None:
         if self.store is None:

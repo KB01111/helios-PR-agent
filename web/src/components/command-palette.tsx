@@ -168,8 +168,8 @@ export function CommandPalette({
         action: go(`/memory?repo=${encodeURIComponent(r)}`),
       });
     }
-    // Pull requests first: when someone opens search they usually want a PR.
-    for (const pr of pulls.slice(0, 40)) {
+    // Include all fetched open PRs so older PRs remain searchable; display limits apply after filtering.
+    for (const pr of pulls) {
       base.push({
         id: `pr-${pr.repo}-${pr.pr_number}`,
         label: pr.title || `PR #${pr.pr_number}`,

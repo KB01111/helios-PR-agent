@@ -15,8 +15,10 @@ required at import time (optional persistence via ``save_to_store`` /
 
 from __future__ import annotations
 
+import math
 import statistics
 import time
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -26,6 +28,8 @@ __all__ = [
     "STORE_KEY",
     "ReviewerStats",
     "ReviewerMemory",
+    "store_key_for_tenant",
+    "record_outcome_to_store",
 ]
 
 Outcome = Literal["confirmed", "false_positive", "duplicate", "unresolved"]
@@ -176,8 +180,10 @@ class ReviewerMemory:
             raise ValueError(
                 f"outcome must be one of {sorted(_OUTCOMES)}, got {outcome!r}"
             )
-        if latency_s is not None and float(latency_s) < 0:
-            raise ValueError("latency_s must be >= 0")
+        if latency_s is not None:
+            lat_val = float(latency_s)
+            if not math.isfinite(lat_val) or lat_val < 0:
+                raise ValueError("latency_s must be finite and >= 0")
         ts = float(at) if at is not None else time.time()
         return self._update_bucket(
             "provider",
@@ -214,10 +220,14 @@ class ReviewerMemory:
             raise ValueError(
                 f"outcome must be one of {sorted(_OUTCOMES)}, got {outcome!r}"
             )
-        if latency_s is not None and float(latency_s) < 0:
-            raise ValueError("latency_s must be >= 0")
-        if cost_usd is not None and float(cost_usd) < 0:
-            raise ValueError("cost_usd must be >= 0")
+        if latency_s is not None:
+            lat_val = float(latency_s)
+            if not math.isfinite(lat_val) or lat_val < 0:
+                raise ValueError("latency_s must be finite and >= 0")
+        if cost_usd is not None:
+            cost_val = float(cost_usd)
+            if not math.isfinite(cost_val) or cost_val < 0:
+                raise ValueError("cost_usd must be finite and >= 0")
 
         dim_values: dict[str, str] = {}
         raw_dims = {
@@ -549,3 +559,54 @@ class ReviewerMemory:
             "budget_weight": budget_weight,
             "can_bypass_validation": False,
         }
+
+
+def store_key_for_tenant(tenant_id: str | None = None) -> str:
+    """Return the persisted reputation snapshot key matching ``GET /workflow/reputation``."""
+    tid = str(tenant_id or "").strip()
+    if tid and tid.lower() != "default":
+        return f"wfrepmem:tenant:{tid}"
+    return STORE_KEY
+
+
+def record_outcome_to_store(
+    *,
+    outcome: Outcome,
+    provider: str | None = None,
+    external_reviewer: str | None = None,
+    specialist_role: str | None = None,
+    model: str | None = None,
+    repo: str | None = None,
+    language: str | None = None,
+    category: str | None = None,
+    risk_class: str | None = None,
+    latency_s: float | None = None,
+    repair_useful: bool | None = None,
+    cost_usd: float | None = None,
+    cost_unknown: bool = False,
+    tenant_id: str | None = None,
+    store_mod: Any = None,
+) -> bool:
+    """Load, update, and persist a measured reviewer outcome under a per-key lock."""
+    mod = _resolve_store(store_mod)
+    key = store_key_for_tenant(tenant_id)
+    lock_fn = getattr(mod, "key_lock", None) or getattr(mod, "lock", None)
+    ctx = lock_fn(f"wfrepmem-lock:{key}") if callable(lock_fn) else nullcontext()
+    with ctx:
+        mem = ReviewerMemory.load_from_store(mod, key=key)
+        mem.record_detailed(
+            outcome=outcome,
+            provider=provider,
+            external_reviewer=external_reviewer,
+            specialist_role=specialist_role,
+            model=model,
+            repo=repo,
+            language=language,
+            category=category,
+            risk_class=risk_class,
+            latency_s=latency_s,
+            repair_useful=repair_useful,
+            cost_usd=cost_usd,
+            cost_unknown=cost_unknown,
+        )
+        return mem.save_to_store(mod, key=key)

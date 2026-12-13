@@ -10,6 +10,7 @@ import {
   inspectTaskNode,
   sandboxOutcomeTone,
   summarizeBudgetCost,
+  summarizeFixVerification,
   workStateMeta,
 } from "../lib/pr-intelligence-model";
 import type { WorkflowTaskGraph } from "../lib/api";
@@ -338,5 +339,47 @@ describe("Worker proxy routes for Helios workflow & operator endpoints", () => {
     expect(canAccess("admin", "POST", "/workflow/learning/learn_1/approve")).toBe(true);
     expect(timeoutFor("/repos/octo/api/pulls/12/workflow/verify")).toBe(120_000);
     expect(timeoutFor("/sandboxes/smoke-test")).toBe(120_000);
+  });
+});
+
+describe("PR #58 review model regressions", () => {
+  it("classifies dead_letter subtasks as failed", () => {
+    expect(classifyWorkState("dead_letter")).toBe("failed");
+    expect(classifyWorkState("deadletter")).toBe("failed");
+  });
+
+  it("never reports failed or smoke-only sandbox probes as green success", () => {
+    expect(sandboxOutcomeTone("passed", 0, { ok: false, cleanedUp: false })).toBe("danger");
+    expect(sandboxOutcomeTone("passed", 0, { ok: true, cleanedUp: false })).toBe("danger");
+    expect(sandboxOutcomeTone("passed", 0, { ok: true, cleanedUp: true, smokeOnly: true })).toBe("info");
+    expect(sandboxOutcomeTone("passed", 0, { ok: true, cleanedUp: true, smokeOnly: false })).toBe("success");
+  });
+
+  it("summarizes per-file fix verification records honestly", () => {
+    const partial = summarizeFixVerification({
+      id: "fix-1",
+      status: "completed",
+      iterations: 2,
+      verification: [
+        { file: "a.py", verdict: "verified", confidence: 0.9, objections: [], attempts: 1 },
+        { file: "b.py", verdict: "partial", confidence: 0.4, objections: ["breaks edge case"], attempts: 2 },
+      ],
+    });
+    expect(partial.overallVerdict).toBe("partial");
+    expect(partial.iterations).toBe(2);
+    expect(partial.files).toHaveLength(2);
+    expect(partial.files[1]?.objections).toEqual(["breaks edge case"]);
+
+    const legacy = summarizeFixVerification({
+      id: "fix-2",
+      status: "completed",
+      verification_verdict: "verified",
+      verification_objections: ["minor note"],
+    });
+    expect(legacy.overallVerdict).toBe("verified");
+    expect(legacy.legacyObjections).toEqual(["minor note"]);
+
+    const empty = summarizeFixVerification({ id: "fix-3", status: "completed" });
+    expect(empty.overallVerdict).toBeNull();
   });
 });

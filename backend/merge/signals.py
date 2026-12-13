@@ -228,17 +228,18 @@ def _count_passed_checks(
     commit_statuses: list[dict[str, Any]],
 ) -> int:
     """Distinct external checks/statuses on head whose conclusion is ``success``."""
-    names: set[str] = set()
+    passed_runs = 0
     for run in _dedupe_check_runs(check_runs):
         if (
             str(run.get("status") or "").strip().lower() == "completed"
             and str(run.get("conclusion") or "").strip().lower() == "success"
         ):
-            names.add("run:" + str(run.get("name") or "check").strip().lower())
+            passed_runs += 1
+    status_names: set[str] = set()
     for st in commit_statuses:
         if isinstance(st, dict) and not is_own_status(st) and str(st.get("state") or "").lower() == "success":
-            names.add("status:" + str(st.get("context") or "status").strip().lower())
-    return len(names)
+            status_names.add("status:" + str(st.get("context") or "status").strip().lower())
+    return passed_runs + len(status_names)
 
 
 def _tally_reviews(

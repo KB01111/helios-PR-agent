@@ -52,59 +52,86 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
   const root = await harness.root(context);
   harness.resume(); // continue whatever the previous process left unfinished
 
-  const liveFor = async (runId: string) => {
+  const liveAllFor = async (runId: string) => {
     const snapshot = await harness.inspect(context);
-    return snapshot.tasks.find(
+    return snapshot.tasks.filter(
       (t) => t.record.kind === DISPATCH_TASK_NAME && (t.record.input as { runId?: string } | null)?.runId === runId,
     );
   };
 
-  const liveWorkflowFor = async (workflowTaskId: string) => {
+  const liveAllWorkflowsFor = async (workflowTaskId: string) => {
     const snapshot = await harness.inspect(context);
-    return snapshot.tasks.find(
+    return snapshot.tasks.filter(
       (t) =>
         t.record.kind === WORKFLOW_TICK_TASK_NAME &&
         (t.record.input as { taskId?: string } | null)?.taskId === workflowTaskId,
     );
   };
 
+  // Serialize check+create per key so concurrent submissions cannot create duplicate live tasks.
+  const inflight = new Map<string, Promise<unknown>>();
+  const serialize = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = inflight.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    inflight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (inflight.get(key) === run) {
+        inflight.delete(key);
+      }
+    }
+  };
+
   return {
     async submit(runId, maxAgeMs) {
-      const existing = await liveFor(runId);
-      if (existing) return { taskId: String(existing.record.id), duplicate: true };
-      const input: DispatchInput = { runId, deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS) };
-      const taskId = await root.commit(
-        (tx) => tx.createTask(task, input, { ownership: { kind: "conversation" }, background: true }),
-        context,
-      );
-      harness.resume();
-      return { taskId: String(taskId), duplicate: false };
+      return serialize(`run:${runId}`, async () => {
+        const existing = (await liveAllFor(runId))[0];
+        if (existing) return { taskId: String(existing.record.id), duplicate: true };
+        const input: DispatchInput = { runId, deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS) };
+        const taskId = await root.commit(
+          (tx) => tx.createTask(task, input, { ownership: { kind: "conversation" }, background: true }),
+          context,
+        );
+        harness.resume();
+        return { taskId: String(taskId), duplicate: false };
+      });
     },
     async cancel(runId) {
-      const existing = await liveFor(runId);
-      if (!existing) return false;
-      await harness.abortTask(existing.record.id, context);
-      return true;
+      return serialize(`run:${runId}`, async () => {
+        const matches = await liveAllFor(runId);
+        if (matches.length === 0) return false;
+        for (const match of matches) {
+          await harness.abortTask(match.record.id, context);
+        }
+        return true;
+      });
     },
     async submitWorkflow(workflowTaskId, maxAgeMs) {
-      const existing = await liveWorkflowFor(workflowTaskId);
-      if (existing) return { taskId: String(existing.record.id), duplicate: true };
-      const input: WorkflowTickInput = {
-        taskId: workflowTaskId,
-        deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS),
-      };
-      const durableTaskId = await root.commit(
-        (tx) => tx.createTask(workflowTask, input, { ownership: { kind: "conversation" }, background: true }),
-        context,
-      );
-      harness.resume();
-      return { taskId: String(durableTaskId), duplicate: false };
+      return serialize(`wf:${workflowTaskId}`, async () => {
+        const existing = (await liveAllWorkflowsFor(workflowTaskId))[0];
+        if (existing) return { taskId: String(existing.record.id), duplicate: true };
+        const input: WorkflowTickInput = {
+          taskId: workflowTaskId,
+          deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS),
+        };
+        const durableTaskId = await root.commit(
+          (tx) => tx.createTask(workflowTask, input, { ownership: { kind: "conversation" }, background: true }),
+          context,
+        );
+        harness.resume();
+        return { taskId: String(durableTaskId), duplicate: false };
+      });
     },
     async cancelWorkflow(workflowTaskId) {
-      const existing = await liveWorkflowFor(workflowTaskId);
-      if (!existing) return false;
-      await harness.abortTask(existing.record.id, context);
-      return true;
+      return serialize(`wf:${workflowTaskId}`, async () => {
+        const matches = await liveAllWorkflowsFor(workflowTaskId);
+        if (matches.length === 0) return false;
+        for (const match of matches) {
+          await harness.abortTask(match.record.id, context);
+        }
+        return true;
+      });
     },
     async stats() {
       const snapshot = await harness.inspect(context);

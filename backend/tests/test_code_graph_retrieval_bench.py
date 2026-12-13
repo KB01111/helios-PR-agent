@@ -527,7 +527,7 @@ def test_evaluate_suite_metrics_and_sample_size_warning():
         dups: list[str] = []
         if fx.pr_number == 42:
             found.append("fp_pytest_bandit_b101_assert")
-            dups.append("windows_backslash_path_traversal")
+            dups.append("short_credential_redaction_bypass")
         predictions[fx.fixture_id] = {"found_keys": found, "duplicate_keys": dups}
         outcomes[fx.fixture_id] = {
             "fixture_id": fx.fixture_id,

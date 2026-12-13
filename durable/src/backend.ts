@@ -14,6 +14,7 @@ export type WorkflowTickState =
   | "busy"
   | "waiting"
   | "done"
+  | "stopped"
   | "failed"
   | "missing"
   | "superseded"
@@ -41,6 +42,7 @@ const WORKFLOW_STATES: ReadonlySet<string> = new Set([
   "busy",
   "waiting",
   "done",
+  "stopped",
   "failed",
   "missing",
   "superseded",

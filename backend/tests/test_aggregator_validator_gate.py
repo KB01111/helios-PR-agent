@@ -34,7 +34,6 @@ from workflow.context import InMemoryLedgerBackend, Ledger
 from workflow.findings import Evidence, EvidenceKind, ValidationState
 from workflow.validator import (
     FindingValidator,
-    ValidationVerdict,
     detect_prompt_injection,
     load_verdicts,
     save_verdicts,
@@ -341,19 +340,26 @@ def test_github_fetcher_pagination_budgets_all_endpoints_and_rate_limits():
                                 "app": {"slug": "semgrep"},
                                 "output": {
                                     "title": "XSS",
-                                    "annotations": [
-                                        {
-                                            "path": "web/app.ts",
-                                            "start_line": 7,
-                                            "end_line": 7,
-                                            "annotation_level": "failure",
-                                            "message": "innerHTML sink",
-                                        }
-                                    ],
+                                    "annotations_count": 1,
+                                    "annotations_url": "https://api.github.com/repos/o/r/check-runs/901/annotations",
                                 },
                             },
                         ],
                     },
+                    request=httpx.Request("GET", url),
+                )
+            if url.endswith("/check-runs/901/annotations"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "path": "web/app.ts",
+                            "start_line": 7,
+                            "end_line": 7,
+                            "annotation_level": "failure",
+                            "message": "innerHTML sink",
+                        }
+                    ],
                     request=httpx.Request("GET", url),
                 )
             if url.endswith(f"/commits/{head}/status"):
@@ -376,6 +382,7 @@ def test_github_fetcher_pagination_budgets_all_endpoints_and_rate_limits():
     rows, states = asyncio.run(fetcher())
     assert not any("page=3" in u for u in seen_urls)  # nosec B101
     assert any("page=2" in u for u in seen_urls)  # nosec B101
+    assert any(u.endswith("/check-runs/901/annotations") for u in seen_urls)  # nosec B101
     source_types = {r.get("source_type") for r in rows}
     assert {"pull_request_review", "issue_comment", "check_run", "check_run_annotation", "commit_status"} <= source_types  # nosec B101
     # Own Merge Readiness check run must be excluded
@@ -474,7 +481,10 @@ def test_run_collection_persists_individual_findings_and_webhook_ingestion():
         },
     )
     assert edit_res["action"] == "edited"  # nosec B101
-    assert edit_res["late"] is True and edit_res["reopened"] is True  # nosec B101
+    assert edit_res["late"] is True  # nosec B101
+    assert edit_res["late_result"]["needs_revalidation"] is True  # nosec B101
+    # Without a TaskMaster confirming a transition, reopened stays honestly False.
+    assert edit_res["reopened"] is False  # nosec B101
     assert "Missing timeout on HTTP call" in edit_res["finding"]["evidence"]  # nosec B101
 
     # Webhook delete marks finding DELETED
@@ -576,7 +586,7 @@ def test_deterministic_precheck_stale_duplicate_missing_line_symbol_and_proof():
     v_sym = validator.deterministic_precheck(missing_sym, head_sha=head, file_contents=files)
     assert v_sym is not None and v_sym.state == ValidationState.FALSE_POSITIVE  # nosec B101
 
-    # 4) Deterministic head-bound evidence confirms directly
+    # 4) Deterministic head-bound evidence with defect-proving outcome confirms directly
     for kind in (EvidenceKind.STATIC_ANALYSIS, EvidenceKind.EXECUTION, EvidenceKind.CI, EvidenceKind.TEST):
         ev = Evidence(
             evidence_id=f"proof-{kind.value}",
@@ -585,12 +595,28 @@ def test_deterministic_precheck_stale_duplicate_missing_line_symbol_and_proof():
             head_sha=head,
             file="src/auth.py",
             fingerprint=fp,
+            outcome="reproduced",
         )
         v_ok = validator.deterministic_precheck(
             base_finding, head_sha=head, file_contents=files, static_evidence=[ev]
         )
         assert v_ok is not None and v_ok.state == ValidationState.CONFIRMED  # nosec B101
         assert len(v_ok.evidence) == 1  # nosec B101
+
+        # Missing or passing outcome must NOT confirm a defect
+        for non_proof in (None, "passed"):
+            ev_non = Evidence(
+                evidence_id=f"nonproof-{kind.value}-{non_proof}",
+                kind=kind,
+                source="runner",
+                head_sha=head,
+                file="src/auth.py",
+                fingerprint=fp,
+                outcome=non_proof,
+            )
+            assert validator.deterministic_precheck(
+                base_finding, head_sha=head, file_contents=files, static_evidence=[ev_non]
+            ) is None  # nosec B101
 
     # 5) Stale head deterministic evidence does NOT confirm
     stale_ev = Evidence(
@@ -856,7 +882,7 @@ def test_inspect_branch_protection_enforcement_honest_across_200_ruleset_404_403
                     json={
                         "required_status_checks": {
                             "strict": True,
-                            "contexts": ["ci/test", "PR Agent / Merge Readiness"],
+                            "contexts": ["ci/test", "PR Agent · Merge readiness"],
                         },
                         "enforce_admins": {"enabled": True},
                         "required_pull_request_reviews": {"required_approving_review_count": 2},
@@ -889,7 +915,7 @@ def test_inspect_branch_protection_enforcement_honest_across_200_ruleset_404_403
                     {
                         "type": "required_status_checks",
                         "parameters": {
-                            "required_status_checks": [{"context": "PR Agent / Merge Readiness"}]
+                            "required_status_checks": [{"context": "PR Agent · Merge readiness"}]
                         },
                     },
                     {
@@ -979,5 +1005,15 @@ def test_apply_branch_protection_requirement_fail_closed_without_admin_auth():
         )
     )
     assert res["applied"] is True  # nosec B101
-    assert res["contexts"] == ["ci/unit", "PR Agent / Merge Readiness"]  # nosec B101
+    assert res["contexts"] == ["ci/unit", "PR Agent · Merge readiness"]  # nosec B101
     assert len(calls) == 2 and calls[1][0] == "PATCH"  # nosec B101
+    patch_method, patch_url, patch_body = calls[1]
+    assert patch_method == "PATCH"  # nosec B101
+    assert patch_url.endswith("/repos/acme/app/branches/main/protection/required_status_checks")  # nosec B101
+    assert isinstance(patch_body, dict)  # nosec B101
+    assert patch_body["strict"] is True  # nosec B101
+    assert "contexts" not in patch_body  # nosec B101
+    assert patch_body["checks"] == [
+        {"context": "ci/unit", "app_id": -1},
+        {"context": "PR Agent · Merge readiness", "app_id": -1},
+    ]  # nosec B101

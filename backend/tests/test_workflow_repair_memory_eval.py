@@ -140,7 +140,11 @@ def test_plan_specialist_passes_is_capped_and_prioritised():
         risk_band="high", flags={"auth", "perf", "public_api"}, max_passes=2
     )
     assert planned == ["security_reviewer", "performance_reviewer"]  # nosec B101
-    # Critical adds one (never above 3); partial runs are capped at one.
+    # Critical still honors configured max_passes below hard limit of 3; partial runs are capped at one.
+    two_critical = specialists.plan_specialist_passes(
+        risk_band="critical", flags={"auth", "perf", "db"}, max_passes=2
+    )
+    assert two_critical == ["security_reviewer", "performance_reviewer"]  # nosec B101
     three = specialists.plan_specialist_passes(
         risk_band="critical", flags={"auth", "perf", "db"}, max_passes=3
     )

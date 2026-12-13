@@ -2606,16 +2606,47 @@ _GITHUB_REPO_URL_RE = re.compile(
     r"https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s)\"'>]*)?",
     re.IGNORECASE,
 )
+_GITHUB_SSH_REMOTE_RE = re.compile(
+    r"(?:ssh://)?git@github\.com[:/][A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?(?:/[^\s)\"'>]*)?",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _WIN_ABS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z]:\\[^\s\"'`<>|,;]+|\\\\[A-Za-z0-9_.-]+\\[^\s\"'`<>|,;]+)"
 )
 _UNIX_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_:/])/(?:Users|home|var|etc|opt|srv|tmp|root|mnt|Volumes|private|workspace|app)/[^\s\"'`<>|,;]+"
+    r"(?<![A-Za-z0-9_:/.-])/(?:"
+    r"(?:Users|home|var|etc|opt|srv|tmp|root|mnt|Volumes|private|workspace|app|usr|data|media|proc|sys|bin|sbin|lib)/[^\s\"'`<>|,;]+"
+    r"|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[^\s\"'`<>|,;]+"
+    r"|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?=[\s\"'`<>|,;.)\]]|$)"
+    r")"
 )
 _OWNER_REPO_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])\b([A-Za-z0-9][A-Za-z0-9_.-]{1,38})/([A-Za-z0-9][A-Za-z0-9_.-]{1,99})\b(?![A-Za-z0-9_./:-])"
 )
+_COMMON_TECH_TOKENS = frozenset({
+    "react", "vue", "angular", "svelte", "next", "nuxt", "python", "typescript",
+    "javascript", "rust", "go", "java", "kotlin", "swift", "csharp", "cpp",
+    "ruby", "php", "node", "deno", "bun", "docker", "kubernetes", "redis",
+    "postgres", "mysql", "sqlite", "linux", "macos", "mac", "windows", "ios",
+    "android", "get", "post", "put", "patch", "delete", "head", "options",
+    "http", "https", "tcp", "udp", "grpc", "rest", "graphql", "json", "yaml",
+    "toml", "xml", "html", "css", "scss", "sql", "nosql", "jwt", "oauth",
+    "oidc", "saml", "tls", "ssl", "ssh", "cli", "api", "sdk", "ui", "ux",
+    "ci", "cd", "cpu", "gpu", "ram", "disk", "ssd", "utc", "iso", "utf",
+    "utf-8", "ascii", "ipv4", "ipv6", "true", "false", "yes", "no", "on",
+    "off", "all", "none", "any", "null", "undefined", "read", "write", "sync",
+    "async", "await", "dev", "prod", "staging", "test", "unit", "integration",
+    "e2e", "client", "server", "frontend", "backend", "desktop", "mobile",
+    "web", "public", "private", "internal", "external", "allow", "deny",
+    "pass", "fail", "warn", "warning", "error", "info", "debug", "high",
+    "medium", "low", "major", "minor", "min", "max", "old", "new", "before",
+    "after", "left", "right", "top", "bottom", "start", "stop", "end", "open",
+    "close", "push", "pull", "base", "light", "dark", "key", "value", "input",
+    "output", "request", "response", "encode", "decode", "parent", "child",
+    "src", "dst", "import", "export", "enable", "disable", "create", "update",
+    "local", "remote", "alpha", "beta", "js", "ts",
+})
 _GENERIC_SLASH_PAIRS = frozenset({
     "ci/cd", "http/https", "tcp/ip", "read/write", "get/post", "true/false",
     "yes/no", "input/output", "client/server", "request/response", "sync/async",
@@ -2660,6 +2691,7 @@ def sanitize_knowledge_text(text: str, *, target_scope: str | dm.MemoryScope) ->
 
     if scope_val in _BEYOND_REPO_SCOPES:
         out = _GITHUB_REPO_URL_RE.sub("[REDACTED_REPO_URL]", out)
+        out = _GITHUB_SSH_REMOTE_RE.sub("[REDACTED_REPO_URL]", out)
         out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
         out = _WIN_ABS_PATH_RE.sub("[REDACTED_PATH]", out)
         out = _UNIX_ABS_PATH_RE.sub("[REDACTED_PATH]", out)
@@ -2668,6 +2700,8 @@ def sanitize_knowledge_text(text: str, *, target_scope: str | dm.MemoryScope) ->
             left, right = m.group(1), m.group(2)
             pair = f"{left}/{right}".lower()
             if pair in _GENERIC_SLASH_PAIRS:
+                return m.group(0)
+            if left.lower() in _COMMON_TECH_TOKENS and right.lower() in _COMMON_TECH_TOKENS:
                 return m.group(0)
             if left.lower() in ("application", "text", "image", "audio", "video", "multipart"):
                 return m.group(0)
@@ -3037,6 +3071,21 @@ def promote_memory(
     if not sanitized_text:
         raise ValueError("memory text is empty after sanitization")
 
+    def _sanitize_prov_value(val: Any) -> Any:
+        if isinstance(val, str):
+            return sanitize_knowledge_text(val, target_scope=target_scope_val)
+        if isinstance(val, list):
+            return [_sanitize_prov_value(v) for v in val]
+        if isinstance(val, dict):
+            return {k: _sanitize_prov_value(v) for k, v in val.items()}
+        return val
+
+    if target_scope_val in _BEYOND_REPO_SCOPES:
+        merged_prov = {k: _sanitize_prov_value(v) for k, v in merged_prov.items()}
+        if target_scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value:
+            for repo_key in ("source_repo", "repo", "repository"):
+                merged_prov.pop(repo_key, None)
+
     merged_prov["promoted_from_scope"] = source_scope_val
     if data.get("id"):
         merged_prov["promoted_from_id"] = str(data["id"])
@@ -3191,9 +3240,17 @@ def retrieve_scoped_knowledge(
                 by_scope[dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value] = gen_entries
                 higher_scope_entries.extend(gen_entries)
 
+    def _higher_entry_key(entry: dict[str, Any]) -> tuple[str, str, str, str]:
+        return (
+            str(entry.get("scope") or ""),
+            str(entry.get("tenant_id") or ""),
+            str(entry.get("project_id") or ""),
+            str(entry.get("id") or ""),
+        )
+
     conflicts = detect_cross_scope_conflicts(repo_entries, higher_scope_entries)
-    suppressed_higher_ids = {
-        str(c["higher_scope_entry"].get("id") or "") for c in conflicts
+    suppressed_higher_keys = {
+        _higher_entry_key(c["higher_scope_entry"]) for c in conflicts
     }
 
     # Precedence order: workflow > repository > project > tenant > approved_general_knowledge
@@ -3222,7 +3279,7 @@ def retrieve_scoped_knowledge(
             return (blocking_bonus + overlap * 4.0 + conf * 2.0, conf, str(entry.get("id") or ""))
 
         for entry in sorted(scope_items, key=_rank, reverse=True):
-            if scope_name in _BEYOND_REPO_SCOPES and str(entry.get("id") or "") in suppressed_higher_ids:
+            if scope_name in _BEYOND_REPO_SCOPES and _higher_entry_key(entry) in suppressed_higher_keys:
                 continue
             norm_t = _norm_dedupe_text(str(entry.get("text") or ""))
             if norm_t in seen_texts:

@@ -23,6 +23,7 @@ import {
   apiMut,
   cancelWorkflow,
   getMergeGateEnforcement,
+  getPullDetail,
   getPullWorkflow,
   reconcileWorkflow,
   repoApiPath,
@@ -32,6 +33,8 @@ import {
   type WorkflowBudgetMode,
   type WorkflowEnforcement,
   type WorkflowEvent,
+  type WorkflowFix,
+  type WorkflowFixVerification,
   type WorkflowIntelligence,
   type WorkflowTaskNode,
   type WorkflowUnifiedFinding,
@@ -111,6 +114,8 @@ function classifyWorkState(raw: string | null | undefined): WorkState {
   }
   if (
     s === "failed" ||
+    s === "dead_letter" ||
+    s === "deadletter" ||
     s === "error" ||
     s === "crashed" ||
     s === "rejected" ||
@@ -174,17 +179,73 @@ function gateTone(status: string | null | undefined): BadgeVariant {
   return "warning";
 }
 
-function sandboxTone(outcome: string | null | undefined, exitCode?: number | null): BadgeVariant {
+function sandboxTone(
+  outcome: string | null | undefined,
+  exitCode?: number | null,
+  opts?: { ok?: boolean | null; cleanedUp?: boolean | null; smokeOnly?: boolean },
+): BadgeVariant {
+  if (opts?.ok === false || opts?.cleanedUp === false) return "danger";
   const s = (outcome ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (s === "verified" || s === "verified_pass") {
-    return typeof exitCode === "number" && exitCode !== 0 ? "danger" : "success";
+    if (typeof exitCode === "number" && exitCode !== 0) return "danger";
+    return opts?.smokeOnly ? "secondary" : "success";
   }
-  if ((s === "passed" || s === "pass") && exitCode === 0) return "success";
+  if ((s === "passed" || s === "pass") && exitCode === 0) {
+    return opts?.smokeOnly ? "secondary" : "success";
+  }
   if (typeof exitCode === "number" && exitCode !== 0) return "danger";
   if (/fail|error|crash|reject|cancel/.test(s)) return "danger";
   if (!s || /unavailable|disabled|unconfigured|skipped|unknown/.test(s)) return "outline";
   return "warning";
 }
+
+const VERDICT_RANK: Record<string, number> = {
+  not_fixed: 5,
+  failed: 5,
+  rejected: 5,
+  partial: 4,
+  needs_execution: 4,
+  human_required: 4,
+  stale: 4,
+  unverified: 3,
+  fixed: 2,
+  completed: 2,
+  review_only: 2,
+  verified: 1,
+  sandbox_verified: 1,
+};
+
+function summarizeFixVerification(fx: WorkflowFix): {
+  overallVerdict: string | null;
+  files: WorkflowFixVerification[];
+  legacyObjections: string[];
+} {
+  const files = Array.isArray(fx.verification)
+    ? fx.verification.filter((v): v is WorkflowFixVerification => !!v && typeof v === "object")
+    : [];
+  if (files.length > 0) {
+    let worstVerdict: string | null = null;
+    let worstRank = 0;
+    for (const entry of files) {
+      const v = clean(entry.verdict);
+      if (!v) continue;
+      const key = v.toLowerCase().replace(/[\s-]+/g, "_");
+      const rank = VERDICT_RANK[key] ?? 3;
+      if (rank >= worstRank) {
+        worstRank = rank;
+        worstVerdict = v;
+      }
+    }
+    return { overallVerdict: worstVerdict, files, legacyObjections: [] };
+  }
+  const legacyVerdict = clean(fx.verification_verdict);
+  const legacyObjections = Array.isArray(fx.verification_objections)
+    ? fx.verification_objections.filter((o): o is string => typeof o === "string" && !!o.trim())
+    : [];
+  return { overallVerdict: legacyVerdict, files: [], legacyObjections };
+}
+
+const DEFAULT_WF_MSG = "Enter a repository and PR number to load its workflow state.";
 
 function fixVerdictTone(verdict: string | null | undefined): BadgeVariant {
   const s = (verdict ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
@@ -275,9 +336,10 @@ export function IntelligencePage({ active }: { active: boolean }) {
   const [repo, setRepo] = React.useState("");
   const [pr, setPr] = React.useState("");
   const [wf, setWf] = React.useState<WorkflowIntelligence | null>(null);
-  const [wfMsg, setWfMsg] = React.useState("Enter a repository and PR number to load its workflow state.");
+  const [wfMsg, setWfMsg] = React.useState(DEFAULT_WF_MSG);
+  const [prBaseRef, setPrBaseRef] = React.useState<string | null>(null);
   const [liveEnforcement, setLiveEnforcement] = React.useState<WorkflowEnforcement | null>(null);
-  const [budgetMode, setBudgetMode] = React.useState<WorkflowBudgetMode>("BALANCED");
+  const [budgetMode, setBudgetMode] = React.useState<WorkflowBudgetMode | "">("");
   const [confirmCancel, setConfirmCancel] = React.useState(false);
   const [opFeedback, setOpFeedback] = React.useState<{ variant: "info" | "error"; text: string } | null>(null);
   const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(null);
@@ -286,8 +348,10 @@ export function IntelligencePage({ active }: { active: boolean }) {
   const [answer, setAnswer] = React.useState<WikiAnswer | null>(null);
   const [asking, setAsking] = React.useState(false);
 
-  // Generation counters for stale-response race protection across PR/repo switches.
-  const wfReqRef = React.useRef(0);
+  // Separate target generation (PR/repo switches & unmount) from competing load
+  // sequences so refreshing the same PR never invalidates an in-flight operator action.
+  const targetGenRef = React.useRef(0);
+  const wfLoadSeqRef = React.useRef(0);
   const askReqRef = React.useRef(0);
   const askingRef = React.useRef(false);
 
@@ -298,9 +362,13 @@ export function IntelligencePage({ active }: { active: boolean }) {
   React.useEffect(() => {
     // Switching repo or PR invalidates any in-flight workflow request and clears
     // prior PR state so stale responses can never overwrite the new selection.
-    wfReqRef.current += 1;
+    targetGenRef.current += 1;
+    wfLoadSeqRef.current += 1;
     setWf(null);
+    setWfMsg(DEFAULT_WF_MSG);
+    setPrBaseRef(null);
     setLiveEnforcement(null);
+    setBudgetMode("");
     setSelectedNodeId(null);
     setConfirmCancel(false);
     setOpFeedback(null);
@@ -310,11 +378,13 @@ export function IntelligencePage({ active }: { active: boolean }) {
     askReqRef.current += 1;
     askingRef.current = false;
     setAsking(false);
+    setAnswer(null);
   }, [repo]);
 
   React.useEffect(
     () => () => {
-      wfReqRef.current += 1;
+      targetGenRef.current += 1;
+      wfLoadSeqRef.current += 1;
       askReqRef.current += 1;
     },
     [],
@@ -336,40 +406,67 @@ export function IntelligencePage({ active }: { active: boolean }) {
       setWfMsg("Enter owner/name and a positive PR number.");
       return;
     }
-    const reqId = ++wfReqRef.current;
+    const targetGen = targetGenRef.current;
+    const reqSeq = ++wfLoadSeqRef.current;
     const targetRepo = repo.trim();
     const targetPr = prNum;
     setWfMsg("Loading…");
+    void getPullDetail(targetRepo, targetPr)
+      .then((detail) => {
+        if (targetGen !== targetGenRef.current) return;
+        const base = clean(detail?.pr?.base_ref);
+        if (base) setPrBaseRef(base);
+      })
+      .catch(() => {});
     try {
       const data = await getPullWorkflow(targetRepo, targetPr);
-      if (reqId !== wfReqRef.current) return;
+      if (reqSeq !== wfLoadSeqRef.current || targetGen !== targetGenRef.current) return;
       setWf(data);
+      if (data.enforcement) setLiveEnforcement(null);
       setWfMsg("");
     } catch (e) {
-      if (reqId !== wfReqRef.current) return;
+      if (reqSeq !== wfLoadSeqRef.current || targetGen !== targetGenRef.current) return;
       setWf(null);
       const text = errText(e, 200);
       setWfMsg(/404/.test(text) ? "No workflow state recorded for this PR yet." : `Could not load workflow: ${text}`);
     }
   };
 
-  const runOperator = async (label: string, fn: () => Promise<string>, reloadAfter = true) => {
+  type OperatorOutcome = string | { ok: boolean; text: string };
+
+  const runOperator = async (
+    label: string,
+    fn: (isCurrent: () => boolean) => Promise<OperatorOutcome>,
+    options?: { reloadAfter?: boolean; closesCancelConfirm?: boolean },
+  ) => {
     if (!targetReady) return;
-    const reqId = wfReqRef.current;
+    const reloadAfter = options?.reloadAfter ?? true;
+    const closesCancelConfirm = options?.closesCancelConfirm ?? false;
+    const targetGen = targetGenRef.current;
+    const isCurrent = () => targetGen === targetGenRef.current;
     setOpFeedback(null);
     try {
-      const msg = await fn();
-      if (reqId !== wfReqRef.current) return;
-      setOpFeedback({ variant: "info", text: msg });
-      toastOk(label, msg);
+      const outcome = await fn(isCurrent);
+      if (!isCurrent()) return;
+      const ok = typeof outcome === "string" ? true : outcome.ok;
+      const text = typeof outcome === "string" ? outcome : outcome.text;
+      if (ok) {
+        setOpFeedback({ variant: "info", text });
+        toastOk(label, text);
+      } else {
+        setOpFeedback({ variant: "error", text });
+        toastErr(label, text);
+      }
       if (reloadAfter) await loadWorkflow();
     } catch (e) {
-      if (reqId !== wfReqRef.current) return;
+      if (!isCurrent()) return;
       const text = errText(e, 220);
       setOpFeedback({ variant: "error", text: `${label} failed: ${text}` });
       toastErr(`${label} failed`, text);
     } finally {
-      setConfirmCancel(false);
+      if (closesCancelConfirm && isCurrent()) {
+        setConfirmCancel(false);
+      }
     }
   };
 
@@ -448,6 +545,11 @@ export function IntelligencePage({ active }: { active: boolean }) {
   }, [wf?.events]);
 
   const effectiveEnforcement = liveEnforcement ?? wf?.enforcement ?? null;
+  const effectiveEnforcementBranch = clean(effectiveEnforcement?.branch);
+  const enforcementMatchesPrBase =
+    !!effectiveEnforcement &&
+    !!prBaseRef &&
+    (!effectiveEnforcementBranch || effectiveEnforcementBranch === prBaseRef);
   const budget = wf?.budget ?? null;
   const unknownCostCalls = Math.max(0, Math.floor(typeof budget?.unknown_cost_calls === "number" ? budget.unknown_cost_calls : 0));
   const costIncomplete = budget?.cost_complete === false || unknownCostCalls > 0;
@@ -467,7 +569,7 @@ export function IntelligencePage({ active }: { active: boolean }) {
         description="Helios PR workflow state: task graph, specialists, normalized findings, fixes, sandbox verification, CI repair, budget, merge gate & enforcement."
         action={
           <div className="flex flex-wrap items-center gap-1.5">
-            {effectiveEnforcement ? (
+            {effectiveEnforcement && enforcementMatchesPrBase ? (
               <Badge variant={effectiveEnforcement.enforcement_active ? "secondary" : "warning"}>
                 {effectiveEnforcement.enforcement_active ? "GitHub enforced" : "GitHub unenforced"}
               </Badge>
@@ -536,13 +638,27 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 size="xs"
                 variant="outline"
                 onClick={() =>
-                  runOperator("Deeper verification", async () => {
-                    const res = await verifyWorkflow(repo.trim(), prNum, { deeper: true });
-                    return clean(res?.message) ?? clean(res?.status) ?? "Deeper verification requested.";
+                  runOperator("Sandbox smoke test", async () => {
+                    const res = await verifyWorkflow(repo.trim(), prNum);
+                    const v = res?.verification;
+                    const ok = res?.ok !== false && v?.ok !== false && v?.cleaned_up !== false;
+                    if (!ok) {
+                      const guidance =
+                        clean(v?.operator_action) ??
+                        clean(v?.error) ??
+                        clean(res?.message) ??
+                        clean(res?.detail) ??
+                        "Sandbox smoke test failed.";
+                      return { ok: false, text: guidance };
+                    }
+                    const note = clean(v?.gate_note);
+                    return note
+                      ? `Sandbox smoke test passed (smoke-only: ${note}).`
+                      : (clean(res?.message) ?? "Sandbox smoke test passed (smoke-only; does not verify PR commit).");
                   })
                 }
               >
-                <Terminal /> Deeper verify
+                <Terminal /> Sandbox smoke test
               </AsyncButton>
               <div className="inline-flex items-center gap-1">
                 <label htmlFor="desktop-budget-mode" className="sr-only">
@@ -551,9 +667,12 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 <select
                   id="desktop-budget-mode"
                   value={budgetMode}
-                  onChange={(e) => setBudgetMode(e.target.value as WorkflowBudgetMode)}
+                  onChange={(e) => setBudgetMode(e.target.value as WorkflowBudgetMode | "")}
                   className="border-input bg-background text-foreground h-6 rounded-md border px-2 text-xs"
                 >
+                  <option value="" disabled>
+                    Select profile…
+                  </option>
                   {BUDGET_MODES.map((m) => (
                     <option key={m} value={m}>
                       {m}
@@ -563,12 +682,15 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 <AsyncButton
                   size="xs"
                   variant="secondary"
-                  onClick={() =>
-                    runOperator("Budget profile", async () => {
-                      const res = await setWorkflowBudget(repo.trim(), prNum, budgetMode);
-                      return clean(res?.message) ?? `Budget profile set to ${budgetMode}.`;
-                    })
-                  }
+                  disabled={!budgetMode}
+                  onClick={() => {
+                    const selectedMode = budgetMode;
+                    if (!selectedMode) return;
+                    return runOperator("Budget profile", async () => {
+                      const res = await setWorkflowBudget(repo.trim(), prNum, selectedMode);
+                      return clean(res?.message) ?? `Budget profile set to ${selectedMode}.`;
+                    });
+                  }}
                 >
                   Apply
                 </AsyncButton>
@@ -579,15 +701,40 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 onClick={() =>
                   runOperator(
                     "Check enforcement",
-                    async () => {
-                      const res = await getMergeGateEnforcement(repo.trim());
-                      setLiveEnforcement(res);
-                      if (res.error) return `Enforcement error: ${res.error}`;
+                    async (isCurrent) => {
+                      const targetRepo = repo.trim();
+                      let branch = prBaseRef;
+                      if (!branch) {
+                        const detail = await getPullDetail(targetRepo, prNum).catch(() => null);
+                        if (!isCurrent()) return "";
+                        branch = clean(detail?.pr?.base_ref);
+                        if (branch) setPrBaseRef(branch);
+                      }
+                      const res = await getMergeGateEnforcement(targetRepo, branch ?? undefined);
+                      if (!isCurrent()) return "";
+                      const auditedBranch = clean(res.branch);
+                      const branchMatches = !!branch && (!auditedBranch || auditedBranch === branch);
+                      if (branchMatches || !wf?.enforcement) {
+                        setLiveEnforcement(res);
+                      }
+                      if (res.error) return { ok: false, text: `Enforcement error: ${res.error}` };
+                      if (!branch) {
+                        const label = auditedBranch ?? "default branch";
+                        return res.enforcement_active
+                          ? `Branch "${label}" enforcement is active on GitHub (PR base branch unknown — informational only).`
+                          : `Branch "${label}" enforcement is not active on GitHub (PR base branch unknown — informational only).`;
+                      }
+                      if (auditedBranch && auditedBranch !== branch) {
+                        return {
+                          ok: false,
+                          text: `Enforcement audit returned branch "${auditedBranch}", which does not match PR base branch "${branch}".`,
+                        };
+                      }
                       return res.enforcement_active
-                        ? "GitHub branch/ruleset enforcement reported active."
-                        : "GitHub enforcement is not active — review missing requirements.";
+                        ? `GitHub branch/ruleset enforcement reported active on "${branch}".`
+                        : `GitHub enforcement is not active on "${branch}" — review missing requirements.`;
                     },
-                    false,
+                    { reloadAfter: false },
                   )
                 }
               >
@@ -611,10 +758,14 @@ export function IntelligencePage({ active }: { active: boolean }) {
                     size="xs"
                     variant="destructive"
                     onClick={() =>
-                      runOperator("Cancel workflow", async () => {
-                        const res = await cancelWorkflow(repo.trim(), prNum);
-                        return clean(res?.message) ?? "Workflow cancellation requested.";
-                      })
+                      runOperator(
+                        "Cancel workflow",
+                        async () => {
+                          const res = await cancelWorkflow(repo.trim(), prNum);
+                          return clean(res?.message) ?? "Workflow cancellation requested.";
+                        },
+                        { closesCancelConfirm: true },
+                      )
                     }
                   >
                     Confirm
@@ -633,7 +784,10 @@ export function IntelligencePage({ active }: { active: boolean }) {
         {!wf && effectiveEnforcement ? (
           <div className="bg-muted/30 grid gap-1.5 rounded-lg border p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium">GitHub merge-gate enforcement</span>
+              <span className="font-medium">
+                GitHub merge-gate enforcement
+                {effectiveEnforcementBranch ? ` (${effectiveEnforcementBranch})` : ""}
+              </span>
               <Badge variant={effectiveEnforcement.error ? "danger" : effectiveEnforcement.enforcement_active ? "secondary" : "warning"}>
                 {effectiveEnforcement.error
                   ? "Check failed"
@@ -642,6 +796,13 @@ export function IntelligencePage({ active }: { active: boolean }) {
                     : "Not enforced"}
               </Badge>
             </div>
+            {!enforcementMatchesPrBase ? (
+              <p className="text-muted-foreground">
+                {prBaseRef
+                  ? `Branch-specific audit for "${effectiveEnforcementBranch ?? "unknown"}" does not match PR base "${prBaseRef}" — informational only.`
+                  : "Branch-specific audit only (PR base branch unknown — not a PR verdict)."}
+              </p>
+            ) : null}
             {clean(effectiveEnforcement.error) ? <p className="text-destructive">{effectiveEnforcement.error}</p> : null}
             {effectiveEnforcement.missing_requirements?.length ? (
               <ul className="list-disc space-y-0.5 pl-4">
@@ -1012,39 +1173,79 @@ export function IntelligencePage({ active }: { active: boolean }) {
                       <Wrench className="size-4" /> Workflow fixes
                     </h3>
                     <ul className="grid gap-2 text-xs">
-                      {fixes.map((fx) => (
-                        <li key={fx.id} className="bg-muted/30 grid gap-1 rounded-md border p-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge variant={workStateBadge(classifyWorkState(fx.status)).variant}>{humanize(fx.status)}</Badge>
-                              <Badge variant={fixVerdictTone(fx.verification_verdict)}>
-                                verifier: {clean(fx.verification_verdict) ? humanize(fx.verification_verdict!) : "unverified"}
-                              </Badge>
+                      {fixes.map((fx) => {
+                        const vSummary = summarizeFixVerification(fx);
+                        return (
+                          <li key={fx.id} className="bg-muted/30 grid gap-1.5 rounded-md border p-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge variant={workStateBadge(classifyWorkState(fx.status)).variant}>{humanize(fx.status)}</Badge>
+                                <Badge variant={fixVerdictTone(vSummary.overallVerdict)}>
+                                  verifier: {vSummary.overallVerdict ? humanize(vSummary.overallVerdict) : "unverified"}
+                                </Badge>
+                                {typeof fx.iterations === "number" && fx.iterations > 1 ? (
+                                  <Badge variant="outline">{fx.iterations} attempts</Badge>
+                                ) : null}
+                              </div>
+                              <code className="font-mono text-[11px]">{fx.id.slice(0, 10)}</code>
                             </div>
-                            <code className="font-mono text-[11px]">{fx.id.slice(0, 10)}</code>
-                          </div>
-                          <div className="text-muted-foreground flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                            {clean(fx.branch) ? (
-                              <span className="inline-flex items-center gap-1">
-                                <GitBranch className="size-3" /> {fx.branch}
-                              </span>
+                            <div className="text-muted-foreground flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                              {clean(fx.branch) ? (
+                                <span className="inline-flex items-center gap-1">
+                                  <GitBranch className="size-3" /> {fx.branch}
+                                </span>
+                              ) : null}
+                              {clean(fx.commit_sha) ? <span>{fx.commit_sha!.slice(0, 8)}</span> : null}
+                              {clean(fx.pr_url) ? (
+                                <a href={fx.pr_url!} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 underline">
+                                  Fix PR <ExternalLink className="size-3" />
+                                </a>
+                              ) : null}
+                            </div>
+                            {vSummary.files.length > 0 ? (
+                              <ul className="grid gap-1.5 border-t pt-1.5 text-[11px]">
+                                {vSummary.files.map((entry, idx) => {
+                                  const entryVerdict = clean(entry.verdict);
+                                  const entryObjections = Array.isArray(entry.objections)
+                                    ? entry.objections.filter((o): o is string => typeof o === "string" && !!o.trim())
+                                    : [];
+                                  return (
+                                    <li key={`${clean(entry.file) ?? "file"}-${idx}`} className="grid gap-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <Badge variant={fixVerdictTone(entryVerdict)}>
+                                          {entryVerdict ? humanize(entryVerdict) : "unverified"}
+                                        </Badge>
+                                        {clean(entry.file) ? <code className="font-mono">{entry.file}</code> : null}
+                                        {typeof entry.confidence === "number" && entry.confidence > 0 ? (
+                                          <span className="text-muted-foreground font-mono tabular-nums">
+                                            {Math.round(entry.confidence * 100)}%
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      {entryObjections.length > 0 ? (
+                                        <ul className="text-warning list-disc space-y-0.5 pl-4">
+                                          {entryObjections.map((o, j) => (
+                                            <li key={j}>{o}</li>
+                                          ))}
+                                        </ul>
+                                      ) : null}
+                                      {entry.available === false && clean(entry.reason) ? (
+                                        <p className="text-muted-foreground">{entry.reason}</p>
+                                      ) : null}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            ) : vSummary.legacyObjections.length > 0 ? (
+                              <ul className="text-warning list-disc space-y-0.5 pl-4 text-[11px]">
+                                {vSummary.legacyObjections.map((o, i) => (
+                                  <li key={i}>{o}</li>
+                                ))}
+                              </ul>
                             ) : null}
-                            {clean(fx.commit_sha) ? <span>{fx.commit_sha!.slice(0, 8)}</span> : null}
-                            {clean(fx.pr_url) ? (
-                              <a href={fx.pr_url!} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 underline">
-                                Fix PR <ExternalLink className="size-3" />
-                              </a>
-                            ) : null}
-                          </div>
-                          {fx.verification_objections?.length ? (
-                            <ul className="text-warning list-disc space-y-0.5 pl-4 text-[11px]">
-                              {fx.verification_objections.map((o, i) => (
-                                <li key={i}>{o}</li>
-                              ))}
-                            </ul>
-                          ) : null}
-                        </li>
-                      ))}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}
@@ -1060,32 +1261,65 @@ export function IntelligencePage({ active }: { active: boolean }) {
                       </InlineNotice>
                     ) : (
                       <div className="bg-muted/30 grid gap-1.5 rounded-md border p-2.5 text-xs">
-                        {sandbox.last_result ? (
-                          <>
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-medium">{clean(sandbox.last_result.provider) ?? "Sandbox run"}</span>
-                              <Badge variant={sandboxTone(sandbox.last_result.outcome, sandbox.last_result.exit_code)}>
-                                {clean(sandbox.last_result.outcome) ? humanize(sandbox.last_result.outcome!) : "unknown"}
-                              </Badge>
-                            </div>
-                            <div className="text-muted-foreground flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                              {clean(sandbox.last_result.commit_sha) ? <span>{sandbox.last_result.commit_sha!.slice(0, 8)}</span> : null}
-                              {typeof sandbox.last_result.exit_code === "number" ? (
-                                <span className={sandbox.last_result.exit_code !== 0 ? "text-destructive" : undefined}>
-                                  exit {sandbox.last_result.exit_code}
-                                </span>
+                        {sandbox.last_result ? (() => {
+                          const lr = sandbox.last_result;
+                          const probeFailed = lr.ok === false || lr.cleaned_up === false;
+                          const isCommitVerified =
+                            !probeFailed && (lr.execution_gate_satisfied === true || clean(lr.outcome)?.toLowerCase() === "verified");
+                          const isSmokeOnly =
+                            !isCommitVerified &&
+                            (lr.execution_gate_satisfied === false || lr.smoke_verified === true || !!clean(lr.gate_note));
+                          const tone = sandboxTone(lr.outcome, lr.exit_code, {
+                            ok: lr.ok,
+                            cleanedUp: lr.cleaned_up,
+                            smokeOnly: isSmokeOnly,
+                          });
+                          const rawOutcome = clean(lr.outcome);
+                          const outcomeLabel = probeFailed
+                            ? rawOutcome && !/^(passed|pass|verified|verified_pass)$/i.test(rawOutcome)
+                              ? humanize(rawOutcome)
+                              : lr.cleaned_up === false
+                                ? "cleanup failed"
+                                : "failed"
+                            : rawOutcome
+                              ? humanize(rawOutcome)
+                              : "unknown";
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium">{clean(lr.provider) ?? "Sandbox run"}</span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {isSmokeOnly ? <Badge variant="outline">smoke-only</Badge> : null}
+                                  <Badge variant={tone}>{outcomeLabel}</Badge>
+                                </div>
+                              </div>
+                              <div className="text-muted-foreground flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                                {clean(lr.commit_sha) ? <span>{lr.commit_sha!.slice(0, 8)}</span> : null}
+                                {typeof lr.exit_code === "number" ? (
+                                  <span className={lr.exit_code !== 0 ? "text-destructive" : undefined}>
+                                    cmd exit {lr.exit_code}
+                                  </span>
+                                ) : null}
+                                {typeof lr.duration_s === "number" ? (
+                                  <span>{lr.duration_s.toFixed(1)}s</span>
+                                ) : null}
+                                {typeof lr.cleaned_up === "boolean" ? (
+                                  <Badge variant={lr.cleaned_up ? "outline" : "warning"}>
+                                    {lr.cleaned_up ? "cleaned up" : "teardown pending"}
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              {clean(lr.operator_action) ? (
+                                <p className={probeFailed ? "text-destructive text-[11px]" : "text-muted-foreground text-[11px]"}>
+                                  {lr.operator_action}
+                                </p>
                               ) : null}
-                              {typeof sandbox.last_result.duration_s === "number" ? (
-                                <span>{sandbox.last_result.duration_s.toFixed(1)}s</span>
+                              {clean(lr.gate_note) ? (
+                                <p className="text-muted-foreground text-[11px]">{lr.gate_note}</p>
                               ) : null}
-                              {typeof sandbox.last_result.cleaned_up === "boolean" ? (
-                                <Badge variant={sandbox.last_result.cleaned_up ? "outline" : "warning"}>
-                                  {sandbox.last_result.cleaned_up ? "cleaned up" : "teardown pending"}
-                                </Badge>
-                              ) : null}
-                            </div>
-                          </>
-                        ) : (
+                            </>
+                          );
+                        })() : (
                           <Hint>Sandbox configured — no execution result recorded yet.</Hint>
                         )}
                       </div>
@@ -1209,7 +1443,10 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 {effectiveEnforcement && (
                   <div className="bg-muted/30 grid gap-1.5 rounded-md border p-2.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-medium">GitHub enforcement</span>
+                      <span className="font-medium">
+                        GitHub enforcement
+                        {effectiveEnforcementBranch ? ` (${effectiveEnforcementBranch})` : ""}
+                      </span>
                       <Badge
                         variant={
                           effectiveEnforcement.error
@@ -1226,6 +1463,13 @@ export function IntelligencePage({ active }: { active: boolean }) {
                             : "Not enforced"}
                       </Badge>
                     </div>
+                    {!enforcementMatchesPrBase ? (
+                      <p className="text-muted-foreground">
+                        {prBaseRef
+                          ? `Branch-specific audit for "${effectiveEnforcementBranch ?? "unknown"}" does not match PR base "${prBaseRef}" — informational only.`
+                          : "Branch-specific audit only (PR base branch unknown — not a PR verdict)."}
+                      </p>
+                    ) : null}
                     <div className="flex flex-wrap gap-1.5">
                       {typeof effectiveEnforcement.check_required === "boolean" ? (
                         <Badge variant={effectiveEnforcement.check_required ? "secondary" : "warning"}>

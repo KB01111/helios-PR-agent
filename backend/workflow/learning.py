@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -162,13 +163,24 @@ def _clean_proposal_id(proposal_id: str) -> str:
     return pid
 
 
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)(?:\b(?:never|not|don'?t|do\s+not|must\s+not|mustn'?t|should\s+not|shouldn'?t|"
+    r"cannot|can'?t|forbid(?:s|ding)?(?:\s+to)?|prohibit(?:s|ing)?(?:\s+to)?|"
+    r"prevent(?:s|ing)?|refuse(?:s|ing)?(?:\s+to)?|disallow(?:s|ing)?)\s+(?:\w+\s+){0,2})$"
+)
+
+
 def unsafe_policy_reason(text: str | None) -> str | None:
     """Return a reason code if ``text`` attempts an unsafe policy edit, else ``None``."""
     raw = str(text or "")
     if not raw.strip():
         return None
     for reason, pattern in _UNSAFE_POLICY_PATTERNS:
-        if pattern.search(raw):
+        for match in pattern.finditer(raw):
+            prefix = raw[max(0, match.start() - 40):match.start()]
+            # Allow prohibitive safety rules like "Never disable secret scanning"
+            if _NEGATION_PREFIX_RE.search(prefix):
+                continue
             return reason
     return None
 
@@ -257,12 +269,37 @@ class LearningEngine:
     def _prefix(tenant_id: str) -> str:
         return f"wflearn:{_clean_tenant_id(tenant_id)}:"
 
-    def _save(self, proposal: LearningProposal) -> None:
+    def _lineage_lock(self, tenant_id: str):
+        if self._store is not None:
+            lock_fn = getattr(self._store, "key_lock", None) or getattr(self._store, "lock", None)
+            if callable(lock_fn):
+                return lock_fn(f"wflearn-lock:{_clean_tenant_id(tenant_id)}")
+        return nullcontext()
+
+    def _save(self, proposal: LearningProposal, *, nx: bool = False) -> None:
         key = self._key(proposal.tenant_id, proposal.proposal_id)
         data = proposal.model_dump(mode="json")
         if self._store is not None:
-            self._store.rset_json(key, data)
+            if nx:
+                try:
+                    ok = self._store.rset_json(key, data, nx=True)
+                except TypeError:
+                    if self._store.rget_json(key) is not None:
+                        raise ValueError(f"proposal_id already exists: {proposal.proposal_id}")
+                    ok = self._store.rset_json(key, data)
+                else:
+                    if ok is False:
+                        if self._store.rget_json(key) is not None:
+                            raise ValueError(f"proposal_id already exists: {proposal.proposal_id}")
+                        raise RuntimeError(f"failed to persist learning proposal: {key}")
+                    return
+            else:
+                ok = self._store.rset_json(key, data)
+            if ok is False:
+                raise RuntimeError(f"failed to persist learning proposal: {key}")
         else:
+            if nx and key in self._mem:
+                raise ValueError(f"proposal_id already exists: {proposal.proposal_id}")
             self._mem[key] = data
 
     def _load(self, tenant_id: str, proposal_id: str) -> LearningProposal | None:
@@ -377,6 +414,9 @@ class LearningEngine:
             raise ValueError(
                 "learning proposal requires at least one validated outcome or evidence reference"
             )
+        for ref in merged_refs:
+            if redaction.redact_text(ref) != ref:
+                raise ValueError("evidence_refs must not contain credentials or secrets")
 
         scope_val = str(getattr(target_scope, "value", target_scope) or "").strip().lower()
         if scope_val not in _VALID_SCOPES:
@@ -389,38 +429,49 @@ class LearningEngine:
             )
         )
 
-        version = 1
-        prev_id: str | None = None
-        if previous_version_id:
-            prev_id = _clean_proposal_id(previous_version_id)
-            prev = self._load(tenant, prev_id)
-            if prev is None:
-                raise KeyError(f"previous_version_id not found: {prev_id}")
-            version = prev.version + 1
+        with self._lineage_lock(tenant):
+            version = 1
+            prev_id: str | None = None
+            if previous_version_id:
+                prev_id = _clean_proposal_id(previous_version_id)
+                prev = self._load(tenant, prev_id)
+                if prev is None:
+                    raise KeyError(f"previous_version_id not found: {prev_id}")
+                if prev.target_scope != scope_val:
+                    raise ValueError(
+                        f"previous_version_id target_scope mismatch: expected {prev.target_scope!r}, got {scope_val!r}"
+                    )
+                if scope_val == "repository" and prev.source_repo.lower() != repo.lower():
+                    raise ValueError(
+                        f"previous_version_id source_repo mismatch: expected {prev.source_repo!r}, got {repo!r}"
+                    )
+                version = prev.version + 1
 
-        pid = (
-            _clean_proposal_id(proposal_id)
-            if proposal_id
-            else f"lp_{uuid.uuid4().hex[:12]}"
-        )
-        proposal = LearningProposal(
-            proposal_id=pid,
-            tenant_id=tenant,
-            source_repo=repo,
-            source_pr=source_pr,
-            source_head_sha=str(source_head_sha or "").strip(),
-            finding_ids=merged_fids,
-            evidence_refs=merged_refs,
-            rule_text=sanitized,
-            category=str(category or "convention").strip() or "convention",
-            target_scope=scope_val,
-            status=LearningStatus.PROPOSED,
-            version=version,
-            previous_version_id=prev_id,
-            created_at=_now_iso(),
-        )
-        self._save(proposal)
-        return proposal
+            pid = (
+                _clean_proposal_id(proposal_id)
+                if proposal_id
+                else f"lp_{uuid.uuid4().hex[:12]}"
+            )
+            if self._load(tenant, pid) is not None:
+                raise ValueError(f"proposal_id already exists: {pid}")
+            proposal = LearningProposal(
+                proposal_id=pid,
+                tenant_id=tenant,
+                source_repo=repo,
+                source_pr=source_pr,
+                source_head_sha=str(source_head_sha or "").strip(),
+                finding_ids=merged_fids,
+                evidence_refs=merged_refs,
+                rule_text=sanitized,
+                category=str(category or "convention").strip() or "convention",
+                target_scope=scope_val,
+                status=LearningStatus.PROPOSED,
+                version=version,
+                previous_version_id=prev_id,
+                created_at=_now_iso(),
+            )
+            self._save(proposal, nx=True)
+            return proposal
 
     def evaluate_proposal(
         self,
@@ -471,49 +522,82 @@ class LearningEngine:
         if not clean_approver:
             raise ValueError("approver must be non-empty")
 
-        proposal = self._load(tenant, proposal_id)
-        if proposal is None:
-            raise KeyError(f"proposal not found: {proposal_id}")
+        with self._lineage_lock(tenant):
+            proposal = self._load(tenant, proposal_id)
+            if proposal is None:
+                raise KeyError(f"proposal not found: {proposal_id}")
 
-        unsafe_reason = unsafe_policy_reason(proposal.rule_text)
-        if unsafe_reason:
-            raise ValueError(f"unsafe policy modification rejected ({unsafe_reason})")
+            unsafe_reason = unsafe_policy_reason(proposal.rule_text)
+            if unsafe_reason:
+                raise ValueError(f"unsafe policy modification rejected ({unsafe_reason})")
 
-        if proposal.status in (LearningStatus.REJECTED, LearningStatus.ROLLED_BACK):
-            raise ValueError(
-                f"cannot approve proposal in status {proposal.status.value!r}"
-            )
+            if proposal.status == LearningStatus.APPROVED:
+                if proposal.superseded_by:
+                    raise ValueError(
+                        "cannot re-approve a superseded proposal; roll back the newer version instead"
+                    )
+                return proposal
 
-        is_auto = _is_auto_approver(clean_approver)
-        if is_auto and not policy_allows_auto:
-            raise PermissionError("automatic approval is not allowed by policy")
-        if (
-            proposal.target_scope == "approved_general_knowledge"
-            and is_auto
-        ):
-            raise PermissionError(
-                "approved_general_knowledge requires explicit human approval"
-            )
-        if proposal.status == LearningStatus.PROPOSED and not policy_allows_auto:
-            raise ValueError(
-                "proposal must be evaluated before approval unless policy_allows_auto is True"
-            )
+            if proposal.status in (LearningStatus.REJECTED, LearningStatus.ROLLED_BACK):
+                raise ValueError(
+                    f"cannot approve proposal in status {proposal.status.value!r}"
+                )
 
-        # Link & supersede previous approved version if present
-        if proposal.previous_version_id:
-            prev = self._load(tenant, proposal.previous_version_id)
-            if prev is not None:
-                if proposal.version <= prev.version:
-                    proposal.version = prev.version + 1
+            is_auto = _is_auto_approver(clean_approver)
+            if is_auto and not policy_allows_auto:
+                raise PermissionError("automatic approval is not allowed by policy")
+            if (
+                proposal.target_scope == "approved_general_knowledge"
+                and is_auto
+            ):
+                raise PermissionError(
+                    "approved_general_knowledge requires explicit human approval"
+                )
+            if proposal.status == LearningStatus.PROPOSED and not policy_allows_auto:
+                raise ValueError(
+                    "proposal must be evaluated before approval unless policy_allows_auto is True"
+                )
+
+            # Validate predecessor lineage before writing any state; persist the
+            # new approved proposal first so a failure while marking prev cannot
+            # leave zero active proposals.
+            prev: LearningProposal | None = None
+            if proposal.previous_version_id:
+                prev = self._load(tenant, proposal.previous_version_id)
+                if prev is not None:
+                    if prev.target_scope != proposal.target_scope:
+                        raise ValueError(
+                            f"previous_version_id target_scope mismatch: {prev.target_scope!r} != {proposal.target_scope!r}"
+                        )
+                    if (
+                        proposal.target_scope == "repository"
+                        and prev.source_repo.lower() != proposal.source_repo.lower()
+                    ):
+                        raise ValueError(
+                            f"previous_version_id source_repo mismatch: {prev.source_repo!r} != {proposal.source_repo!r}"
+                        )
+                    if prev.status == LearningStatus.ROLLED_BACK:
+                        raise ValueError(
+                            f"cannot supersede rolled-back proposal: {prev.proposal_id}"
+                        )
+                    if prev.superseded_by and prev.superseded_by != proposal.proposal_id:
+                        raise ValueError(
+                            f"previous_version_id {prev.proposal_id} was already superseded by {prev.superseded_by}"
+                        )
+                    if proposal.version <= prev.version:
+                        proposal.version = prev.version + 1
+
+            proposal.status = LearningStatus.APPROVED
+            proposal.approved_by = clean_approver
+            proposal.approved_at = _now_iso()
+            proposal.superseded_by = None
+            self._save(proposal)
+
+            if prev is not None and prev.status == LearningStatus.APPROVED:
                 prev.superseded_by = proposal.proposal_id
                 self._save(prev)
 
-        proposal.status = LearningStatus.APPROVED
-        proposal.approved_by = clean_approver
-        proposal.approved_at = _now_iso()
-        proposal.superseded_by = None
-        self._save(proposal)
-        return proposal
+            return proposal
 
     def rollback_proposal(
         self,
@@ -529,29 +613,43 @@ class LearningEngine:
         if not clean_actor:
             raise ValueError("actor must be non-empty")
 
-        proposal = self._load(tenant, proposal_id)
-        if proposal is None:
-            raise KeyError(f"proposal not found: {proposal_id}")
-        if proposal.status != LearningStatus.APPROVED:
-            raise ValueError(
-                f"only approved proposals can be rolled back, got {proposal.status.value!r}"
-            )
+        with self._lineage_lock(tenant):
+            proposal = self._load(tenant, proposal_id)
+            if proposal is None:
+                raise KeyError(f"proposal not found: {proposal_id}")
+            if proposal.status == LearningStatus.ROLLED_BACK:
+                # Allow idempotent recovery if a prior rollback persisted the
+                # rolled-back child but failed before clearing prev.superseded_by.
+                if proposal.previous_version_id:
+                    prev = self._load(tenant, proposal.previous_version_id)
+                    if prev is not None and prev.superseded_by == proposal.proposal_id:
+                        prev.superseded_by = None
+                        if prev.status == LearningStatus.APPROVED:
+                            self._save(prev)
+                        return proposal
+                raise ValueError(
+                    f"only approved proposals can be rolled back, got {proposal.status.value!r}"
+                )
+            if proposal.status != LearningStatus.APPROVED:
+                raise ValueError(
+                    f"only approved proposals can be rolled back, got {proposal.status.value!r}"
+                )
 
-        proposal.status = LearningStatus.ROLLED_BACK
-        proposal.rolled_back_by = clean_actor
-        proposal.rolled_back_at = _now_iso()
-        clean_reason = redaction.redact_text(reason).strip()
-        if clean_reason:
-            sep = " | " if proposal.evaluation_notes else ""
-            proposal.evaluation_notes = f"{proposal.evaluation_notes}{sep}rollback: {clean_reason}"
-        self._save(proposal)
+            proposal.status = LearningStatus.ROLLED_BACK
+            proposal.rolled_back_by = clean_actor
+            proposal.rolled_back_at = _now_iso()
+            clean_reason = redaction.redact_text(reason).strip()
+            if clean_reason:
+                sep = " | " if proposal.evaluation_notes else ""
+                proposal.evaluation_notes = f"{proposal.evaluation_notes}{sep}rollback: {clean_reason}"
+            self._save(proposal)
 
-        # Restore previous version if it was superseded by this proposal.
-        if proposal.previous_version_id:
-            prev = self._load(tenant, proposal.previous_version_id)
-            if prev is not None and prev.superseded_by == proposal.proposal_id:
-                prev.superseded_by = None
-                if prev.status == LearningStatus.APPROVED:
-                    self._save(prev)
+            # Restore previous version if it was superseded by this proposal.
+            if proposal.previous_version_id:
+                prev = self._load(tenant, proposal.previous_version_id)
+                if prev is not None and prev.superseded_by == proposal.proposal_id:
+                    prev.superseded_by = None
+                    if prev.status == LearningStatus.APPROVED:
+                        self._save(prev)
 
-        return proposal
+            return proposal

@@ -169,6 +169,12 @@ def test_external_scanner_runs_real_binary_contract(monkeypatch, tmp_path):
     fake_bin.write_text("stub", encoding="utf-8")
     monkeypatch.setenv("HELIOS_GITLEAKS_BIN", str(fake_bin))
     monkeypatch.setenv("SECRET_TOKEN_THAT_MUST_NOT_LEAK", "x")
+    orig_tool_binary = ext.tool_binary
+    monkeypatch.setattr(
+        ext,
+        "tool_binary",
+        lambda tool: None if tool == "semgrep" else orig_tool_binary(tool),
+    )
     seen: dict = {}
 
     def runner(argv, cwd, env, **_kw):
@@ -188,10 +194,9 @@ def test_external_scanner_runs_real_binary_contract(monkeypatch, tmp_path):
     assert status["gitleaks"] == "ran" and [h.start_line for h in hits] == [2]  # nosec B101
     assert seen["argv"][1] == "dir" and "--report-format" in seen["argv"]  # nosec B101
     assert "SECRET_TOKEN_THAT_MUST_NOT_LEAK" not in seen["env"]  # nosec B101
-    # semgrep absent here -> reported unavailable, never relabelled builtin output.
-    if ext.tool_binary("semgrep") is None:
-        assert status["semgrep"] == "unavailable"  # nosec B101
-        assert any("`semgrep` requested but not installed" in line for line in logs)  # nosec B101
+    # semgrep mocked unavailable -> reported unavailable, never relabelled builtin output.
+    assert status["semgrep"] == "unavailable"  # nosec B101
+    assert any("`semgrep` requested but not installed" in line for line in logs)  # nosec B101
 
 
 def test_findings_to_sarif_export():

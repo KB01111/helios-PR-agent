@@ -244,11 +244,24 @@ The canonical one-file stack is [`deploy/docker-compose.yml`](../deploy/docker-c
 ### Playbook 1: Backend or Durable Worker Crash / Restart
 - **What happens automatically**:
   - `durable` persists active `pragent.dispatch-run` and `pragent.workflow-tick` tasks in `/data` SQLite and resumes polling after restart.
-  - `backend` resumes incomplete `TaskGraph` DAGs via `WorkflowOrchestrator.recover_pending()`, skipping already `COMPLETED`/`VERIFIED` nodes from `wfgraph:{task_id}` and re-queuing nodes left `RUNNING` by the dead process.
+  - The backend reaper clears expired TaskMaster leases (`TaskMaster.reconcile_orphans()`), re-submits orphaned `durablejob:*` / `durablewf:*` handoffs, and drives external review collection sweeps.
   - LLM walkthrough/findings batch checkpoints (24h TTL) prevent redundant paid LLM calls on replay.
+- **Explicit DAG resumption** (required when an in-flight `TaskGraph` was interrupted with `RUNNING` nodes, because the reaper clears leases but does not execute graph nodes automatically without a configured executor):
+  ```bash
+  python -c '
+  import asyncio, sys; sys.path.insert(0, "backend")
+  from workflow.taskmaster import StoreTaskBackend, TaskMaster
+  from workflow.orchestrator import WorkflowOrchestrator
+  # Supply your runtime subtask executor callable: async def executor(task, spec) -> dict
+  backend = StoreTaskBackend()
+  orch = WorkflowOrchestrator(TaskMaster(backend), backend)
+  # asyncio.run(orch.recover_pending(executor))
+  print("Pending tasks:", [t.task_id for t in TaskMaster(backend).reconcile_orphans()])
+  '
+  ```
 - **Operator verification**:
   1. Check `GET /config/status` (`doctor` section) and `GET /v1/stats` on the durable sidecar.
-  2. Confirm `resubmit_orphans()` has no stuck `durablejob:*` entries older than 60s without `durablesub:*`.
+  2. Confirm `resubmit_orphans()` has no stuck `durablejob:*` or `durablewf:*` entries older than 60s without their submitted markers.
   3. Confirm no PRs remain stuck in `queued` past `DURABLE_RUN_LEASE_S` (120s).
 
 ### Playbook 2: Lost or Orphaned Execution / Workflow Lease
@@ -289,7 +302,7 @@ The canonical one-file stack is [`deploy/docker-compose.yml`](../deploy/docker-c
    print("Replayed:", entry)
    '
    ```
-   `replay_dead_letter` resets the failed node and any dependents cancelled solely due to `dependency_failed:{subtask_id}` back to `PLANNED` in `wfgraph:{task_id}`.
+   `replay_dead_letter` resets the failed node and any dependents cancelled solely due to `dependency_failed:{subtask_id}` back to `PLANNED` in `wfgraph:{task_id}`. It does **not** automatically execute the reset nodes; follow up by calling `POST /repos/{owner}/{name}/pulls/{pr}/workflow/retry` or invoking `WorkflowOrchestrator.recover_pending(executor)` with the appropriate subtask executor.
 
 ### Playbook 4: Durable Outbox (`wfoutbox:*`) Reconciliation
 - **Symptoms**: Outbound GitHub comments or Check Run publications delayed during a GitHub API 5xx outage.
@@ -315,7 +328,7 @@ The canonical one-file stack is [`deploy/docker-compose.yml`](../deploy/docker-c
 ### Playbook 6: Secret & Encryption Key Rotation
 | Secret | Impact of Rotation | Safe Rotation Procedure |
 |---|---|---|
-| `BACKEND_API_TOKEN` | Authenticates Cloudflare Worker, Desktop app, and admin API. Also fallback for `SETTINGS_ENCRYPTION_KEY` if unset! | **Always set `SETTINGS_ENCRYPTION_KEY` separately first.** Update `BACKEND_API_TOKEN` in Dokploy + Cloudflare Worker + Desktop app during a brief maintenance window; restart backend. |
+| `BACKEND_API_TOKEN` | Authenticates Cloudflare Worker, Desktop app, and admin API. Also fallback for `SETTINGS_ENCRYPTION_KEY` if unset! | **If `SETTINGS_ENCRYPTION_KEY` was previously unset, set `SETTINGS_ENCRYPTION_KEY` to the *existing (old)* `BACKEND_API_TOKEN` value first** so stored encrypted secrets remain decryptable. Then rotate `BACKEND_API_TOKEN` in Dokploy + Cloudflare Worker + Desktop app during a brief maintenance window and restart backend. (If you want a brand-new encryption key instead, follow the `SETTINGS_ENCRYPTION_KEY` row and re-enter/re-encrypt stored secrets.) |
 | `SETTINGS_ENCRYPTION_KEY` | Encrypts runtime secrets stored in Redis via Fernet (`PUT /config/settings`). | Rotating invalidates stored encrypted secrets in Redis. After restarting with the new key, re-enter provider/GitHub secrets via **Integrations** / `PUT /config/settings` (the UI flags unreadable secrets). |
 | `PI_DURABLE_TOKEN` | Shared bearer secret between `backend` and `durable`. | Declared once in `deploy/docker-compose.yml` env; update value and run `docker compose up -d backend durable` together. Verify `GET /healthz` shows `backend: "ok"`. |
 | `GITHUB_WEBHOOK_SECRET` / `GITHUB_APP_WEBHOOK_SECRET` | Verifies webhook HMAC-SHA256 signatures. | Cloudflare Worker supports dual secrets (`GITHUB_WEBHOOK_SECRET` + `GITHUB_APP_WEBHOOK_SECRET`). Stage the new secret in the secondary slot, rotate in GitHub App settings, then update the primary slot and remove the old secret. |

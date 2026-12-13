@@ -119,13 +119,6 @@
       ],
       "expected_defects": [
         {
-          "defect_key": "windows_backslash_path_traversal",
-          "severity": "critical",
-          "file": "backend/sandboxes/execution.py",
-          "description": "LocalExecutionBackend._resolve_inside must reject backslash/drive traversal segments before Path resolution on POSIX.",
-          "evidence": "Reproduced by CI failure in test_path_traversal_read_rejected and verified fixed in commit 346514a1."
-        },
-        {
           "defect_key": "short_credential_redaction_bypass",
           "severity": "critical",
           "file": "backend/redaction.py",

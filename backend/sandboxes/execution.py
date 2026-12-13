@@ -724,6 +724,7 @@ class LocalExecutionBackend:
         self._artifacts: list[str] = []
         self._snapshot_path: Path | None = None
         self._snapshot_ref: str = ""
+        self._home_path: Path | None = None
         self._run_counter = 0
         self._cleaned_up: bool = False
 
@@ -875,6 +876,7 @@ class LocalExecutionBackend:
         if self._workspace_path is None:
             return None
         home = self._workspace_path.parent / f"{self._workspace_path.name}-home"
+        self._home_path = home
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(home, 0o700)
@@ -973,6 +975,7 @@ class LocalExecutionBackend:
         self._code_sha_or_candidate_hash = ""
         self._requested_ref = ""
         self._checkout_root = None
+        self._home_path = None
         self._cleaned_up = False
         return self._workspace_id
 
@@ -1362,47 +1365,49 @@ class LocalExecutionBackend:
         return False
 
     async def destroy_workspace(self, *_args: Any, **_kwargs: Any) -> bool:
-        """Remove the workspace (and any local snapshot copy). Idempotent.
+        """Remove the workspace (and any local snapshot/home copies). Idempotent.
 
-        Always cleans up temp directories and marks cleanup state even on
-        exception, timeout, or task cancellation.
+        Always attempts cleanup of every owned path (workspace, sibling HOME,
+        snapshot) even on exception, timeout, or task cancellation. Retains
+        references to any paths that still exist so a subsequent retry can
+        remove them, and reports success only when all owned paths are absent.
         """
-        removed = False
         workspace = self._workspace_path
         snapshot = self._snapshot_path
-        home = (
+        home = self._home_path or (
             workspace.parent / f"{workspace.name}-home"
             if workspace is not None
             else None
         )
+        had_owned = any(p is not None for p in (workspace, home, snapshot))
+        all_absent = True
         try:
-            if workspace is not None:
-                await asyncio.to_thread(self._rmtree_writable, workspace)
-                removed = not workspace.exists()
-                if home is not None and home.exists():
-                    await asyncio.to_thread(self._rmtree_writable, home)
-                if snapshot is not None and snapshot.exists():
-                    await asyncio.to_thread(self._rmtree_writable, snapshot)
+            for target in (workspace, home, snapshot):
+                if target is not None and target.exists():
+                    await asyncio.to_thread(self._rmtree_writable, target)
         except BaseException:
             # Best-effort synchronous cleanup so cancellation/timeout never leaks temp dirs.
-            if workspace is not None and workspace.exists():
-                self._rmtree_writable(workspace)
-                removed = not workspace.exists()
-            if home is not None and home.exists():
-                self._rmtree_writable(home)
-            if snapshot is not None and snapshot.exists():
-                self._rmtree_writable(snapshot)
+            for target in (workspace, home, snapshot):
+                if target is not None and target.exists():
+                    self._rmtree_writable(target)
             raise
         finally:
-            self._workspace_path = None
-            self._workspace_id = ""
-            self._artifacts = []
-            self._snapshot_path = None
-            self._snapshot_ref = ""
-            self._checkout_root = None
-            self._requested_ref = ""
-            self._cleaned_up = True if (workspace is None or not workspace.exists()) else False
-        return removed
+            ws_remains = workspace is not None and workspace.exists()
+            home_remains = home is not None and home.exists()
+            snap_remains = snapshot is not None and snapshot.exists()
+            if not ws_remains:
+                self._workspace_path = None
+                self._workspace_id = ""
+                self._artifacts = []
+                self._checkout_root = None
+                self._requested_ref = ""
+            self._home_path = home if home_remains else None
+            if not snap_remains:
+                self._snapshot_path = None
+                self._snapshot_ref = ""
+            all_absent = not (ws_remains or home_remains or snap_remains)
+            self._cleaned_up = bool(all_absent)
+        return bool(had_owned and all_absent)
 
     async def destroy(self, *args: Any, **kwargs: Any) -> bool:
         """Alias for ``destroy_workspace``."""
@@ -1547,34 +1552,47 @@ def provider_health_check() -> dict[str, Any]:
     """
     providers: dict[str, dict[str, Any]] = {}
 
-    # 1. local (process isolation)
+    # 1. local (process isolation, or bwrap when HELIOS_LOCAL_SANDBOX=bwrap)
     python_ok = bool(sys.executable and os.path.exists(sys.executable))
     temp_ok = os.path.isdir(tempfile.gettempdir())
-    local_available = python_ok and temp_ok
+    bwrap_bin = shutil.which("bwrap")
+    bwrap_required = local_sandbox_mode() == "bwrap"
+    bwrap_missing_when_required = bool(bwrap_required and not bwrap_bin)
+    local_available = bool(python_ok and temp_ok and not bwrap_missing_when_required)
     local_actions: list[str] = []
-    if not local_available:
+    if not (python_ok and temp_ok):
         local_actions.append("Ensure Python runtime and a writable system temp directory are available.")
-    elif local_sandbox_mode() != "bwrap":
+    if bwrap_missing_when_required:
+        local_actions.append(
+            "HELIOS_LOCAL_SANDBOX=bwrap requires the bubblewrap (bwrap) binary; install bwrap or unset HELIOS_LOCAL_SANDBOX."
+        )
+    elif local_available and not bwrap_required:
         local_actions.append(
             "Local backend provides workspace/argv process isolation only; set HELIOS_LOCAL_SANDBOX=bwrap on Linux or configure a cloud sandbox provider for OS-level isolation."
         )
+    local_isolation = (
+        "bwrap"
+        if (bwrap_required and bwrap_bin)
+        else ("unavailable" if bwrap_missing_when_required else "process")
+    )
     providers["local"] = {
         "available": local_available,
         "configured": local_available,
         "status": "available" if local_available else "unavailable",
-        "isolation": "bwrap" if local_sandbox_mode() == "bwrap" and shutil.which("bwrap") else "process",
+        "isolation": local_isolation,
         "details": {
             "python_available": python_ok,
             "temp_dir_available": temp_ok,
             "git_available": bool(shutil.which("git")),
+            "bwrap_required": bwrap_required,
+            "bwrap_binary_found": bool(bwrap_bin),
         },
         "operator_actions": local_actions,
     }
 
     # 2. local_bwrap (Linux bubblewrap OS isolation)
     is_linux = platform.system().lower() == "linux"
-    bwrap_bin = shutil.which("bwrap")
-    bwrap_enabled = local_sandbox_mode() == "bwrap"
+    bwrap_enabled = bwrap_required
     bwrap_available = bool(is_linux and bwrap_bin)
     bwrap_actions: list[str] = []
     if not is_linux:
@@ -1766,8 +1784,13 @@ async def run_operator_smoke_test(
             "execution_gate_satisfied": False,
         }
 
+    _live_smoke_cloud_providers = ("codesandbox",)
     if requested == "auto":
-        cloud_ready = health["cloud_providers_available"]
+        cloud_ready = [
+            name
+            for name in health["cloud_providers_available"]
+            if name in _live_smoke_cloud_providers
+        ]
         selected = cloud_ready[0] if cloud_ready else "local"
     else:
         selected = requested
@@ -1782,9 +1805,22 @@ async def run_operator_smoke_test(
             "execution_gate_satisfied": False,
         }
 
+    if selected == "local" and not providers_info["local"]["available"]:
+        info = providers_info["local"]
+        action = "; ".join(info["operator_actions"]) or "Local execution backend is unavailable."
+        return {
+            "ok": False,
+            "provider": "local",
+            "status": "unavailable",
+            "operator_action": action,
+            "operator_actions": list(info["operator_actions"]),
+            "cleaned_up": True,
+            "execution_gate_satisfied": False,
+        }
+
     if selected in ("vercel_sandbox", "upstash_box", "codesandbox", "github_actions", "local_bwrap"):
         info = providers_info[selected]
-        if not info["available"]:
+        if not info["available"] or (selected == "local_bwrap" and not info.get("configured")):
             action = "; ".join(info["operator_actions"]) or f"Configure {selected} credentials and runtime."
             return {
                 "ok": False,
@@ -1804,53 +1840,112 @@ async def run_operator_smoke_test(
             cmd = list(command) if command else ["echo", "helios-smoke-ok"]
             backend = CodeSandboxCloudBackend()
             cleaned_up = False
+            cleanup_status = "unconfirmed"
             result: ExecutionResult | None = None
             stdout_text = ""
+            ws_id = ""
+            created_vm_id = ""
+            create_failed_reason = ""
+            csb_error_message = ""
             try:
                 ws_id = await backend.create_workspace()
+                created_vm_id = str(ws_id or backend.workspace_id or "")
                 if not ws_id:
-                    reason = backend.unavailable_reason or "unavailable"
-                    return {
-                        "ok": False,
-                        "provider": "codesandbox",
-                        "status": "unavailable",
-                        "operator_action": f"CodeSandbox workspace creation failed ({reason}).",
-                        "cleaned_up": True,
-                        "execution_gate_satisfied": False,
-                    }
-                result = await backend.run_command(cmd, timeout_s=timeout_s)
-                if result.stdout_reference and Path(result.stdout_reference).is_file():
-                    stdout_text = Path(result.stdout_reference).read_text(encoding="utf-8", errors="replace")
+                    create_failed_reason = backend.unavailable_reason or "unavailable"
+                else:
+                    result = await backend.run_command(cmd, timeout_s=timeout_s)
+                    if result.stdout_reference and Path(result.stdout_reference).is_file():
+                        stdout_text = Path(result.stdout_reference).read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:  # noqa: BLE001 - report honestly after teardown
+                csb_error_message = f"{type(exc).__name__}: {exc}"
             finally:
-                try:
-                    cleaned_up = await backend.destroy_workspace()
-                except Exception:
+                had_vm = bool(created_vm_id or backend.workspace_id)
+                destroyed = False
+                if had_vm:
+                    try:
+                        destroyed = await backend.destroy_workspace()
+                    except Exception:
+                        destroyed = False
+                if not had_vm:
+                    cleaned_up = True
+                    cleanup_status = "no_vm_created"
+                elif destroyed or not backend.workspace_id:
+                    cleaned_up = True
+                    cleanup_status = "deleted"
+                else:
                     cleaned_up = False
-            if result is None:
-                return {
+                    cleanup_status = "unconfirmed"
+            if create_failed_reason:
+                retained_id = str(backend.workspace_id or created_vm_id or "")
+                action = f"CodeSandbox workspace creation failed ({create_failed_reason})."
+                if not cleaned_up and retained_id:
+                    action += f" Cleanup unconfirmed for VM {retained_id}; delete manually."
+                payload_csb_unavail: dict[str, Any] = {
+                    "ok": False,
+                    "provider": "codesandbox",
+                    "status": "unavailable",
+                    "operator_action": action,
+                    "cleaned_up": bool(cleaned_up),
+                    "cleanup_status": cleanup_status,
+                    "execution_gate_satisfied": False,
+                }
+                if retained_id:
+                    payload_csb_unavail["workspace_id"] = retained_id
+                return payload_csb_unavail
+            if result is None or csb_error_message:
+                if result is not None:
+                    result.cleaned_up = bool(cleaned_up)
+                err_payload: dict[str, Any] = {
                     "ok": False,
                     "provider": "codesandbox",
                     "status": "failed",
-                    "operator_action": "CodeSandbox smoke test did not produce an execution result.",
+                    "workspace_id": (result.workspace_id if result is not None else created_vm_id),
+                    "command": (list(result.command) if result is not None else cmd),
+                    "exit_code": (result.exit_code if result is not None else None),
+                    "stdout": stdout_text,
+                    "artifact_hashes": (dict(result.artifact_hashes) if result is not None else {}),
                     "cleaned_up": bool(cleaned_up),
+                    "cleanup_status": cleanup_status,
                     "execution_gate_satisfied": False,
+                    "error": csb_error_message,
+                    "operator_action": csb_error_message or "CodeSandbox smoke test did not produce an execution result.",
                 }
+                if result is not None:
+                    err_payload["result"] = result.to_dict()
+                return err_payload
             result.cleaned_up = bool(cleaned_up)
             gate_ok = execution_gate_satisfied(result, expected_sha=commit_sha)
             ok = result.execution_status is ExecutionStatus.SUCCEEDED and result.exit_code == 0 and bool(cleaned_up)
+            if ok:
+                csb_status = "passed"
+                csb_action = ""
+            elif result.execution_status is not ExecutionStatus.SUCCEEDED or result.exit_code != 0:
+                csb_status = (
+                    result.execution_status.value
+                    if result.execution_status is not ExecutionStatus.SUCCEEDED
+                    else "failed"
+                )
+                csb_action = "Inspect CodeSandbox smoke test output."
+            elif not cleaned_up:
+                csb_status = "cleanup_failed"
+                csb_action = "CodeSandbox smoke command succeeded, but VM cleanup was not confirmed."
+            else:
+                csb_status = "failed"
+                csb_action = "Inspect CodeSandbox smoke test output."
             return {
                 "ok": ok,
                 "provider": "codesandbox",
-                "status": "passed" if ok else result.execution_status.value,
+                "status": csb_status,
                 "workspace_id": result.workspace_id,
                 "command": list(result.command),
                 "exit_code": result.exit_code,
                 "stdout": stdout_text,
                 "artifact_hashes": dict(result.artifact_hashes),
                 "cleaned_up": bool(cleaned_up),
+                "cleanup_status": cleanup_status,
                 "execution_gate_satisfied": gate_ok,
                 "result": result.to_dict(),
-                "operator_action": "" if ok else "Inspect CodeSandbox smoke test output.",
+                "operator_action": csb_action,
             }
         if selected != "local_bwrap":
             return {
@@ -1904,24 +1999,32 @@ async def run_operator_smoke_test(
         except Exception:  # pragma: no cover - defensive
             cleaned_up = bool(backend.cleaned_up)
 
-    if result is None:
-        return {
+    if result is None or error_message:
+        if result is not None:
+            result.cleaned_up = bool(cleaned_up)
+        err_payload: dict[str, Any] = {
             "ok": False,
             "smoke_verified": False,
             "provider": selected,
             "status": error_status,
             "workspace_id": workspace_id,
             "commit_sha": materialised_sha,
-            "command": cmd,
-            "exit_code": None,
+            "command": list(result.command) if result is not None else cmd,
+            "exit_code": result.exit_code if result is not None else None,
             "stdout": stdout_text,
             "stderr": stderr_text,
-            "artifact_hashes": {},
+            "artifact_hashes": dict(result.artifact_hashes) if result is not None else {},
             "cleaned_up": bool(cleaned_up),
             "execution_gate_satisfied": False,
             "error": error_message,
             "operator_action": error_message or "Inspect local smoke test failure.",
         }
+        if result is not None:
+            err_payload["started_at"] = result.started_at
+            err_payload["completed_at"] = result.completed_at
+            err_payload["duration_s"] = result.duration_s
+            err_payload["result"] = result.to_dict()
+        return err_payload
 
     result.cleaned_up = bool(cleaned_up)
     expected = commit_sha or (materialised_sha if materialised_sha else None)
@@ -1941,11 +2044,38 @@ async def run_operator_smoke_test(
         else ""
     )
 
+    if ok:
+        top_status = "passed"
+        operator_action = ""
+    elif result.execution_status is not ExecutionStatus.SUCCEEDED or result.exit_code != 0:
+        top_status = (
+            result.outcome
+            if (result.outcome and result.outcome != "passed")
+            else (
+                result.execution_status.value
+                if result.execution_status is not ExecutionStatus.SUCCEEDED
+                else "failed"
+            )
+        )
+        operator_action = "Inspect local sandbox smoke test output and exit code."
+    elif not cleaned_up:
+        top_status = "cleanup_failed"
+        operator_action = "Local smoke command succeeded, but workspace cleanup failed."
+    elif not has_artifact_hash:
+        top_status = "artifact_missing"
+        operator_action = "Local smoke command succeeded, but stdout artifact hash is missing."
+    elif repo_path and not gate_ok:
+        top_status = "gate_failed"
+        operator_action = "Local smoke command succeeded, but commit-bound execution gate was not satisfied."
+    else:
+        top_status = "failed"
+        operator_action = "Inspect local sandbox smoke test output and exit code."
+
     payload: dict[str, Any] = {
         "ok": ok,
         "smoke_verified": smoke_verified,
         "provider": selected,
-        "status": "passed" if ok else (result.outcome or result.execution_status.value),
+        "status": top_status,
         "workspace_id": workspace_id,
         "commit_sha": materialised_sha,
         "command": list(result.command),
@@ -1959,7 +2089,7 @@ async def run_operator_smoke_test(
         "cleaned_up": bool(cleaned_up),
         "execution_gate_satisfied": gate_ok,
         "result": result.to_dict(),
-        "operator_action": "" if ok else "Inspect local sandbox smoke test output and exit code.",
+        "operator_action": operator_action,
     }
     if gate_note:
         payload["gate_note"] = gate_note

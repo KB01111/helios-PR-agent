@@ -175,32 +175,80 @@ class DependencyImpactReport(BaseModel):
 
 
 def _parse_version_tuple(version: str | None) -> tuple[int, ...] | None:
+    parsed = _parse_version_key(version)
+    return None if parsed is None else parsed[0]
+
+
+def _parse_prerelease_identifiers(raw_pre: str) -> tuple[tuple[int, int | str], ...]:
+    tokens = [tok for tok in re.split(r"[._-]+", raw_pre.strip()) if tok]
+    if not tokens:
+        return ()
+    out: list[tuple[int, int | str]] = []
+    for tok in tokens:
+        if tok.isdigit():
+            out.append((0, int(tok)))
+        else:
+            # Split embedded digits like "rc1" -> "rc", 1
+            for sub in re.findall(r"\d+|[A-Za-z]+", tok):
+                if sub.isdigit():
+                    out.append((0, int(sub)))
+                else:
+                    out.append((1, sub.lower()))
+    return tuple(out)
+
+
+def _parse_version_key(
+    version: str | None,
+) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]] | None:
+    """Parse ``version`` into ``(core_nums, is_release, prerelease_key)``.
+
+    Per SemVer / PEP 440 precedence, prereleases sort strictly lower than the
+    matching final release (``2.0.0-rc.1 < 2.0.0``), while build metadata
+    (``+...``) does not affect precedence.
+    """
     raw = str(version or "").strip()
     if not raw:
         return None
     raw = re.sub(r"^[=^~vV]+", "", raw)
-    # Strip prerelease / build metadata for core numeric comparison
-    core = re.split(r"[-+]", raw, maxsplit=1)[0]
-    m = re.match(r"^(\d+(?:\.\d+)*)", core)
+    # Strip build metadata (+...)
+    no_build = raw.split("+", 1)[0]
+    m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", no_build)
     if not m:
         return None
     parts = [int(p) for p in m.group(1).split(".")]
     while len(parts) < 3:
         parts.append(0)
-    return tuple(parts)
+    tail = m.group(2).strip()
+    if tail.startswith("-"):
+        pre = _parse_prerelease_identifiers(tail[1:])
+        return (tuple(parts), 0, pre)
+    if tail and re.match(r"^(?:a|alpha|b|beta|rc|pre|dev|c)\d*", tail, re.IGNORECASE):
+        pre = _parse_prerelease_identifiers(tail)
+        return (tuple(parts), 0, pre)
+    return (tuple(parts), 1, ())
 
 
 def _compare_versions(a: str, b: str) -> int | None:
-    va = _parse_version_tuple(a)
-    vb = _parse_version_tuple(b)
+    va = _parse_version_key(a)
+    vb = _parse_version_key(b)
     if va is None or vb is None:
         return None
-    max_len = max(len(va), len(vb))
-    pa = va + (0,) * (max_len - len(va))
-    pb = vb + (0,) * (max_len - len(vb))
+    core_a, rel_a, pre_a = va
+    core_b, rel_b, pre_b = vb
+    max_len = max(len(core_a), len(core_b))
+    pa = core_a + (0,) * (max_len - len(core_a))
+    pb = core_b + (0,) * (max_len - len(core_b))
     if pa < pb:
         return -1
     if pa > pb:
+        return 1
+    if rel_a < rel_b:
+        return -1
+    if rel_a > rel_b:
+        return 1
+    if pre_a < pre_b:
+        return -1
+    if pre_a > pre_b:
         return 1
     return 0
 
@@ -298,11 +346,16 @@ def parse_python_requirements(content: str, *, source_file: str = "requirements.
         pinned = False
         resolved = False
         version = spec or "*"
-        if spec.startswith("==") or spec.startswith("==="):
+        if spec.startswith(("==", "===")):
             exact = re.sub(r"^={2,3}\s*", "", spec).split(",", 1)[0].strip()
-            version = exact
-            pinned = True
-            resolved = True
+            if "*" in exact:
+                version = spec
+                pinned = False
+                resolved = False
+            else:
+                version = exact
+                pinned = True
+                resolved = True
         records.append(
             DependencyRecord(
                 ecosystem="pypi",
@@ -781,21 +834,30 @@ def parse_dependency_files(files: dict[str, str]) -> list[DependencyRecord]:
         ):
             manifest_records.extend(parse_github_actions_workflow(content, source_file=path))
 
-    # Bind manifest entries to exact resolved lockfile versions when present.
-    locked_by_key: dict[tuple[str, str], DependencyRecord] = {}
+    # Bind manifest entries to exact resolved lockfile versions when present,
+    # preserving every distinct resolved version across nested lockfile trees.
+    locked_by_ver: dict[tuple[str, str, str], DependencyRecord] = {}
+    locked_by_pkg: dict[tuple[str, str], list[DependencyRecord]] = {}
     for rec in lock_records:
-        locked_by_key[(rec.ecosystem, _norm_pkg_name(rec.ecosystem, rec.name))] = rec
+        pkg_key = (rec.ecosystem, _norm_pkg_name(rec.ecosystem, rec.name))
+        ver_key = (pkg_key[0], pkg_key[1], str(rec.version or ""))
+        if ver_key not in locked_by_ver:
+            locked_by_ver[ver_key] = rec
+            locked_by_pkg.setdefault(pkg_key, []).append(rec)
 
-    merged: dict[tuple[str, str], DependencyRecord] = dict(locked_by_key)
+    merged: dict[tuple[str, str, str], DependencyRecord] = dict(locked_by_ver)
     for rec in manifest_records:
-        key = (rec.ecosystem, _norm_pkg_name(rec.ecosystem, rec.name))
-        if key in merged:
-            # Keep the lockfile's exact resolved version & license, note manifest source.
-            locked = merged[key]
-            if rec.source_file and rec.source_file != locked.source_file:
-                locked.metadata = {**locked.metadata, "manifest_file": rec.source_file}
+        pkg_key = (rec.ecosystem, _norm_pkg_name(rec.ecosystem, rec.name))
+        locked_list = locked_by_pkg.get(pkg_key)
+        if locked_list:
+            # Keep the lockfile's exact resolved version(s) & license, note manifest source.
+            for locked in locked_list:
+                if rec.source_file and rec.source_file != locked.source_file:
+                    locked.metadata = {**locked.metadata, "manifest_file": rec.source_file}
             continue
-        merged[key] = rec
+        ver_key = (pkg_key[0], pkg_key[1], str(rec.version or ""))
+        if ver_key not in merged:
+            merged[ver_key] = rec
 
     return sorted(merged.values(), key=lambda r: (r.ecosystem, r.name.lower(), r.version))
 
@@ -835,7 +897,15 @@ _DEFAULT_ADVISORY_CACHE = AdvisoryCache()
 
 def _advisories_fingerprint(advisories: list[AdvisoryRecord]) -> str:
     raw = "|".join(
-        f"{a.advisory_id}:{a.ecosystem.lower()}:{_norm_pkg_name(a.ecosystem.lower(), a.package)}:{a.affected_range}"
+        json.dumps(
+            {
+                **a.model_dump(mode="json"),
+                "ecosystem": a.ecosystem.lower(),
+                "package": _norm_pkg_name(a.ecosystem.lower(), a.package),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         for a in sorted(advisories, key=lambda x: (x.advisory_id, x.ecosystem, x.package))
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -1191,10 +1261,24 @@ def analyze_dependency_changes(
                 )
             )
 
-        norm_lower = pkg.name.lower()
-        eco_qualified = f"{pkg.ecosystem}:{norm_lower}"
-        if norm_lower in blocked_set or eco_qualified in blocked_set or norm_lower in deprecated_set or eco_qualified in deprecated_set:
-            is_blocked = norm_lower in blocked_set or eco_qualified in blocked_set
+        def _matches_policy_list(pkg_rec: DependencyRecord, raw_entries: set[str]) -> bool:
+            pkg_norm = _norm_pkg_name(pkg_rec.ecosystem, pkg_rec.name)
+            pkg_low = pkg_rec.name.lower()
+            for raw_entry in raw_entries:
+                if ":" in raw_entry:
+                    eco_part, name_part = raw_entry.split(":", 1)
+                    if eco_part.strip().lower() != pkg_rec.ecosystem:
+                        continue
+                    if _norm_pkg_name(pkg_rec.ecosystem, name_part.strip()) == pkg_norm:
+                        return True
+                else:
+                    if raw_entry == pkg_low or _norm_pkg_name(pkg_rec.ecosystem, raw_entry) == pkg_norm:
+                        return True
+            return False
+
+        is_blocked = _matches_policy_list(pkg, blocked_set)
+        is_deprecated = _matches_policy_list(pkg, deprecated_set)
+        if is_blocked or is_deprecated:
             findings.append(
                 DependencyFinding(
                     rule_id="DEP-BLOCKED" if is_blocked else "DEP-DEPRECATED",

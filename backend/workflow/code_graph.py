@@ -162,7 +162,10 @@ def _backend_set(backend: Any, key: str, val: str, ttl: int | None = BLOB_INDEX_
     if backend is None:
         return
     if hasattr(backend, "set") and hasattr(backend, "nx_set"):
-        backend.set(key, val, ttl)
+        try:
+            backend.set(key, val, ttl)
+        except TypeError:
+            backend.set(key, val)
     elif hasattr(backend, "rset"):
         backend.rset(key, val, ex=ttl)
     elif hasattr(backend, "set"):
@@ -273,7 +276,8 @@ def _ast_base_name(node: ast.AST) -> str:
     return ""
 
 
-def _extract_python_all(tree: ast.Module) -> list[str]:
+def _extract_python_all(tree: ast.Module) -> list[str] | None:
+    found = False
     exports: list[str] = []
     for node in tree.body:
         targets: list[ast.expr] = []
@@ -286,9 +290,12 @@ def _extract_python_all(tree: ast.Module) -> list[str]:
             value = node.value
         if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
             if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                found = True
                 for elt in value.elts:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                         exports.append(elt.value)
+    if not found:
+        return None
     return _unique_preserve(exports)
 
 
@@ -304,7 +311,7 @@ def _parse_python_blob(content: str, sha: str) -> BlobIndexEntry:
         )
 
     explicit_exports = _extract_python_all(tree)
-    explicit_export_set = set(explicit_exports)
+    explicit_export_set = set(explicit_exports) if explicit_exports is not None else None
     symbols: list[SymbolDef] = []
     imports: list[str] = []
     imported_symbols: list[str] = []
@@ -323,7 +330,7 @@ def _parse_python_blob(content: str, sha: str) -> BlobIndexEntry:
                 )
                 exported = (
                     (node.name in explicit_export_set)
-                    if explicit_exports
+                    if explicit_export_set is not None
                     else (parent_class is None and not node.name.startswith("_"))
                 )
                 symbols.append(
@@ -350,7 +357,7 @@ def _parse_python_blob(content: str, sha: str) -> BlobIndexEntry:
                 is_test_fn = node.name.startswith("test_")
                 exported = (
                     (node.name in explicit_export_set)
-                    if explicit_exports
+                    if explicit_export_set is not None
                     else (not is_method and not node.name.startswith("_"))
                 )
                 symbols.append(
@@ -399,9 +406,11 @@ def _parse_python_blob(content: str, sha: str) -> BlobIndexEntry:
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             references.append(node.id)
 
-    exports = explicit_exports or [
-        s.name for s in symbols if s.parent is None and s.exported
-    ]
+    exports = (
+        explicit_exports
+        if explicit_exports is not None
+        else [s.name for s in symbols if s.parent is None and s.exported]
+    )
     return BlobIndexEntry(
         content_sha256=sha,
         language="python",
@@ -693,7 +702,7 @@ def _parse_rust_blob(content: str, sha: str) -> BlobIndexEntry:
 _CS_USING_RE = re.compile(r"""(?m)^\s*using\s+(?:static\s+)?([A-Za-z_][\w.]*)\s*;""")
 _CS_NAMESPACE_RE = re.compile(r"""(?m)^\s*namespace\s+([A-Za-z_][\w.]*)""")
 _CS_TYPE_RE = re.compile(
-    r"""(?m)^\s*(public|internal|private|protected)?(?:\s+(?:sealed|abstract|static|partial|readonly|ref))*\s+"""
+    r"""(?m)^\s*(?:(public|internal|private|protected)\s+)?(?:(?:sealed|abstract|static|partial|readonly|ref)\s+)*"""
     r"""(class|interface|record|struct)\s+([A-Za-z_]\w*)(?:\s*<[^>]*>)?"""
     r"""(?:\s*\([^)]*\))?(?:\s*:\s*([^{\n;]+?))?(?:\s+where\b[^{\n;]+)?\s*(?:\{|;)"""
 )
@@ -1259,6 +1268,7 @@ class CodeGraph:
     def _transitive_importers(self, file_path: str) -> set[str]:
         visited: set[str] = set()
         queue = sorted(self._reverse_imports.get(file_path, set()))
+        queued = set(queue)
         qi = 0
         while qi < len(queue):
             cur = queue[qi]
@@ -1267,7 +1277,8 @@ class CodeGraph:
                 continue
             visited.add(cur)
             for nxt in sorted(self._reverse_imports.get(cur, set())):
-                if nxt not in visited and nxt not in queue:
+                if nxt not in visited and nxt not in queued:
+                    queued.add(nxt)
                     queue.append(nxt)
         return visited
 
@@ -1298,6 +1309,7 @@ class CodeGraph:
         # Transitive BFS from direct dependents
         transitive: set[str] = set()
         queue = sorted(direct)
+        queued = set(queue)
         qi = 0
         while qi < len(queue):
             cur = queue[qi]
@@ -1306,7 +1318,8 @@ class CodeGraph:
                 continue
             transitive.add(cur)
             for nxt in sorted(self._direct_dependents_for(cur)):
-                if nxt not in transitive and nxt not in changed_set and nxt not in queue:
+                if nxt not in transitive and nxt not in changed_set and nxt not in queued:
+                    queued.add(nxt)
                     queue.append(nxt)
 
         if not changed or missing or unknown_changed or coverage["unknown_files"] > 0:
@@ -1416,6 +1429,7 @@ class CodeGraph:
 
         total = len(self._entries)
         complete = total > 0 and unknown == 0 and not parse_errors
+        precise_complete = total > 0 and unknown == 0 and heuristic == 0 and not parse_errors
         return {
             "precise_files": precise,
             "heuristic_files": heuristic,
@@ -1426,4 +1440,6 @@ class CodeGraph:
             "cache_hits": self.cache.hits,
             "cache_misses": self.cache.misses,
             "complete": complete,
+            "precise_complete": precise_complete,
+            "has_heuristic": heuristic > 0,
         }

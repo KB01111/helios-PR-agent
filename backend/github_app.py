@@ -75,7 +75,7 @@ class GitHubAppError(RuntimeError):
     """The App is configured but a token could not be obtained."""
 
 
-class _TokenDeniedError(RuntimeError):
+class _TokenDeniedError(GitHubAppError):
     """Access was explicitly denied by tenancy/installation policy (fail closed)."""
 
 
@@ -340,12 +340,15 @@ async def installation_token(installation_id: int, client: httpx.AsyncClient | N
             rec.status != "active" or await asyncio.to_thread(tenancy.is_tenant_revoked, rec.tenant_id)
         ):
             evict_installation_token(installation_id)
-            raise GitHubAppError(f"installation {installation_id} is not active or tenant is revoked")
-    except GitHubAppError:
+            raise _TokenDeniedError(f"installation {installation_id} is not active or tenant is revoked")
+    except _TokenDeniedError:
         raise
-    except Exception:
-        # Store read failures are handled by the caller's fallback policy.
-        pass
+    except Exception as exc:
+        # Fail closed when installation policy cannot be read (distinct from rec is None / unbound).
+        evict_installation_token(installation_id)
+        raise _TokenDeniedError(
+            f"installation {installation_id} policy check failed ({type(exc).__name__})"
+        ) from exc
     cached = _cached_token(installation_id)
     if cached:
         return cached
@@ -687,15 +690,22 @@ async def list_repositories(
             info = await client.get(f"{GITHUB_API}/app", headers=headers)
             if info.status_code == 200:
                 remember_app_slug((info.json() or {}).get("slug"))
-        resp = await client.get(f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}", headers=headers)
-        if resp.status_code != 200:
-            problems.append(f"could not list installations (HTTP {resp.status_code})")
-            installs: list[dict[str, Any]] = []
-        else:
-            installs = [i for i in (resp.json() or []) if isinstance(i, dict)]
-        if allowed_ids is not None:
-            filtered: list[dict[str, Any]] = []
-            for inst in installs:
+        installs: list[dict[str, Any]] = []
+        seen_iids: set[int] = set()
+        max_inst_pages = 20
+        for inst_page in range(1, max_inst_pages + 1):
+            inst_url = (
+                f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}"
+                if inst_page == 1
+                else f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}&page={inst_page}"
+            )
+            resp = await client.get(inst_url, headers=headers)
+            if resp.status_code != 200:
+                if inst_page == 1:
+                    problems.append(f"could not list installations (HTTP {resp.status_code})")
+                break
+            batch = [i for i in (resp.json() or []) if isinstance(i, dict)]
+            for inst in batch:
                 raw_iid = inst.get("id")
                 if isinstance(raw_iid, bool):
                     continue
@@ -703,9 +713,24 @@ async def list_repositories(
                     iid = int(raw_iid)  # type: ignore[arg-type]
                 except (TypeError, ValueError):
                     continue
-                if iid in allowed_ids:
-                    filtered.append(inst)
-            installs = filtered
+                if iid in seen_iids:
+                    continue
+                seen_iids.add(iid)
+                if allowed_ids is None or iid in allowed_ids:
+                    installs.append(inst)
+            if allowed_ids is not None and allowed_ids.issubset(seen_iids):
+                break
+            if len(batch) < _MAX_INSTALLATIONS:
+                break
+        if allowed_ids is not None:
+            missing_ids = sorted(allowed_ids - seen_iids)
+            for iid in missing_ids:
+                r_one = await client.get(f"{GITHUB_API}/app/installations/{iid}", headers=headers)
+                if r_one.status_code == 200:
+                    one_obj = r_one.json()
+                    if isinstance(one_obj, dict):
+                        installs.append(one_obj)
+                        seen_iids.add(iid)
         for inst in installs:
             login = (inst.get("account") or {}).get("login") or inst.get("id")
             if inst.get("suspended_at"):

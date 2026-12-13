@@ -153,16 +153,19 @@ function makeApi(getToken: TokenGetter) {
       send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/retry`, body ?? {}),
     workflowCancel: (repo: string, pr: number, body?: { reason?: string }) =>
       send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/cancel`, body ?? {}),
-    workflowVerify: (repo: string, pr: number, body?: { deeper?: boolean; commands?: string[] }) =>
+    workflowVerify: (repo: string, pr: number, body?: { provider?: string }) =>
       send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/verify`, body ?? {}),
     workflowSetBudget: (repo: string, pr: number, mode: WorkflowBudgetMode) =>
       send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/budget`, { mode }),
-    mergeGateEnforcement: (repo: string) =>
-      get<WorkflowEnforcement>(`${repoPath(repo)}/merge-gate/enforcement`),
-    sandboxSmokeTest: (body?: { provider?: string; repo?: string }) =>
+    mergeGateEnforcement: (repo: string, branch?: string) => {
+      const b = branch?.trim();
+      const qs = b ? `?branch=${encodeURIComponent(b)}` : "";
+      return get<WorkflowEnforcement>(`${repoPath(repo)}/merge-gate/enforcement${qs}`);
+    },
+    sandboxSmokeTest: (body?: { provider?: string }) =>
       send<SandboxSmokeTestResult>("POST", "/sandboxes/smoke-test", body ?? {}),
-    workflowReputation: (repo?: string) =>
-      get<WorkflowReputationResponse>(`/workflow/reputation${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
+    workflowReputation: () =>
+      get<WorkflowReputationResponse>("/workflow/reputation"),
     workflowLearning: (repo?: string) =>
       get<WorkflowLearningResponse>(`/workflow/learning${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
     approveLearning: (id: string, body?: { reason?: string }) =>
@@ -965,6 +968,7 @@ export interface WorkflowCiRepair {
 
 export interface WorkflowEnforcement {
   checked?: boolean;
+  branch?: string | null;
   enforcement_active?: boolean;
   check_required?: boolean;
   allows_admin_bypass?: boolean;
@@ -1064,42 +1068,62 @@ export interface WorkflowOperatorResponse {
 
 export interface SandboxSmokeTestResult {
   ok?: boolean;
-  available?: boolean;
-  provider?: string | null;
-  exit_code?: number | null;
-  outcome?: string;
-  duration_s?: number | null;
-  cleaned_up?: boolean;
-  error?: string | null;
-  providers?: Record<string, WorkflowSandboxProviderStatus>;
+  smoke_test?: {
+    ok?: boolean;
+    available?: boolean;
+    provider?: string | null;
+    exit_code?: number | null;
+    outcome?: string;
+    status?: string;
+    duration_s?: number | null;
+    cleaned_up?: boolean;
+    error?: string | null;
+    operator_action?: string | null;
+    [k: string]: unknown;
+  };
+  provider_health?: Record<string, WorkflowSandboxProviderStatus>;
   [k: string]: unknown;
 }
 
 export interface WorkflowReputationResponse {
-  repo?: string | null;
+  tenant_id?: string | null;
+  providers?: Record<string, Record<string, unknown>>;
   reviewers?: Array<{
     provider?: string;
-    role?: string;
-    precision?: number | null;
-    total?: number;
     confirmed?: number;
-    dismissed?: number;
+    false_positives?: number;
+    duplicates?: number;
+    total?: number;
+    precision?: number | null;
+    smoothed_precision?: number | null;
+    duplicate_rate?: number | null;
     [k: string]: unknown;
   }>;
+  dimensions?: Record<string, Record<string, Record<string, unknown>>>;
+  routing_hints?: Record<string, Record<string, unknown>>;
+  [k: string]: unknown;
+}
+
+export interface WorkflowLearningProposal {
+  proposal_id: string;
+  id?: string;
+  tenant_id?: string;
+  source_repo?: string;
+  status?: string;
+  rule_text?: string;
+  rule?: string;
+  summary?: string;
+  category?: string;
+  target_scope?: string;
+  version?: number;
+  evaluation_score?: number | null;
+  created_at?: string;
   [k: string]: unknown;
 }
 
 export interface WorkflowLearningResponse {
-  repo?: string | null;
-  items?: Array<{
-    id: string;
-    status?: string;
-    summary?: string;
-    rule?: string;
-    confidence?: number;
-    created_at?: string;
-    [k: string]: unknown;
-  }>;
+  tenant_id?: string | null;
+  items?: WorkflowLearningProposal[];
   [k: string]: unknown;
 }
 

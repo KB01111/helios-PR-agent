@@ -195,10 +195,11 @@ class BudgetLedger:
         except Exception:
             return BudgetSnapshot(scope=scope)
 
-    def _save_snapshot(self, scope: str, snap: BudgetSnapshot) -> None:
+    def _save_snapshot(self, scope: str, snap: BudgetSnapshot) -> bool:
         snap.scope = scope
         snap.updated_at = _now_iso()
-        self.backend.set(_snapshot_storage_key(scope), snap.model_dump_json())
+        res = self.backend.set(_snapshot_storage_key(scope), snap.model_dump_json())
+        return res is not False
 
     def _load_reservations(self, scope: str) -> dict[str, dict[str, int]]:
         raw = self.backend.get(_reservations_storage_key(scope))
@@ -219,11 +220,18 @@ class BudgetLedger:
             return {}
         return {}
 
-    def _save_reservations(self, scope: str, reservations: dict[str, dict[str, int]]) -> None:
-        self.backend.set(_reservations_storage_key(scope), json.dumps(reservations))
+    def _save_reservations(self, scope: str, reservations: dict[str, dict[str, int]]) -> bool:
+        res = self.backend.set(_reservations_storage_key(scope), json.dumps(reservations))
+        return res is not False
+
+    def _event_marker_key(self, scope: str, event_id: str) -> str:
+        return f"wf-budget-ev:{scope}:{event_id}"
 
     def _apply_event_to_scope(self, scope: str, event: UsageEvent) -> BudgetSnapshot:
         with _optional_lock(self.backend, f"lock:budget:{scope}"):
+            marker_key = self._event_marker_key(scope, event.event_id) if event.event_id else ""
+            if marker_key and self.backend.get(marker_key) is not None:
+                return self._load_snapshot(scope)
             snap = self._load_snapshot(scope)
             snap.llm_calls += int(event.llm_calls)
             snap.input_tokens += int(event.input_tokens)
@@ -239,7 +247,10 @@ class BudgetLedger:
             snap.retry_count += int(event.retry_count)
             snap.agent_tasks += int(event.agent_tasks)
             snap.diff_chars += int(event.diff_chars)
-            self._save_snapshot(scope, snap)
+            if not self._save_snapshot(scope, snap):
+                raise RuntimeError(f"budget snapshot write refused for scope {scope}")
+            if marker_key:
+                self.backend.set(marker_key, "1")
             return snap
 
     def _scopes_for_event(self, event: UsageEvent) -> list[str]:
@@ -314,8 +325,12 @@ class BudgetLedger:
             reservations[reservation_id] = {"calls": calls, "tokens": tokens}
             snap.reserved_calls = active_calls + calls
             snap.reserved_tokens = active_tokens + tokens
-            self._save_reservations(scope, reservations)
-            self._save_snapshot(scope, snap)
+            if not self._save_reservations(scope, reservations):
+                return False, None
+            if not self._save_snapshot(scope, snap):
+                reservations.pop(reservation_id, None)
+                self._save_reservations(scope, reservations)
+                return False, None
             return True, reservation_id
 
     def release_reservation(self, scope_key: str, reservation_id: str) -> bool:
@@ -327,12 +342,16 @@ class BudgetLedger:
             reservations = self._load_reservations(scope)
             if reservation_id not in reservations:
                 return False
-            reservations.pop(reservation_id, None)
+            removed = reservations.pop(reservation_id)
             snap = self._load_snapshot(scope)
             snap.reserved_calls = sum(r["calls"] for r in reservations.values())
             snap.reserved_tokens = sum(r["tokens"] for r in reservations.values())
-            self._save_reservations(scope, reservations)
-            self._save_snapshot(scope, snap)
+            if not self._save_reservations(scope, reservations):
+                return False
+            if not self._save_snapshot(scope, snap):
+                reservations[reservation_id] = removed
+                self._save_reservations(scope, reservations)
+                return False
             return True
 
     def workflow_budget_summary(

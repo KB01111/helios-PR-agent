@@ -210,7 +210,12 @@ class RepairLoop:
         if ci_state == "unavailable" and outcome.independent_verification is None:
             return self._decision(LoopAction.STOP, "verification_unavailable", iteration)
 
-        # 3b. Independent verifier rejected the fix: retry while budget remains,
+        # 4. CI still pending: wait, do not advance or conclude (takes precedence
+        #    over verifier rejection so pending CI is never abandoned prematurely).
+        if ci_state == "pending":
+            return self._decision(LoopAction.WAIT_CI, "ci_pending", iteration)
+
+        # 4b. Independent verifier rejected the fix: retry while budget remains,
         #     report the repeated signature first so a loop cannot spin.
         if outcome.independent_verification is False:
             sig = _norm_signature(outcome.failure_signature)
@@ -223,10 +228,6 @@ class RepairLoop:
             if iteration >= self.max_iterations:
                 return self._decision(LoopAction.STOP, "max_iterations", iteration)
             return self._decision(LoopAction.CONTINUE, "verifier_rejected", nxt)
-
-        # 4. CI still pending: wait, do not advance or conclude.
-        if ci_state == "pending":
-            return self._decision(LoopAction.WAIT_CI, "ci_pending", iteration)
 
         # 5. Same normalized failure signature as the previous iteration.
         sig = _norm_signature(outcome.failure_signature)

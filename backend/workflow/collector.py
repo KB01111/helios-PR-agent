@@ -21,10 +21,13 @@ import asyncio
 import hashlib
 import inspect
 import re
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 from pydantic import BaseModel, Field
 
@@ -83,6 +86,20 @@ def sanitize_external_text(s: Any) -> str | None:
         return None
     cleaned = " ".join(str(s).split())
     return cleaned[:2000] if cleaned else None
+
+
+def sanitize_code_suggestion(s: Any) -> str | None:
+    """Truncate untrusted code suggestions to 2000 chars while preserving layout.
+
+    Normalizes CRLF/CR to LF and trims only leading/trailing blank newlines so
+    indentation and line breaks inside replacement code remain intact.
+    """
+    if s is None:
+        return None
+    text = str(s).replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not text.strip():
+        return None
+    return text[:2000]
 
 
 _PROVIDERS = (
@@ -159,7 +176,9 @@ class ExternalFinding(BaseModel):
             self.validation_status = self.validation_state
 
 
-KNOWN_SEVERITIES = frozenset({"critical", "high", "major", "minor", "low", "warning", "error"})
+KNOWN_SEVERITIES = frozenset(
+    {"critical", "blocker", "blocking", "high", "major", "minor", "low", "warning", "error"}
+)
 
 _HTML_MARKER_RE = re.compile(r"<!--\s*([^:=\s<>][^:=<>]*?)\s*[:=]\s*(.*?)\s*-->", re.S)
 _SEVERITY_LINE_RE = re.compile(
@@ -369,7 +388,7 @@ def _extract_suggestion_block(text: Any) -> str | None:
     m = _SUGGESTION_BLOCK_RE.search(text)
     if not m:
         return None
-    return sanitize_external_text(m.group(1))
+    return sanitize_code_suggestion(m.group(1))
 
 
 def _infer_source_type(raw: dict[str, Any], explicit: str | None = None) -> str:
@@ -503,7 +522,7 @@ def _normalize_review_thread(raw: dict[str, Any]) -> ExternalFinding:
         or first.get("html_url") or first.get("url")
     )
     category = sanitize_external_text(raw.get("category") or metadata.get("category"))
-    suggested = sanitize_external_text(
+    suggested = sanitize_code_suggestion(
         raw.get("suggested_repair") or raw.get("suggested_fix") or raw.get("suggestion")
         or first.get("suggested_repair") or first.get("suggested_fix")
     ) or _extract_suggestion_block(raw_body)
@@ -629,8 +648,8 @@ def _normalize_check_run_or_annotation(raw: dict[str, Any], source_type: str) ->
         severity=severity,
         root_cause=root_cause,
         failure_scenario=sanitize_external_text(raw.get("failure_scenario")),
-        suggested_fix=sanitize_external_text(raw.get("suggested_repair") or raw.get("suggested_fix")),
-        suggested_repair=sanitize_external_text(raw.get("suggested_repair") or raw.get("suggested_fix")),
+        suggested_fix=sanitize_code_suggestion(raw.get("suggested_repair") or raw.get("suggested_fix")),
+        suggested_repair=sanitize_code_suggestion(raw.get("suggested_repair") or raw.get("suggested_fix")),
         evidence=_capped_evidence(evidence, body),
         fingerprint=sanitize_external_text(raw.get("fingerprint")),
         resolution_state=resolution_state,
@@ -787,7 +806,7 @@ def normalize_signal(raw: dict[str, Any], *, source_type: str | None = None) -> 
     if line_end is None and line_range is not None:
         line_end = line_range.get("end")
 
-    suggested = sanitize_external_text(
+    suggested = sanitize_code_suggestion(
         raw.get("suggested_repair") or raw.get("suggested_fix") or raw.get("suggestion")
     ) or _extract_suggestion_block(raw_body)
     category = sanitize_external_text(raw.get("category") or metadata.get("category"))
@@ -981,6 +1000,94 @@ def classify_late_finding(f: ExternalFinding, current_head: str | None) -> tuple
 
 
 _EXTERNAL_FINDINGS_TTL_S = 14 * 24 * 3600
+_EXT_LOCK_TTL_S = 10
+_EXT_LOCK_WAIT_S = 5.0
+_EXT_LOCAL_LOCKS_GUARD = threading.Lock()
+_EXT_LOCAL_LOCKS: dict[tuple[int, str], threading.RLock] = {}
+
+
+def _local_ext_lock(store_mod: Any, key: str) -> threading.RLock:
+    lock_id = (id(store_mod), key)
+    with _EXT_LOCAL_LOCKS_GUARD:
+        lk = _EXT_LOCAL_LOCKS.get(lock_id)
+        if lk is None:
+            lk = threading.RLock()
+            _EXT_LOCAL_LOCKS[lock_id] = lk
+        return lk
+
+
+@contextmanager
+def ext_findings_lock(store_mod: Any, ext_key: str) -> Iterator[None]:
+    """Serialize read-modify-write updates to a ``wfext:...`` findings key.
+
+    Always acquires a per-(store, key) process-local lock and, when the store
+    exposes a key lock or atomic NX set + conditional delete (``rset(..., nx=True)``
+    and ``rdelete_if_equal``), also coordinates across worker processes.
+    """
+    lock_key = f"wflock:{ext_key}"
+    local_lk = _local_ext_lock(store_mod, lock_key)
+    with local_lk:
+        for attr in ("key_lock", "lock"):
+            fn = getattr(store_mod, attr, None)
+            if callable(fn):
+                try:
+                    cm = fn(lock_key)
+                except TypeError:
+                    continue
+                if hasattr(cm, "__enter__"):
+                    with cm:
+                        yield
+                    return
+
+        rset_fn = getattr(store_mod, "rset", None)
+        rdel_eq_fn = getattr(store_mod, "rdelete_if_equal", None)
+        if callable(rset_fn) and callable(rdel_eq_fn):
+            token = uuid.uuid4().hex
+            acquired = False
+            deadline = time.monotonic() + _EXT_LOCK_WAIT_S
+            while True:
+                try:
+                    acquired = bool(rset_fn(lock_key, token, ex=_EXT_LOCK_TTL_S, nx=True))
+                except TypeError:
+                    # Test stub rset does not accept nx=; fall back to local lock.
+                    break
+                if acquired or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            try:
+                yield
+            finally:
+                if acquired:
+                    try:
+                        rdel_eq_fn(lock_key, token)
+                    except Exception:
+                        pass
+            return
+
+        yield
+
+
+def merge_persisted_findings(
+    store_mod: Any,
+    ext_key: str,
+    incoming: list[ExternalFinding],
+    *,
+    ttl_s: int = _EXTERNAL_FINDINGS_TTL_S,
+) -> list[ExternalFinding]:
+    """Atomically read, merge provenance, and persist findings at ``ext_key``."""
+    with ext_findings_lock(store_mod, ext_key):
+        existing_raw = store_mod.rget_json(ext_key)
+        existing_items: list[ExternalFinding] = []
+        if isinstance(existing_raw, list):
+            for item in existing_raw:
+                if isinstance(item, dict):
+                    try:
+                        existing_items.append(ExternalFinding.model_validate(item))
+                    except Exception:
+                        continue
+        merged = merge_provenance(existing_items + list(incoming))
+        store_mod.rset_json(ext_key, [m.model_dump(mode="json") for m in merged], ex=ttl_s)
+        return merged
 
 
 def _lazy_store(store_mod: Any = None) -> Any:
@@ -1011,11 +1118,11 @@ def handle_late_finding(
 
     - Classifies the finding against ``head_sha`` via :func:`classify_late_finding`.
     - Persists the normalized finding at ``wfext:{repo}:{pr}:{head}`` (14d TTL)
-      preserving provenance across reviewers.
-    - When blocking on the current head (``reopened=True``):
+      under a per-key lock, preserving provenance across reviewers.
+    - When blocking on the current head (``needs_revalidation=True``):
+      - Requests TaskMaster invalidation/reopen of a ``MERGE_READY`` task;
+        ``reopened`` is ``True`` ONLY when TaskMaster confirms the transition.
       - Records a revalidation flag in store (and updates ``wfcollect:...`` if present).
-      - Invalidates a ``MERGE_READY`` task in ``taskmaster`` (transitioning it
-        to ``SUPERSEDED`` with reason ``"late_finding_reopen"``).
       - Appends a ``late_finding_reopen`` event to ``ledger`` (or default store ledger).
     """
     normalized = normalize_signal(finding) if isinstance(finding, dict) else finding.model_copy(deep=True)
@@ -1037,48 +1144,11 @@ def handle_late_finding(
     collect_key = f"wfcollect:{repo_norm}:{pr_int}:{head_norm}"
     reval_key = f"wfcollect-reval:{repo_norm}:{pr_int}:{head_norm}"
 
-    st = _lazy_store(store_mod)
-    persisted = False
-    if st is not None and hasattr(st, "rget_json") and hasattr(st, "rset_json"):
-        existing_raw = st.rget_json(ext_key)
-        existing_items: list[ExternalFinding] = []
-        if isinstance(existing_raw, list):
-            for item in existing_raw:
-                if isinstance(item, dict):
-                    try:
-                        existing_items.append(ExternalFinding.model_validate(item))
-                    except Exception:
-                        continue
-        merged = merge_provenance(existing_items + [normalized])
-        st.rset_json(ext_key, [m.model_dump(mode="json") for m in merged], ex=_EXTERNAL_FINDINGS_TTL_S)
-        persisted = True
-
-        if should_reopen:
-            st.rset_json(
-                reval_key,
-                {
-                    "reopened": True,
-                    "needs_revalidation": True,
-                    "head_sha": head_norm,
-                    "provider": normalized.provider,
-                    "severity": normalized.severity,
-                    "fingerprint": normalized.fingerprint,
-                    "at": datetime.now(timezone.utc).isoformat(),
-                },
-                ex=_EXTERNAL_FINDINGS_TTL_S,
-            )
-            summary = st.rget_json(collect_key)
-            if isinstance(summary, dict):
-                summary = dict(summary)
-                summary["needs_revalidation"] = True
-                summary["reopened"] = True
-                summary["finding_count"] = len(merged)
-                st.rset_json(collect_key, summary, ex=_EXTERNAL_FINDINGS_TTL_S)
-
     task_invalidated = False
     invalidated_task_id: str | None = None
     replacement_task_id: str | None = None
     task_conflict: dict[str, Any] | None = None
+    reopened = False
     if should_reopen and taskmaster is not None:
         if callable(getattr(taskmaster, "reopen_for_late_finding", None)):
             old_rec, new_rec = taskmaster.reopen_for_late_finding(
@@ -1089,6 +1159,7 @@ def handle_late_finding(
                 invalidated_task_id = old_rec.task_id
             if new_rec is not None:
                 replacement_task_id = new_rec.task_id
+            reopened = bool(old_rec is not None and new_rec is not None)
         else:
             rec = None
             if hasattr(taskmaster, "current_task"):
@@ -1110,6 +1181,46 @@ def handle_late_finding(
                 else:
                     task_invalidated = True
                     invalidated_task_id = rec.task_id
+                    reopened = True
+
+    st = _lazy_store(store_mod)
+    persisted = False
+    if st is not None and hasattr(st, "rget_json") and hasattr(st, "rset_json"):
+        with ext_findings_lock(st, ext_key):
+            existing_raw = st.rget_json(ext_key)
+            existing_items: list[ExternalFinding] = []
+            if isinstance(existing_raw, list):
+                for item in existing_raw:
+                    if isinstance(item, dict):
+                        try:
+                            existing_items.append(ExternalFinding.model_validate(item))
+                        except Exception:
+                            continue
+            merged = merge_provenance(existing_items + [normalized])
+            st.rset_json(ext_key, [m.model_dump(mode="json") for m in merged], ex=_EXTERNAL_FINDINGS_TTL_S)
+            persisted = True
+
+            if should_reopen:
+                st.rset_json(
+                    reval_key,
+                    {
+                        "reopened": reopened,
+                        "needs_revalidation": True,
+                        "head_sha": head_norm,
+                        "provider": normalized.provider,
+                        "severity": normalized.severity,
+                        "fingerprint": normalized.fingerprint,
+                        "at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    ex=_EXTERNAL_FINDINGS_TTL_S,
+                )
+                summary = st.rget_json(collect_key)
+                if isinstance(summary, dict):
+                    summary = dict(summary)
+                    summary["needs_revalidation"] = True
+                    summary["reopened"] = bool(summary.get("reopened") or reopened)
+                    summary["finding_count"] = len(merged)
+                    st.rset_json(collect_key, summary, ex=_EXTERNAL_FINDINGS_TTL_S)
 
     ledger_recorded = False
     if should_reopen:
@@ -1135,7 +1246,8 @@ def handle_late_finding(
                     "source_url": normalized.source_url,
                     "task_invalidated": task_invalidated,
                     "task_id": invalidated_task_id,
-                    "reopened": True,
+                    "reopened": reopened,
+                    "needs_revalidation": True,
                 }
                 if replacement_task_id is not None:
                     ledger_payload["replacement_task_id"] = replacement_task_id
@@ -1156,7 +1268,7 @@ def handle_late_finding(
 
     out: dict[str, Any] = {
         "classification": label,
-        "reopened": bool(should_reopen),
+        "reopened": reopened,
         "needs_revalidation": bool(should_reopen),
         "head_sha": head_norm,
         "provider": normalized.provider,
@@ -1208,7 +1320,33 @@ def _finding_key(f: ExternalFinding) -> tuple[Any, ...]:
 
 def _dedupe_key(f: ExternalFinding) -> tuple[Any, ...] | None:
     """Finding 4: (provider, kind, id) — review ids != comment ids != issue comment ids."""
-    if f.source_type in ("check_run", "check_run_annotation", "commit_status", "review_thread"):
+    if f.source_type == "check_run_annotation":
+        if f.external_comment_id is not None:
+            return (f.provider, "check_run_annotation", f.external_comment_id)
+        parent_id = f.external_review_id or f.thread_id
+        start = f.line_range.get("start") if isinstance(f.line_range, dict) else None
+        end = (
+            f.line_end
+            if f.line_end is not None
+            else (f.line_range.get("end") if isinstance(f.line_range, dict) else start)
+        )
+        content_basis = "\x1f".join(
+            (
+                str(f.root_cause or ""),
+                "\x1f".join(f.evidence or ()),
+            )
+        )
+        content_hash = hashlib.sha256(content_basis.encode("utf-8")).hexdigest()[:32]
+        return (
+            f.provider,
+            "check_run_annotation",
+            parent_id,
+            _norm_file_path(f.file),
+            start,
+            end,
+            content_hash,
+        )
+    if f.source_type in ("check_run", "commit_status", "review_thread"):
         ident = f.external_comment_id or f.thread_id or f.external_review_id
         if ident is not None:
             return (f.provider, f.source_type, ident)

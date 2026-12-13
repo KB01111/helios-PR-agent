@@ -65,11 +65,18 @@ class ImpactReport:
 
 
 def _classify(path: str) -> tuple[str, set[str]]:
+    base = posixpath.basename(path)
     p = path.lower()
-    stem = posixpath.basename(p)
+    stem = base.lower()
     flags: set[str] = set()
+    is_cs_test = (
+        stem.endswith(("_test.cs", "_tests.cs", ".test.cs", ".tests.cs"))
+        or stem in ("test.cs", "tests.cs")
+        or (base.endswith(("Test.cs", "Tests.cs")) and len(base) > 7)
+    )
     if ("/tests/" in p or p.startswith("tests/") or stem.startswith("test_")
-            or stem.endswith(("_test.py", "_test.rs", "_test.cpp", "_test.cc", "tests.cs", "test.cs"))
+            or stem.endswith(("_test.py", "_test.rs", "_test.cpp", "_test.cc"))
+            or is_cs_test
             or ".test." in p or ".spec." in p
             or stem in ("conftest.py",)):
         flags.add("test")
@@ -300,7 +307,7 @@ def analyze_impact(
     warnings: list[str] = []
 
     cg = graph if graph is not None else CodeGraph()
-    cg.update_files(texts)
+    cg.update_files(texts, remove_missing=(total_files is None))
     cg_edges = cg.import_edges()
 
     parse_errors: list[str] = []

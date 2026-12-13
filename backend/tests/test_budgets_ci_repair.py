@@ -505,7 +505,7 @@ def test_classify_all_nine_ci_failure_classes(
 GOOD_FIX_DIFF = """diff --git a/src/calc.py b/src/calc.py
 --- a/src/calc.py
 +++ b/src/calc.py
-@@ -1,3 +1,3 @@
+@@ -1,2 +1,2 @@
  def add(a: int, b: int) -> int:
 -    return a - b
 +    return a + b

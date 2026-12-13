@@ -307,6 +307,9 @@ def wilson_ci(
     Returns ``(None, None)`` when ``total <= 0`` (never fabricates bounds for
     an empty denominator).
     """
+    z_val = float(z)
+    if not math.isfinite(z_val) or z_val < 0:
+        raise ValueError(f"z must be a finite non-negative float, got {z!r}")
     if total <= 0:
         return (None, None)
     if successes < 0 or successes > total:
@@ -419,9 +422,12 @@ def evaluate_suite(
         fp for f in fixture_list for fp in f.known_false_positives
     }
     is_flat = predictions is not None and not isinstance(predictions, dict)
+    flat_all: set[str] | None = {str(k) for k in predictions} if is_flat else None
+    effective_predictions: Any = flat_all if is_flat else predictions
 
+    fixtures_with_confirmed: set[str] = set()
     for fixture in fixture_list:
-        reported, dup_keys, explicit_fps = _extract_fixture_prediction(fixture, predictions)
+        reported, dup_keys, explicit_fps = _extract_fixture_prediction(fixture, effective_predictions)
         outcome = outcome_map.get(fixture.fixture_id)
         if outcome is not None:
             dup_keys |= {str(k) for k in outcome.duplicate_keys}
@@ -441,6 +447,7 @@ def evaluate_suite(
             hit = defect.defect_key in reported
             if hit:
                 confirmed_total += 1
+                fixtures_with_confirmed.add(fixture.fixture_id)
                 bucket["found"] += 1
             else:
                 missed_total += 1
@@ -450,8 +457,7 @@ def evaluate_suite(
                 if hit:
                     critical_found += 1
 
-    if is_flat:
-        flat_all = {str(k) for k in predictions}
+    if flat_all is not None:
         extra_unmatched = flat_all - global_expected - global_known_fps
         fp_total += len(extra_unmatched)
         reported_total += len(extra_unmatched)
@@ -466,6 +472,8 @@ def evaluate_suite(
     sandbox_seconds = 0.0
     total_cost = 0.0
     has_cost_data = False
+    cost_covered_fixtures: set[str] = set()
+    fixtures_with_repair_success: set[str] = set()
     readiness_times: list[float] = []
 
     for fixture in fixture_list:
@@ -476,6 +484,7 @@ def evaluate_suite(
             repairs_attempted += 1
             if oc.repair_succeeded:
                 repairs_succeeded += 1
+                fixtures_with_repair_success.add(fixture.fixture_id)
             if oc.regression_introduced:
                 regressions += 1
         if oc.verification_attempted:
@@ -486,6 +495,7 @@ def evaluate_suite(
         sandbox_seconds += float(oc.sandbox_seconds)
         if oc.cost_usd is not None:
             has_cost_data = True
+            cost_covered_fixtures.add(fixture.fixture_id)
             total_cost += float(oc.cost_usd)
         if oc.time_to_merge_readiness_s is not None:
             readiness_times.append(float(oc.time_to_merge_readiness_s))
@@ -513,14 +523,24 @@ def evaluate_suite(
         else None
     )
 
+    finding_costs_complete = (
+        has_cost_data
+        and confirmed_total > 0
+        and fixtures_with_confirmed.issubset(cost_covered_fixtures)
+    )
+    repair_costs_complete = (
+        has_cost_data
+        and repairs_succeeded > 0
+        and fixtures_with_repair_success.issubset(cost_covered_fixtures)
+    )
     cost_per_finding = (
         round(total_cost / confirmed_total, 6)
-        if has_cost_data and confirmed_total > 0
+        if finding_costs_complete
         else None
     )
     cost_per_repair = (
         round(total_cost / repairs_succeeded, 6)
-        if has_cost_data and repairs_succeeded > 0
+        if repair_costs_complete
         else None
     )
     mean_readiness = (

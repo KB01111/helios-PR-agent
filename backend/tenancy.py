@@ -624,45 +624,57 @@ def bind_installation(
             repo_set.discard("")
             next_repos = sorted(repo_set)
 
-        if not allow_reassign:
-            for r in next_repos:
-                existing_map = store.rget_json(_repo_tenant_key(r))
-                if isinstance(existing_map, dict) and not existing_map.get("orphaned"):
-                    owner_tid = str(existing_map.get("tenant_id") or "").strip()
-                    if owner_tid and owner_tid not in (DEFAULT_TENANT, tid):
-                        raise PermissionError(f"repository {r} is already bound to another tenant")
+        final_repo_ids = {r: next_repo_ids[r] for r in next_repos if r in next_repo_ids}
+        preserved_status: InstallationStatus = existing.status if existing is not None else "active"
+        preserved_revoked_at = existing.revoked_at if existing is not None else None
 
-        next_perms = (
-            _norm_permissions(permissions)
-            if permissions is not None
-            else (dict(existing.permissions) if existing is not None else {})
-        )
-        rec = InstallationRecord(
-            installation_id=iid,
-            tenant_id=tid,
-            account_login=str(account_login or (existing.account_login if existing else "")).strip(),
-            account_type=str(account_type or (existing.account_type if existing else "")).strip(),
-            status="active",
-            permissions=next_perms,
-            repositories=next_repos,
-            repo_ids={r: next_repo_ids[r] for r in next_repos if r in next_repo_ids},
-            created_at=existing.created_at if existing is not None else now,
-            updated_at=now,
-            revoked_at=None,
-        )
-        store.rset_json(_installation_key(iid), rec.model_dump())
+        with store.key_lock("ghrepo-bind-lock"):
+            if not allow_reassign:
+                for r in next_repos:
+                    existing_map = store.rget_json(_repo_tenant_key(r))
+                    if isinstance(existing_map, dict) and not existing_map.get("orphaned"):
+                        owner_tid = str(existing_map.get("tenant_id") or "").strip()
+                        if owner_tid and owner_tid not in (DEFAULT_TENANT, tid):
+                            raise PermissionError(f"repository {r} is already bound to another tenant")
+                for r, rid in final_repo_ids.items():
+                    existing_id_map = store.rget_json(_repo_id_key(rid))
+                    if isinstance(existing_id_map, dict) and not existing_id_map.get("orphaned"):
+                        id_owner_tid = str(existing_id_map.get("tenant_id") or "").strip()
+                        if id_owner_tid and id_owner_tid not in (DEFAULT_TENANT, tid):
+                            raise PermissionError(f"repository id {rid} ({r}) is already bound to another tenant")
 
-        if old_tenant and old_tenant != tid:
-            _remove_tenant_installation_id(old_tenant, iid)
-        _add_tenant_installation_id(tid, iid)
+            next_perms = (
+                _norm_permissions(permissions)
+                if permissions is not None
+                else (dict(existing.permissions) if existing is not None else {})
+            )
+            rec = InstallationRecord(
+                installation_id=iid,
+                tenant_id=tid,
+                account_login=str(account_login or (existing.account_login if existing else "")).strip(),
+                account_type=str(account_type or (existing.account_type if existing else "")).strip(),
+                status=preserved_status,
+                permissions=next_perms,
+                repositories=next_repos,
+                repo_ids=final_repo_ids,
+                created_at=existing.created_at if existing is not None else now,
+                updated_at=now,
+                revoked_at=preserved_revoked_at,
+            )
+            store.rset_json(_installation_key(iid), rec.model_dump())
 
-        # Detach any repos dropped from this installation during re-bind
-        dropped = old_repos - set(rec.repositories)
-        for r in dropped:
-            _mark_repo_orphaned(r, repo_id=old_repo_ids.get(r), only_if_installation=iid)
+            if old_tenant and old_tenant != tid:
+                _remove_tenant_installation_id(old_tenant, iid)
+            _add_tenant_installation_id(tid, iid)
 
-        _write_repo_mappings(rec, rec.repositories)
-        return rec
+            # Detach any repos dropped from this installation during re-bind
+            dropped = old_repos - set(rec.repositories)
+            for r in dropped:
+                _mark_repo_orphaned(r, repo_id=old_repo_ids.get(r), only_if_installation=iid)
+
+            if rec.status == "active":
+                _write_repo_mappings(rec, rec.repositories)
+            return rec
 
 
 def list_tenant_installations(tenant_id: str) -> list[InstallationRecord]:
@@ -826,6 +838,14 @@ def set_installation_status(
         rec = get_installation(iid)
         if rec is None:
             return None
+        # Deleted installations are terminal: a delayed unsuspend webhook must never reactivate them.
+        if rec.status == "deleted" and status != "deleted":
+            log.warning(
+                "tenancy: refusing to transition deleted installation %d to %s",
+                iid,
+                status,
+            )
+            return rec
         # Never reactivate an installation whose tenant is revoked.
         if status == "active" and is_tenant_revoked(rec.tenant_id):
             log.warning(
@@ -917,16 +937,29 @@ def remove_installation_repos(
         to_remove.update(incoming_ids.keys())
         to_remove.discard("")
 
-        removed_ids: dict[str, int | None] = {}
+        removed_ids: dict[str, list[int]] = {}
         for r in to_remove:
-            removed_ids[r] = incoming_ids.get(r) or rec.repo_ids.pop(r, None)
+            stored_id = rec.repo_ids.pop(r, None)
+            ev_id = incoming_ids.get(r)
+            ids_for_repo: list[int] = []
+            if ev_id is not None:
+                ids_for_repo.append(ev_id)
+            if stored_id is not None and stored_id not in ids_for_repo:
+                ids_for_repo.append(stored_id)
+            removed_ids[r] = ids_for_repo
 
         rec.repositories = [r for r in rec.repositories if r not in to_remove]
         rec.updated_at = _now_iso()
         store.rset_json(_installation_key(iid), rec.model_dump())
 
         for r in to_remove:
-            _mark_repo_orphaned(r, repo_id=removed_ids.get(r), only_if_installation=iid)
+            ids_for_repo = removed_ids.get(r) or []
+            if not ids_for_repo:
+                _mark_repo_orphaned(r, repo_id=None, only_if_installation=iid)
+            else:
+                _mark_repo_orphaned(r, repo_id=ids_for_repo[0], only_if_installation=iid)
+                for extra_id in ids_for_repo[1:]:
+                    _mark_repo_orphaned("", repo_id=extra_id, only_if_installation=iid)
         return rec
 
 
@@ -1089,7 +1122,6 @@ def migrate_legacy_to_tenant(tenant_id: str) -> dict[str, Any]:
     migrated_installations: set[int] = set()
     migrated_repos: set[str] = set()
     for inst in list_tenant_installations(DEFAULT_TENANT):
-        prev_status = inst.status
         rec = bind_installation(
             inst.installation_id,
             tid,
@@ -1099,8 +1131,6 @@ def migrate_legacy_to_tenant(tenant_id: str) -> dict[str, Any]:
             repos=list(inst.repositories),
             repo_ids=dict(inst.repo_ids),
         )
-        if prev_status != "active":
-            set_installation_status(inst.installation_id, prev_status)
         migrated_installations.add(rec.installation_id)
         migrated_repos.update(rec.repositories)
 

@@ -61,6 +61,7 @@ class EventContext:
     delivery: str = ""
     repo: str = ""
     sender_is_bot: bool = False
+    auth_source: str = ""
     result: dict[str, Any] = field(default_factory=dict)
 
 
@@ -317,6 +318,7 @@ async def route(
         delivery=delivery,
         repo=repo if dm.valid_repo(repo) else "",
         sender_is_bot=_str(payload, "sender", "type") == "Bot",
+        auth_source=auth_source,
     )
     base = {"event": event, "action": action}
     if ctx.repo and auth_source in ("app", "unsigned") and event != "repository":
@@ -684,9 +686,66 @@ def _old_repo_from_repository_event(payload: dict[str, Any], action: str, new_re
     return ""
 
 
+def _replace_agent_repo_target(old_repo: str, new_repo: str, *, owner_tenant_id: str | None = None) -> dict[str, Any]:
+    """Replace an explicit repo target on a verified same-installation rename for the owning tenant's agents,
+    while removing the old name from any other tenant's agents."""
+    old_low = old_repo.strip().lower()
+    new_clean = new_repo.strip()
+    new_low = new_clean.lower()
+    if not old_low or not new_clean or old_low == new_low:
+        return {}
+    scoped_owner = tenancy.sanitize_tenant_id(owner_tenant_id) if owner_tenant_id else ""
+    replaced_agents = 0
+    removed_agents = 0
+    with store.key_lock("agent-auto-config"):
+        keys = sorted(store.rkeys("agent:*"))
+        recs = store.rget_json_many(keys) if keys else []
+        for k, ag in zip(keys, recs):
+            if not isinstance(ag, dict):
+                continue
+            targets = ag.get("target_repos")
+            if not isinstance(targets, list) or not targets:
+                continue
+            if not any(isinstance(r, str) and r.strip().lower() == old_low for r in targets):
+                continue
+            ag_tid = tenancy.sanitize_tenant_id(str(ag.get("tenant_id") or "default"))
+            keep_new = (not scoped_owner) or (ag_tid == scoped_owner)
+            new_targets: list[str] = []
+            seen: set[str] = set()
+            for r in targets:
+                if not isinstance(r, str):
+                    continue
+                rl = r.strip().lower()
+                if rl == old_low:
+                    if keep_new and new_low not in seen:
+                        new_targets.append(new_clean)
+                        seen.add(new_low)
+                elif rl and rl not in seen:
+                    new_targets.append(r)
+                    seen.add(rl)
+            ag["target_repos"] = new_targets
+            store.rset_json(k, ag)
+            if keep_new:
+                replaced_agents += 1
+            else:
+                removed_agents += 1
+    return {
+        "renamed_from": old_repo,
+        "renamed_to": new_clean,
+        "replaced_agents": replaced_agents,
+        "removed_agents": removed_agents,
+    }
+
+
+_REPO_OWNERSHIP_ACTIONS = frozenset({"renamed", "transferred", "deleted"})
+
+
 @on("repository")
 async def _repository(ctx: EventContext) -> dict[str, Any]:
     """Handle repository lifecycle webhooks (rename, transfer, delete, archive, visibility)."""
+    if ctx.action in _REPO_OWNERSHIP_ACTIONS and ctx.auth_source == "repo":
+        log.warning("events: rejecting repository/%s authenticated only with repo secret", ctx.action)
+        return {"skipped": "app-auth-required", "action": ctx.action}
     repo_obj = ctx.payload.get("repository") if isinstance(ctx.payload.get("repository"), dict) else {}
     repo_name = _str(repo_obj, "full_name")
     repo_name = repo_name if dm.valid_repo(repo_name) else ""
@@ -718,11 +777,29 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
             await asyncio.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
         elif repo_name:
             await asyncio.to_thread(github_app.forget_installation, repo_name)
-        sync_out = (
-            await asyncio.to_thread(sync_installed_repos_to_agents, [], [old_repo])
-            if old_repo and old_repo.lower() != repo_name.lower()
-            else {}
+        same_inst_rebind = bool(
+            transfer.get("rebound")
+            and repo_name
+            and transfer.get("new_installation_id") is not None
+            and transfer.get("old_installation_id") == transfer.get("new_installation_id")
+            and transfer.get("new_tenant_id")
+            and (
+                not transfer.get("old_tenant_id")
+                or transfer.get("old_tenant_id") == transfer.get("new_tenant_id")
+            )
         )
+        if old_repo and old_repo.lower() != repo_name.lower():
+            if same_inst_rebind:
+                sync_out = await asyncio.to_thread(
+                    _replace_agent_repo_target,
+                    old_repo,
+                    repo_name,
+                    owner_tenant_id=str(transfer.get("new_tenant_id") or ""),
+                )
+            else:
+                sync_out = await asyncio.to_thread(sync_installed_repos_to_agents, [], [old_repo])
+        else:
+            sync_out = {}
         out: dict[str, Any] = {"old_repo": old_repo, "new_repo": repo_name, "transfer": transfer}
         if sync_out:
             out["auto_configured"] = sync_out

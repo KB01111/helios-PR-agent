@@ -23,10 +23,10 @@ from typing import Any, Callable, Iterable
 from pydantic import BaseModel, Field
 
 try:
-    from .budgets import BudgetLedger, UsageEvent
+    from .budgets import BudgetLedger, UsageEvent, budget_for
     from .repair import LoopAction, LoopDecision, RepairLoop, RepairOutcome
 except ImportError:  # pragma: no cover - standalone import fallback
-    from workflow.budgets import BudgetLedger, UsageEvent  # type: ignore[no-redef]
+    from workflow.budgets import BudgetLedger, UsageEvent, budget_for  # type: ignore[no-redef]
     from workflow.repair import (  # type: ignore[no-redef]
         LoopAction,
         LoopDecision,
@@ -132,11 +132,11 @@ _GO_FAIL_RE = re.compile(r"^\s*---\s+FAIL:\s+(\S+)", re.MULTILINE)
 _RUST_FAIL_RE = re.compile(r"^\s*test\s+(\S+)\s+\.\.\.\s+FAILED\b", re.MULTILINE)
 
 _TS_DIAG_RE = re.compile(
-    r"^\s*([^\s:(]+\.[jt]sx?)(?:\(\d+,\d+\)|:\d+:\d+)\s*[-:]?\s*error\s+TS\d+:\s*.+$",
+    r"^\s*((?:[A-Za-z]:)?[^\s:(]+\.[jt]sx?)(?:\(\d+,\d+\)|:\d+:\d+)\s*[-:]?\s*error\s+TS\d+:\s*.+$",
     re.MULTILINE,
 )
 _MYPY_DIAG_RE = re.compile(
-    r"^\s*([^\s:]+\.py):\d+(?::\d+)?:\s*error:\s*.+$",
+    r"^\s*((?:[A-Za-z]:)?[^\s:]+\.py):\d+(?::\d+)?:\s*error:\s*.+$",
     re.MULTILINE,
 )
 _RUST_DIAG_RE = re.compile(r"^\s*error(?:\[E\d+\])?:\s*.+$", re.MULTILINE)
@@ -169,6 +169,9 @@ def _dedupe(items: Iterable[str]) -> list[str]:
 
 def _norm_path(path: str) -> str:
     p = str(path or "").strip().replace("\\", "/")
+    # Strip Windows drive prefix (e.g. C:/work/repo/repo/src/x.py) before matching workspace roots
+    if len(p) >= 2 and p[0].isalpha() and p[1] == ":":
+        p = p[2:]
     while p.startswith("./"):
         p = p[2:]
     if p.startswith(("a/", "b/")):
@@ -353,8 +356,14 @@ def _normalize_signature_parts(
     if test_failures:
         payload_items.extend(sorted(test_failures[:5]))
     elif build_diagnostics:
-        # Strip volatile line numbers/timestamps for stable signature matching
-        cleaned = [re.sub(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*", "", d) for d in build_diagnostics[:5]]
+        # Strip volatile timestamps and line/column positions while preserving file, error code, and message
+        cleaned = []
+        for d in build_diagnostics[:5]:
+            s = re.sub(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*", "", d)
+            s = re.sub(r"\(\d+,\d+\)", "", s)
+            s = re.sub(r"(\.[A-Za-z0-9]{1,5}):\d+(?::\d+)?(?=:|\s|$)", r"\1", s)
+            s = re.sub(r"\bline\s+\d+\b", "line", s, flags=re.IGNORECASE)
+            cleaned.append(re.sub(r"\s+", " ", s).strip())
         payload_items.extend(sorted(cleaned))
     elif error_lines:
         payload_items.extend(sorted(error_lines[:3]))
@@ -503,10 +512,12 @@ def classify_ci_failure(
             recommended_action="escalate_human",
         )
 
+    has_parsed_paths = bool(parsed.file_paths)
+
     # 4. Dependency / package / lockfile error
     if _DEPENDENCY_RE.search(combined_text):
         dep_touched = any(_DEPENDENCY_MANIFEST_RE.search(f) for f in changed_set)
-        attributable = dep_touched or overlap or has_green_baseline or bool(changed_set)
+        attributable = dep_touched or overlap or has_green_baseline or (not has_parsed_paths and bool(changed_set))
         return _build(
             CIFailureClass.DEPENDENCY_ERROR,
             attributable=attributable,
@@ -518,7 +529,7 @@ def classify_ci_failure(
 
     # 5. Type error (TypeScript / mypy / pyright / static typing)
     if _TYPE_ERROR_RE.search(combined_text) and not test_failures:
-        attributable = overlap or has_green_baseline or bool(changed_set)
+        attributable = overlap or has_green_baseline or (not has_parsed_paths and bool(changed_set))
         return _build(
             CIFailureClass.TYPE_ERROR,
             attributable=attributable,
@@ -530,7 +541,7 @@ def classify_ci_failure(
 
     # 6. Build / compilation / syntax error
     if _BUILD_ERROR_RE.search(combined_text) and not test_failures:
-        attributable = overlap or has_green_baseline or bool(changed_set)
+        attributable = overlap or has_green_baseline or (not has_parsed_paths and bool(changed_set))
         return _build(
             CIFailureClass.BUILD_ERROR,
             attributable=attributable,
@@ -545,7 +556,7 @@ def classify_ci_failure(
         re.search(r"\b(?:AssertionError|pytest|vitest|jest|failed \d+ test)\b", combined_text, re.IGNORECASE)
     )
     if has_test_signal:
-        attributable = overlap or has_green_baseline or bool(changed_set)
+        attributable = overlap or has_green_baseline or (not has_parsed_paths and bool(changed_set))
         only_tests_changed = bool(changed_set) and all(_is_test_path(f) for f in changed_set)
         test_hint = bool(_TEST_REGRESSION_HINT_RE.search(combined_text))
         if only_tests_changed or test_hint:
@@ -647,35 +658,63 @@ _SECURITY_SCANNER_RE = re.compile(
 
 
 def _parse_diff_files(diff_text: str) -> list[dict[str, Any]]:
-    """Split a unified diff into per-file sections with added/removed lines."""
+    """Split a unified diff into per-file sections with added/removed lines and rename paths."""
     files: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
 
-    def _ensure_current(path: str = "") -> dict[str, Any]:
+    def _ensure_current(path: str = "", old_path: str = "") -> dict[str, Any]:
         nonlocal current
         if current is None:
-            current = {"path": _norm_path(path), "deleted": False, "added": [], "removed": []}
+            current = {
+                "path": _norm_path(path),
+                "old_path": _norm_path(old_path),
+                "deleted": False,
+                "renamed": False,
+                "added": [],
+                "removed": [],
+            }
             files.append(current)
-        elif path and not current["path"]:
-            current["path"] = _norm_path(path)
+        else:
+            if path and not current["path"]:
+                current["path"] = _norm_path(path)
+            if old_path and not current["old_path"]:
+                current["old_path"] = _norm_path(old_path)
         return current
 
     for line in str(diff_text or "").splitlines():
         if line.startswith("diff --git "):
             parts = line.split()
-            path = _norm_path(parts[3]) if len(parts) >= 4 else ""
-            current = {"path": path, "deleted": False, "added": [], "removed": []}
+            old_p = _norm_path(parts[2]) if len(parts) >= 3 else ""
+            new_p = _norm_path(parts[3]) if len(parts) >= 4 else ""
+            current = {
+                "path": new_p,
+                "old_path": old_p,
+                "deleted": False,
+                "renamed": bool(old_p and new_p and old_p != new_p),
+                "added": [],
+                "removed": [],
+            }
             files.append(current)
+            continue
+        if line.startswith("rename from "):
+            cur = _ensure_current(old_path=line[len("rename from "):].strip())
+            cur["old_path"] = _norm_path(line[len("rename from "):].strip())
+            cur["renamed"] = True
+            continue
+        if line.startswith("rename to "):
+            cur = _ensure_current(path=line[len("rename to "):].strip())
+            cur["path"] = _norm_path(line[len("rename to "):].strip())
+            cur["renamed"] = True
             continue
         if line.startswith("deleted file mode"):
             _ensure_current()["deleted"] = True
             continue
         if line.startswith("--- "):
             src = line[4:].strip()
-            if current is None:
-                _ensure_current("" if src == "/dev/null" else src)
-            elif not current["path"] and src != "/dev/null":
-                current["path"] = _norm_path(src)
+            src_norm = "" if src == "/dev/null" else _norm_path(src)
+            cur = _ensure_current(src_norm, src_norm)
+            if src_norm:
+                cur["old_path"] = src_norm
             continue
         if line.startswith("+++ "):
             dst = line[4:].strip()
@@ -724,20 +763,29 @@ def validate_repair_patch(
         return False, ["empty_patch: diff text is empty"]
 
     sections = _parse_diff_files(diff_text)
+    has_structural_change = any(
+        bool(s["added"] or s["removed"] or s["deleted"] or s.get("renamed")) for s in sections
+    )
+    if not sections or not has_structural_change:
+        return False, ["empty_patch: diff text contains no valid file changes"]
     for sec in sections:
         path = sec["path"]
+        old_path = sec.get("old_path") or ""
         added: list[str] = sec["added"]
         removed: list[str] = sec["removed"]
-        label = path or "<patch>"
+        label = path or old_path or "<patch>"
 
-        # 4. Protected workflows / secrets / deployment / infrastructure paths
-        if not allow_workflow_edits and path:
-            if any(pat.search(path) for pat in _PROTECTED_PATH_PATTERNS):
-                violations.append(f"protected_config_edit: modifying '{path}' requires explicit authorization")
+        # 4. Protected workflows / secrets / deployment / infrastructure paths (check both source & destination)
+        if not allow_workflow_edits:
+            for candidate_path in dict.fromkeys(p for p in (path, old_path) if p):
+                if any(pat.search(candidate_path) for pat in _PROTECTED_PATH_PATTERNS):
+                    violations.append(
+                        f"protected_config_edit: modifying '{candidate_path}' requires explicit authorization"
+                    )
 
-        # 1a. Deleted test file
-        if sec["deleted"] and path and _is_test_path(path):
-            violations.append(f"test_deletion: deleting test file '{path}' is forbidden")
+        # 1a. Deleted test file (check both path and old_path for deletions/renames)
+        if sec["deleted"] and any(_is_test_path(p) for p in (path, old_path) if p):
+            violations.append(f"test_deletion: deleting test file '{label}' is forbidden")
 
         # 1b. Added test-skip markers
         for line in added:
@@ -870,7 +918,20 @@ class CIRepairAgent:
                 budget_summary=self._budget_snapshot(workflow_id, budget_mode, risk_band),
             )
 
-        loop = RepairLoop(max_iterations=self.max_iterations)
+        # Resolve effective call/token/task limits once so reservation and reporting agree.
+        mode_budget = budget_for(budget_mode, risk_band)
+        eff_max_calls = self.max_llm_calls
+        eff_max_tokens = self.max_tokens
+        if self.budget_ledger is not None and workflow_id:
+            init_summary = self._budget_snapshot(workflow_id, budget_mode, risk_band)
+            if isinstance(init_summary, dict):
+                if eff_max_calls is None and init_summary.get("max_calls") is not None:
+                    eff_max_calls = int(init_summary["max_calls"])
+                if eff_max_tokens is None and init_summary.get("max_tokens") is not None:
+                    eff_max_tokens = int(init_summary["max_tokens"])
+
+        effective_max_iterations = min(self.max_iterations, max(1, int(mode_budget.max_agent_tasks)))
+        loop = RepairLoop(max_iterations=effective_max_iterations)
         loop.start(current_head)
 
         proposals: list[RepairProposal] = []
@@ -878,7 +939,7 @@ class CIRepairAgent:
         all_violations: list[str] = []
         latest_patch: str | None = None
 
-        for iteration in range(1, self.max_iterations + 1):
+        for iteration in range(1, effective_max_iterations + 1):
             # 1. Detect unexpected head movement before generating edits.
             if get_current_head is not None:
                 live_head = str(await _maybe_await(get_current_head()) or "")
@@ -906,15 +967,24 @@ class CIRepairAgent:
                         budget_summary=self._budget_snapshot(workflow_id, budget_mode, risk_band),
                     )
 
-            # 2. Reserve budget before invoking the coding agent.
+            # 2. Reserve budget before invoking the coding agent (held until usage is recorded).
             reservation_id: str | None = None
             if self.budget_ledger is not None and workflow_id:
-                ok, reservation_id = self.budget_ledger.reserve(
-                    workflow_id,
-                    estimated_calls=1,
-                    max_calls=self.max_llm_calls,
-                    max_tokens=self.max_tokens,
+                snap_now = self.budget_ledger.snapshot("workflow", workflow_id)
+                if snap_now.agent_tasks >= int(mode_budget.max_agent_tasks):
+                    ok = False
+                else:
+                    est_tokens = max(
+                    1,
+                    (len(ctx.logs_excerpt or "") + len(diagnosis.root_cause_summary or "")) // 4,
                 )
+                    ok, reservation_id = self.budget_ledger.reserve(
+                        workflow_id,
+                        estimated_calls=1,
+                        estimated_tokens=est_tokens,
+                        max_calls=eff_max_calls,
+                        max_tokens=eff_max_tokens,
+                    )
                 if not ok:
                     decision = loop.record(
                         RepairOutcome(
@@ -939,13 +1009,8 @@ class CIRepairAgent:
                         budget_summary=self._budget_snapshot(workflow_id, budget_mode, risk_band),
                     )
 
-            # 3. Invoke coding agent.
-            try:
-                raw_edit = await _maybe_await(coding_agent(diagnosis, iteration, list(proposals)))
-            finally:
-                if self.budget_ledger is not None and workflow_id and reservation_id:
-                    self.budget_ledger.release_reservation(workflow_id, reservation_id)
-
+            # 3. Invoke coding agent and record usage BEFORE releasing reservation so no concurrent
+            #    repair can slip into an unreserved gap.
             diff_text = ""
             summary = ""
             files_changed: list[str] = []
@@ -953,32 +1018,36 @@ class CIRepairAgent:
             agent_budget_exhausted = False
             usage_meta: dict[str, Any] | None = None
             cost_usd: float | None = None
+            try:
+                raw_edit = await _maybe_await(coding_agent(diagnosis, iteration, list(proposals)))
+                if isinstance(raw_edit, str):
+                    diff_text = raw_edit
+                elif isinstance(raw_edit, dict):
+                    diff_text = str(raw_edit.get("diff") or raw_edit.get("diff_text") or "")
+                    summary = str(raw_edit.get("summary") or "")
+                    files_changed = [str(f) for f in (raw_edit.get("files_changed") or [])]
+                    human_required = bool(raw_edit.get("human_required"))
+                    agent_budget_exhausted = bool(raw_edit.get("budget_exhausted"))
+                    usage_meta = raw_edit.get("usage") if isinstance(raw_edit.get("usage"), dict) else None
+                    raw_cost = raw_edit.get("cost_usd")
+                    cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
 
-            if isinstance(raw_edit, str):
-                diff_text = raw_edit
-            elif isinstance(raw_edit, dict):
-                diff_text = str(raw_edit.get("diff") or raw_edit.get("diff_text") or "")
-                summary = str(raw_edit.get("summary") or "")
-                files_changed = [str(f) for f in (raw_edit.get("files_changed") or [])]
-                human_required = bool(raw_edit.get("human_required"))
-                agent_budget_exhausted = bool(raw_edit.get("budget_exhausted"))
-                usage_meta = raw_edit.get("usage") if isinstance(raw_edit.get("usage"), dict) else None
-                raw_cost = raw_edit.get("cost_usd")
-                cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
-
-            if self.budget_ledger is not None and workflow_id:
-                self.budget_ledger.record(
-                    UsageEvent(
-                        workflow_id=workflow_id,
-                        specialist="coding_agent",
-                        llm_calls=1,
-                        input_tokens=int((usage_meta or {}).get("prompt_tokens") or 0),
-                        output_tokens=int((usage_meta or {}).get("completion_tokens") or 0),
-                        cost_usd=cost_usd,
-                        agent_tasks=1,
-                        diff_chars=len(diff_text),
+                if self.budget_ledger is not None and workflow_id:
+                    self.budget_ledger.record(
+                        UsageEvent(
+                            workflow_id=workflow_id,
+                            specialist="coding_agent",
+                            llm_calls=1,
+                            input_tokens=int((usage_meta or {}).get("prompt_tokens") or 0),
+                            output_tokens=int((usage_meta or {}).get("completion_tokens") or 0),
+                            cost_usd=cost_usd,
+                            agent_tasks=1,
+                            diff_chars=len(diff_text),
+                        )
                     )
-                )
+            finally:
+                if self.budget_ledger is not None and workflow_id and reservation_id:
+                    self.budget_ledger.release_reservation(workflow_id, reservation_id)
 
             if human_required:
                 decision = loop.record(
@@ -1111,7 +1180,7 @@ class CIRepairAgent:
                 progress = True
                 remaining_open = 0
             else:
-                verified = bool(reg_passed and (indep_verdict is not False))
+                verified = bool(reg_passed and (indep_verdict is True))
                 progress = bool(reg_progress or (indep_verdict is False and reg_passed))
 
             failure_sig = indep_sig if indep_verdict is False else reg_sig
@@ -1198,14 +1267,32 @@ class CIRepairAgent:
                     if push_fn is not None:
                         push_out = await _maybe_await(push_fn(diff_text, current_head, iteration))
                         if isinstance(push_out, dict):
-                            pushed = bool(push_out.get("pushed", True))
-                            if push_out.get("head_sha"):
+                            pushed = push_out.get("pushed") is True
+                            if pushed and push_out.get("head_sha"):
                                 final_head = str(push_out["head_sha"])
                         elif isinstance(push_out, str) and push_out.strip():
                             pushed = True
                             final_head = push_out.strip()
+                        elif isinstance(push_out, bool):
+                            pushed = push_out
                         else:
-                            pushed = bool(push_out)
+                            pushed = False
+                        if not pushed:
+                            proposal.pushed = False
+                            proposal.new_head_sha = None
+                            return CIRepairResult(
+                                status="STOPPED",
+                                reason="push_failed",
+                                diagnosis=diagnosis,
+                                iterations=iteration,
+                                proposals=proposals,
+                                proposed_patch=latest_patch,
+                                pushed=False,
+                                final_head_sha=current_head,
+                                decisions=decisions,
+                                guardrail_violations=all_violations,
+                                budget_summary=self._budget_snapshot(workflow_id, budget_mode, risk_band),
+                            )
                     proposal.pushed = pushed
                     proposal.new_head_sha = final_head if pushed else None
                     return CIRepairResult(

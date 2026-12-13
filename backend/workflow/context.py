@@ -103,7 +103,11 @@ class IndexCoverage(BaseModel):
 
 
 def _canonical_hash(data: dict) -> str:
-    payload = {k: v for k, v in data.items() if k not in ("context_hash", "created_at")}
+    payload = {
+        k: v
+        for k, v in data.items()
+        if k not in ("context_hash", "created_at") and not (k == "coverage" and v is None)
+    }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -171,7 +175,7 @@ def build_manifest(**kw: Any) -> ContextManifest:
         gaps = [str(g) for g in params["coverage_gaps"]]
         params["coverage"] = IndexCoverage(
             complete=False,
-            indexed_files=len(params.get("changed_files") or []),
+            indexed_files=0,
             total_files=None,
             truncated=False,
             omitted=gaps,

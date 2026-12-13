@@ -95,6 +95,12 @@ ROLE_FOCUS: dict[str, str] = {
         "cross-service assumptions, and duplicated sources of truth. Point at the caller or "
         "contract that breaks, not at style."
     ),
+    "dependency_agent": (
+        "Dependency focus: newly added, removed, or upgraded packages, lockfile drift, "
+        "unpinned GitHub Actions or third-party dependencies, breaking major upgrades, "
+        "supply-chain/typosquatting risks, and license or advisory regressions. Name the "
+        "exact package, manifest, and risk introduced."
+    ),
 }
 
 # Role priority when several apply to one diff (security first: a missed
@@ -104,6 +110,7 @@ ROLE_FOCUS_ORDER: tuple[str, ...] = (
     "performance_reviewer",
     "test_and_regression_agent",
     "architecture_reviewer",
+    "dependency_agent",
 )
 
 
@@ -566,6 +573,8 @@ async def _call_primary_route(
             raise LLMCallError(
                 f"LLM call failed HTTP {resp.status_code}" + (f" ({snippet})" if snippet else "")
             )
+        if not (content and content.strip()):
+            raise LLMCallError("LLM call returned empty response (HTTP 200)")
         return content
     finally:
         if own and hasattr(http_client, "aclose"):

@@ -159,13 +159,19 @@ def _keyword_score(text: str, query_tokens: set[str], profile: str) -> float:
     return float(overlap) * 0.4 + float(profile_hits) * 0.6
 
 
-def _extract_symbol_excerpt(file_text: str, line: int, window: int = 8) -> str:
-    lines = file_text.splitlines()
-    if not lines:
+def _extract_symbol_excerpt(
+    file_text: str,
+    line: int,
+    window: int = 8,
+    *,
+    lines: list[str] | None = None,
+) -> str:
+    split_lines = lines if lines is not None else file_text.splitlines()
+    if not split_lines:
         return ""
     start = max(0, line - 1)
-    end = min(len(lines), start + window)
-    return "\n".join(lines[start:end])
+    end = min(len(split_lines), start + window)
+    return "\n".join(split_lines[start:end])
 
 
 def _normalize_named_items(
@@ -311,9 +317,10 @@ class ContextRetriever:
         prof = str(profile or "default").strip().lower()
         cache_key = bundle_cache_key(manifest.context_hash, prof, budget)
 
+        has_fresh_artifacts = bool(diffs or file_texts or code_graph is not None)
         if not force_refresh:
             cached = self._load_cached(cache_key)
-            if cached is not None:
+            if cached is not None and (cached.coverage_complete or not has_fresh_artifacts):
                 return cached
 
         self.build_count += 1
@@ -405,9 +412,12 @@ class ContextRetriever:
                 entry = cg.get_entry(p)
                 if entry is None:
                     continue
+                file_lines = texts.get(p, "").splitlines()
                 for sym in entry.symbols:
                     changed_symbol_names.append(sym.name)
-                    excerpt = _extract_symbol_excerpt(texts.get(p, ""), sym.line, window=10)
+                    excerpt = _extract_symbol_excerpt(
+                        "", sym.line, window=10, lines=file_lines
+                    )
                     body = excerpt or f"{sym.kind} {sym.name} (line {sym.line})"
                     add_candidate(
                         ContextTier.SURROUNDING_SYMBOLS,
@@ -589,6 +599,9 @@ class ContextRetriever:
                 missing_evidence.append(
                     f"code_graph_incomplete:unknown_files={cg_cov['unknown_files']}"
                 )
+            for p in changed_paths:
+                if cg.get_entry(p) is None:
+                    missing_evidence.append(f"code_graph_missing_changed_path:{p}")
         elif changed_paths:
             missing_evidence.append("no_code_graph_indexed")
 

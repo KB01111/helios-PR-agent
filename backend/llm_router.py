@@ -81,7 +81,7 @@ UNTRUSTED_INPUT_POLICY = (
 )
 
 _LABEL_RE = re.compile(r"[^a-z0-9-]+")
-_FENCE_RE = re.compile(r"</?\s*untrusted-[^>]*>", re.IGNORECASE)
+_FENCE_RE = re.compile(r"</?\s*untrusted-(?:[^<>]*>)?", re.IGNORECASE)
 
 
 def untrusted_block(label: str, text: str) -> str:
@@ -284,12 +284,14 @@ class CircuitBreaker:
                 "cooldown_until": None,
                 "last_failure_at": None,
                 "last_error": None,
+                "probe_in_flight": False,
             },
         )
 
     def _refresh(self, entry: dict[str, Any], now: float) -> None:
         if entry["state"] == "open" and entry["cooldown_until"] is not None and now >= entry["cooldown_until"]:
             entry["state"] = "half_open"
+            entry["probe_in_flight"] = False
 
     def is_open(self, provider: str, model: str, *, now: float | None = None) -> bool:
         t = self._clock() if now is None else now
@@ -299,7 +301,41 @@ class CircuitBreaker:
             if entry is None:
                 return False
             self._refresh(entry, t)
-            return entry["state"] == "open"
+            if entry["state"] == "open":
+                return True
+            if entry["state"] == "half_open" and entry.get("probe_in_flight"):
+                return True
+            return False
+
+    def try_acquire(self, provider: str, model: str, *, now: float | None = None) -> tuple[bool, bool]:
+        """Atomically check route availability and claim the single half-open probe slot.
+
+        Returns ``(allowed, claimed_probe)``. While one caller holds the half-open
+        probe, concurrent callers see the route as unavailable until the probe finishes.
+        """
+        t = self._clock() if now is None else now
+        key = self.route_key(provider, model)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return True, False
+            self._refresh(entry, t)
+            if entry["state"] == "open":
+                return False, False
+            if entry["state"] == "half_open":
+                if entry.get("probe_in_flight"):
+                    return False, False
+                entry["probe_in_flight"] = True
+                return True, True
+            return True, False
+
+    def release_probe(self, provider: str, model: str) -> None:
+        """Release an unclaimed/unsettled half-open probe (e.g., missing key or cancellation)."""
+        key = self.route_key(provider, model)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry["state"] == "half_open":
+                entry["probe_in_flight"] = False
 
     def opened_at(self, provider: str, model: str) -> float | None:
         key = self.route_key(provider, model)
@@ -307,13 +343,21 @@ class CircuitBreaker:
             entry = self._entries.get(key)
             return None if entry is None else entry.get("opened_at")
 
-    def allow_probe(self, provider: str, model: str) -> None:
-        """Transition an open route to ``half_open`` for a graceful-degradation probe."""
+    def allow_probe(self, provider: str, model: str) -> bool:
+        """Transition an open route to ``half_open`` and claim its single probe slot."""
         key = self.route_key(provider, model)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and entry["state"] == "open":
+            if entry is None:
+                return True
+            if entry["state"] == "open":
                 entry["state"] = "half_open"
+                entry["probe_in_flight"] = True
+                return True
+            if entry["state"] == "half_open" and not entry.get("probe_in_flight"):
+                entry["probe_in_flight"] = True
+                return True
+            return False
 
     def record_success(self, provider: str, model: str) -> None:
         key = self.route_key(provider, model)
@@ -324,6 +368,7 @@ class CircuitBreaker:
             entry["opened_at"] = None
             entry["cooldown_until"] = None
             entry["last_error"] = None
+            entry["probe_in_flight"] = False
 
     def record_failure(
         self,
@@ -346,6 +391,7 @@ class CircuitBreaker:
                 entry["state"] = "open"
                 entry["opened_at"] = t
                 entry["cooldown_until"] = t + cooldown
+            entry["probe_in_flight"] = False
             return dict(entry)
 
     def snapshot(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:
@@ -574,6 +620,7 @@ async def chat_completion(
 
     open_flags = [cb.is_open(r.provider, r.model) for r in chain]
     probe_idx: int | None = None
+    forced_probe_claimed = False
     if chain and all(open_flags):
         # Graceful degradation: every route is open, so half-open probe the oldest-opened route.
         probe_idx = min(
@@ -585,30 +632,47 @@ async def chat_completion(
                 i,
             ),
         )
-        cb.allow_probe(chain[probe_idx].provider, chain[probe_idx].model)
+        forced_probe_claimed = cb.allow_probe(chain[probe_idx].provider, chain[probe_idx].model)
 
     client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=timeout_s + 5)
-    async with client_cm as http:
-        for idx, route in enumerate(chain):
-            if open_flags[idx] and idx != probe_idx:
-                attempts.append({"route": route.label, "outcome": "circuit_open"})
-                continue
-            got = await _try_route(
-                http, route, safe_messages, repo=repo, pr_number=pr_number,
-                json_mode=json_mode, deadline_s=timeout_s, attempts=attempts,
-                breaker=cb,
-            )
-            if got is not None:
-                if idx and logs is not None:
-                    logs.append(f"llm: primary route failed; answered by fallback route {route.label}.")
-                return LLMResult(
-                    content=got[0],
-                    provider=route.provider,
-                    model=got[1],
-                    attempts=attempts,
-                    usage=got[2],
-                    cost_usd=got[3],
-                )
+    try:
+        async with client_cm as http:
+            for idx, route in enumerate(chain):
+                claimed_probe = False
+                if idx == probe_idx:
+                    if not forced_probe_claimed:
+                        attempts.append({"route": route.label, "outcome": "circuit_open"})
+                        continue
+                    claimed_probe = True
+                    forced_probe_claimed = False
+                else:
+                    allowed, claimed_probe = cb.try_acquire(route.provider, route.model)
+                    if not allowed:
+                        attempts.append({"route": route.label, "outcome": "circuit_open"})
+                        continue
+                try:
+                    got = await _try_route(
+                        http, route, safe_messages, repo=repo, pr_number=pr_number,
+                        json_mode=json_mode, deadline_s=timeout_s, attempts=attempts,
+                        breaker=cb,
+                    )
+                finally:
+                    if claimed_probe:
+                        cb.release_probe(route.provider, route.model)
+                if got is not None:
+                    if idx and logs is not None:
+                        logs.append(f"llm: primary route failed; answered by fallback route {route.label}.")
+                    return LLMResult(
+                        content=got[0],
+                        provider=route.provider,
+                        model=got[1],
+                        attempts=attempts,
+                        usage=got[2],
+                        cost_usd=got[3],
+                    )
+    finally:
+        if forced_probe_claimed and probe_idx is not None:
+            cb.release_probe(chain[probe_idx].provider, chain[probe_idx].model)
     last_status = next((a.get("status_code") for a in reversed(attempts) if a.get("status_code")), None)
     summary = "; ".join(
         f"{a['route']}={a['outcome']}" + (f"({a['status_code']})" if a.get("status_code") else "")

@@ -37,7 +37,6 @@ try:  # cwd=backend / PYTHONPATH=backend
     from sandboxes.providers_review import (
         GITHUB_API,
         _find_previous_review_comment,
-        _head_moved,
         diff_budget,
         review_marker,
     )
@@ -49,7 +48,6 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         GITHUB_API,
         _find_previous_review_comment,
-        _head_moved,
         diff_budget,
         review_marker,
     )
@@ -1426,21 +1424,37 @@ async def _post_review_decision(
     agent_name: str,
     reason: str,
 ) -> bool:
-    """Post one body-only decision review per (head, event); never raises.
+    """Post a body-only decision review when the decision changes for ``head_sha``; never raises.
 
-    Kept separate from the inline COMMENT review so its delivery journal and
-    422 fallbacks stay unchanged. GitHub refuses APPROVE/REQUEST_CHANGES on a
-    PR authored by the same identity (HTTP 422); that is logged, not retried.
+    Tracks the last confirmed decision per ``(repo, pr_number, head_sha)`` so consecutive
+    repeats are suppressed while a genuine flip (e.g. ``REQUEST_CHANGES -> APPROVE ->
+    REQUEST_CHANGES``) is permitted. Uses a short-TTL in-flight lock so cleanup failures
+    never permanently block retries or fail an already delivered review.
     """
     if not github_token or not head_sha or event not in ("APPROVE", "REQUEST_CHANGES"):
         return False
-    claim_key = f"review-decision:{_norm_repo(repo)}#{int(pr_number)}@{head_sha}:{event}"
+    base_key = f"review-decision:{_norm_repo(repo)}#{int(pr_number)}@{head_sha}"
+    state_key = f"{base_key}:last"
+    inflight_key = f"{base_key}:inflight"
     try:
-        if not await store.arset(claim_key, "1", ex=dm.FINDING_TTL_S, nx=True):
+        last_state = await asyncio.to_thread(store.rget, state_key)
+        if last_state in (event, f"422:{event}"):
+            return False
+        if not await store.arset(inflight_key, event, ex=120, nx=True):
             return False
     except Exception as exc:
         log.warning("review.publisher: could not claim review decision (%s)", type(exc).__name__)
         return False
+
+    async def _release_inflight() -> None:
+        try:
+            await asyncio.to_thread(store.rdelete, inflight_key)
+        except Exception as cleanup_exc:
+            log.warning(
+                "review.publisher: failed to clear inflight decision lock (%s); will expire via TTL",
+                type(cleanup_exc).__name__,
+            )
+
     marker = f"<!-- pr-agent-decision:{head_sha}:{event} -->"
     verb = "Approved" if event == "APPROVE" else "Changes requested"
     payload = {
@@ -1460,12 +1474,21 @@ async def _post_review_decision(
         )
     except Exception as exc:
         log.warning("review.publisher: review decision post raised %s", type(exc).__name__)
-        await asyncio.to_thread(store.rdelete, claim_key)
+        await _release_inflight()
         return False
     if resp.status_code in (200, 201):
+        try:
+            await store.arset(state_key, event, ex=dm.FINDING_TTL_S)
+        except Exception as exc:
+            log.warning("review.publisher: could not persist decision state (%s)", type(exc).__name__)
+        await _release_inflight()
         return True
-    if resp.status_code != 422:  # 422 is permanent for this head; keep the claim.
-        await asyncio.to_thread(store.rdelete, claim_key)
+    if resp.status_code == 422:  # 422 is permanent for this head+event; remember without retrying.
+        try:
+            await store.arset(state_key, f"422:{event}", ex=dm.FINDING_TTL_S)
+        except Exception as exc:
+            log.warning("review.publisher: could not persist 422 decision state (%s)", type(exc).__name__)
+    await _release_inflight()
     log.info("review.publisher: %s review for %s#%s returned HTTP %s", event, repo, pr_number, resp.status_code)
     return False
 
@@ -1998,17 +2021,34 @@ async def run_structured_review(
         if external_requested:
             try:
                 ext_findings, ext_status = await asyncio.to_thread(
-                    run_external_scanners, parsed_diff, external_requested, logs=logs
+                    run_external_scanners,
+                    parsed_diff,
+                    external_requested,
+                    logs=logs,
+                    path_filter=lambda p: _file_allowed(p, path_filters),
                 )
             except Exception as exc:  # never let a scanner break the review
                 ext_findings, ext_status = [], {t: "failed" for t in external_requested}
                 logs.append(f"scanner: external scanners failed ({type(exc).__name__}).")
             merged_cfg["scanner_status"] = ext_status
-            seen_tool = {(f.file, f.start_line) for f in tool_findings}
+            _sev_rank = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
+            tool_idx_by_loc: dict[tuple[str, int], int] = {}
+            for idx, tf in enumerate(tool_findings):
+                loc = (tf.file, tf.start_line)
+                prev = tool_idx_by_loc.get(loc)
+                if prev is None or _sev_rank.get(str(tf.severity), 9) < _sev_rank.get(str(tool_findings[prev].severity), 9):
+                    tool_idx_by_loc[loc] = idx
             for ef in ext_findings:
-                if not _file_allowed(ef.file, path_filters) or (ef.file, ef.start_line) in seen_tool:
+                if not _file_allowed(ef.file, path_filters):
                     continue
-                seen_tool.add((ef.file, ef.start_line))
+                loc = (ef.file, ef.start_line)
+                existing_idx = tool_idx_by_loc.get(loc)
+                if existing_idx is not None:
+                    # Keep stronger scanner result at the same line (e.g., critical gitleaks over minor semgrep).
+                    if _sev_rank.get(str(ef.severity), 9) < _sev_rank.get(str(tool_findings[existing_idx].severity), 9):
+                        tool_findings[existing_idx] = ef
+                    continue
+                tool_idx_by_loc[loc] = len(tool_findings)
                 tool_findings.append(ef)
 
         pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])
@@ -2031,8 +2071,9 @@ async def run_structured_review(
         # and path-only; the repo's `max_passes` is the budget ceiling.
         # `focus` is always populated: it is guidance text for the single
         # general Pass B call and costs no extra LLM call.
+        included_paths = [p for p in parsed_diff.paths if _file_allowed(p, path_filters)]
         spec_plan = plan_for_diff(
-            paths=parsed_diff.paths, merged_config=merged_cfg, partial=partial
+            paths=included_paths, merged_config=merged_cfg, partial=partial
         )
         general_focus = list(spec_plan.get("focus") or [])
         specialist_roles = list(spec_plan.get("roles") or [])
@@ -2460,25 +2501,74 @@ async def run_structured_review(
                     base_ref=base_ref, base_sha=base_sha,
                 ):
                     final_sha = head_sha
+                    # Replace any ingress shadow manifest with a completed, head-bound evidence manifest.
+                    try:
+                        try:
+                            from workflow.context import Ledger, StoreAdapter, build_manifest
+                        except ImportError:  # pragma: no cover
+                            from backend.workflow.context import Ledger, StoreAdapter, build_manifest  # type: ignore[no-redef]
+                        completed_manifest = build_manifest(
+                            repo=repo,
+                            pr_number=int(pr_number),
+                            base_sha=base_sha or "",
+                            head_sha=head_sha,
+                            changed_files=[df.path for df in parsed_diff.files],
+                            coverage_gaps=["partial diff review"] if partial else [],
+                        )
+                        await asyncio.to_thread(Ledger(StoreAdapter(store)).persist_manifest, completed_manifest)
+                    except Exception as exc:
+                        log.debug("review.publisher: manifest persistence skipped (%s)", type(exc).__name__)
+                    # Best-effort reviewer reputation recording so /workflow/reputation reflects real runs.
+                    try:
+                        try:
+                            from workflow.reviewer_memory import record_outcome_to_store
+                        except ImportError:  # pragma: no cover
+                            from backend.workflow.reviewer_memory import record_outcome_to_store  # type: ignore[no-redef]
+                        try:
+                            import tenancy as _tenancy
+                            _tid = _tenancy.tenant_for_repo(repo)
+                        except Exception:
+                            _tid = None
+                        for _f in saved_new_updated:
+                            await asyncio.to_thread(
+                                record_outcome_to_store,
+                                outcome="unresolved",
+                                provider=str(_f.get("tool") or agent_name or "pr-agent"),
+                                repo=repo,
+                                category=str(_f.get("category") or "") or None,
+                                tenant_id=_tid,
+                                store_mod=store,
+                            )
+                    except Exception as exc:
+                        log.debug("review.publisher: reviewer reputation update skipped (%s)", type(exc).__name__)
                 else:
                     final_sha = get_last_reviewed_sha(repo, pr_number)
             decision = decide_review_event(
                 merged_cfg, all_open_preview, evaluated_pre_merge, partial=partial
             )
+            # Never auto-approve draft, closed, or merged PRs; re-verify head+base immediately before decision POST.
+            pr_is_draft = bool(pr_meta.get("draft"))
+            pr_state_low = str(pr_meta.get("state") or "open").strip().lower()
+            if decision == "APPROVE" and (pr_is_draft or pr_state_low != "open" or pr_meta.get("merged")):
+                decision = None
             if decision:
-                blocking_n = sum(
-                    1 for f in all_open_preview if str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
-                )
-                reason = (
-                    "no open critical/major findings and all blocking pre-merge checks passed."
-                    if decision == "APPROVE"
-                    else f"{blocking_n} open critical/major finding(s) or failing blocking checks."
-                )
-                if await _post_review_decision(
-                    gh, repo, pr_number, head_sha, github_token,
-                    event=decision, agent_name=agent_name, reason=reason,
-                ):
-                    logs.append(f"review_only: submitted {decision} review.")
+                head_ok = await _verify_pr_head(
+                    gh, repo, pr_number, head_sha, github_token, base_ref=base_ref, base_sha=base_sha
+                ) == "match"
+                if head_ok:
+                    blocking_n = sum(
+                        1 for f in all_open_preview if str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
+                    )
+                    reason = (
+                        "no open critical/major findings and all blocking pre-merge checks passed."
+                        if decision == "APPROVE"
+                        else f"{blocking_n} open critical/major finding(s) or failing blocking checks."
+                    )
+                    if await _post_review_decision(
+                        gh, repo, pr_number, head_sha, github_token,
+                        event=decision, agent_name=agent_name, reason=reason,
+                    ):
+                        logs.append(f"review_only: submitted {decision} review.")
         else:
             logs.append("review_only: both GitHub writes failed; keeping findings unpublished for retry.")
 

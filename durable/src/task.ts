@@ -46,7 +46,7 @@ export type WorkflowTickTaskState = {
 };
 
 export type WorkflowTickResult = {
-  readonly status: "done" | "failed" | "missing" | "superseded" | "cancelled" | "gave_up" | "aborted";
+  readonly status: "done" | "stopped" | "failed" | "missing" | "superseded" | "cancelled" | "gave_up" | "aborted";
 };
 
 /**
@@ -175,6 +175,8 @@ export function createWorkflowTickTask(backend: BackendClient, tuning: DispatchT
         switch (state) {
           case "done":
             return done({ status: "done" });
+          case "stopped":
+            return done({ status: "stopped" });
           case "failed":
             return done({ status: "failed" });
           case "missing":

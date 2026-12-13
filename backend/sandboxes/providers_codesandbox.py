@@ -154,6 +154,15 @@ class CodeSandboxProvider:
                     out = out.replace(secret, "[redacted]")
             return out[:limit] if limit is not None else out
 
+        def _scrub_obj(val: Any) -> Any:
+            if isinstance(val, str):
+                return _scrub(val, limit=None)
+            if isinstance(val, dict):
+                return {k: _scrub_obj(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_scrub_obj(v) for v in val]
+            return val
+
         repo = str(pr_context.get("repo", ""))
         sha = str(pr_context.get("sha", ""))
         backend = CodeSandboxCloudBackend(repo=repo, git_access_token=github_token)
@@ -180,7 +189,7 @@ class CodeSandboxProvider:
                 except (TypeError, ValueError):
                     timeout_s = 120.0
                 result = await backend.run_command(test_command, timeout_s=timeout_s)
-                execution = result.to_dict()
+                execution = _scrub_obj(result.to_dict())
                 # Capture output before destroy removes the local artifact dir.
                 stdout_ref = result.stdout_reference
                 if stdout_ref:

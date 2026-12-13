@@ -517,37 +517,58 @@ class DeadLetterQueue:
         return entries[: max(0, int(limit))]
 
     def replay_dead_letter(self, key: str) -> DeadLetterEntry | None:
-        """Mark a dead-letter entry for replay and reset its subtask in ``wfgraph:`` if present."""
+        """Mark a dead-letter entry for replay and reset its subtask or outbox entry if present."""
         with _optional_lock(self.backend, f"wflock:dlq:{key}"):
             entry = self.get(key)
             if entry is None:
                 return None
+
+            # Outbox dead letters reset their DurableOutbox row under its claim lock
+            # before marking the DLQ entry replayed so publish_pending selects it again.
+            if entry.subtask_id.startswith("outbox:"):
+                idem_key = entry.subtask_id[len("outbox:"):]
+                ob_key = outbox_key(idem_key)
+                with _optional_lock(self.backend, f"wflock:outbox:{idem_key}"):
+                    raw_ob = self.backend.get(ob_key)
+                    if raw_ob is not None:
+                        try:
+                            ob_entry = OutboxEntry.model_validate_json(raw_ob)
+                            ob_entry.status = OutboxStatus.PENDING
+                            ob_entry.attempts = 0
+                            ob_entry.claim_token = None
+                            ob_entry.claim_expires_at = None
+                            ob_entry.last_error = None
+                            if self.backend.set(ob_key, ob_entry.model_dump_json()) is False:
+                                return None
+                        except Exception:
+                            return None
+            else:
+                # If a persisted TaskGraph exists for this task, reset the dead-lettered
+                # node (and dependents cancelled solely because of it) back to PLANNED.
+                graph = TaskGraph.load(self.backend, entry.task_id)
+                if graph is not None and entry.subtask_id in graph:
+                    node = graph.nodes[entry.subtask_id]
+                    node.status = SubTaskStatus.PLANNED
+                    node.attempt_count = 0
+                    node.error = None
+                    node.started_at = None
+                    node.completed_at = None
+                    cancel_marker = f"dependency_failed:{entry.subtask_id}"
+                    for dep_id in graph.dependents_of(entry.subtask_id):
+                        dep_node = graph.nodes[dep_id]
+                        if (
+                            dep_node.status is SubTaskStatus.CANCELLED
+                            and dep_node.error == cancel_marker
+                        ):
+                            dep_node.status = SubTaskStatus.PLANNED
+                            dep_node.error = None
+                            dep_node.completed_at = None
+                    graph.save(self.backend)
+
             entry.replayed = True
             entry.replay_count += 1
             entry.replayed_at = _now_iso()
             self.backend.set(key, entry.model_dump_json())
-
-            # If a persisted TaskGraph exists for this task, reset the dead-lettered
-            # node (and dependents cancelled solely because of it) back to PLANNED.
-            graph = TaskGraph.load(self.backend, entry.task_id)
-            if graph is not None and entry.subtask_id in graph:
-                node = graph.nodes[entry.subtask_id]
-                node.status = SubTaskStatus.PLANNED
-                node.attempt_count = 0
-                node.error = None
-                node.started_at = None
-                node.completed_at = None
-                cancel_marker = f"dependency_failed:{entry.subtask_id}"
-                for dep_id in graph.dependents_of(entry.subtask_id):
-                    dep_node = graph.nodes[dep_id]
-                    if (
-                        dep_node.status is SubTaskStatus.CANCELLED
-                        and dep_node.error == cancel_marker
-                    ):
-                        dep_node.status = SubTaskStatus.PLANNED
-                        dep_node.error = None
-                        dep_node.completed_at = None
-                graph.save(self.backend)
             return entry
 
 
@@ -819,6 +840,8 @@ class DurableOutbox:
                 stale_reason = self._is_superseded_in_taskmaster(claimed_entry)
 
             if stale_reason is None and error_msg is None:
+                # At-least-once delivery across worker restarts: publishers must propagate
+                # ``claimed_entry.idempotency_key`` to the receiver for deduplication.
                 try:
                     await _invoke_maybe_async(publisher, claimed_entry)
                 except Exception as exc:
@@ -1080,22 +1103,23 @@ class WorkflowOrchestrator:
             return self._build_result(graph, rec, [], fenced=True, fence_reason=str(reason))
         lease_token = lease
 
-        skipped_from_checkpoint = self._merge_checkpoint(graph)
-        # We hold the exclusive fencing lease: any node persisted as RUNNING
-        # belonged to a crashed worker and is re-queued as PLANNED.
-        for node in graph.nodes.values():
-            if node.status is SubTaskStatus.RUNNING:
-                node.status = SubTaskStatus.PLANNED
-        graph.save(self.backend)
-
         sem = asyncio.Semaphore(self.max_concurrency)
         save_lock = asyncio.Lock()
         fenced = False
         fence_reason: str | None = None
+        skipped_from_checkpoint: list[str] = []
 
-        async def _checkpoint() -> None:
+        async def _checkpoint(*, require_lease: bool = True) -> None:
+            nonlocal fenced, fence_reason
             async with save_lock:
-                graph.save(self.backend)
+                if require_lease:
+                    cur = self.taskmaster.get_task(task_id)
+                    if cur is None or cur.lease_token != lease_token:
+                        fenced = True
+                        fence_reason = fence_reason or "lease_lost"
+                        return
+                if not graph.save(self.backend):
+                    raise RuntimeError(f"checkpoint write refused for task {task_id}")
 
         async def _run_node(node: SubTaskSpec) -> None:
             nonlocal fenced, fence_reason
@@ -1107,7 +1131,8 @@ class WorkflowOrchestrator:
                     node.status = SubTaskStatus.STALE
                     node.error = err
                     node.completed_at = _now_iso()
-                    await _checkpoint()
+                    if err != "lease_lost":
+                        await _checkpoint()
                     return
 
                 node.status = SubTaskStatus.RUNNING
@@ -1120,6 +1145,11 @@ class WorkflowOrchestrator:
                 except Exception as exc:
                     node.error = f"{type(exc).__name__}: {exc}"
                     async with save_lock:
+                        cur = self.taskmaster.get_task(task_id)
+                        if cur is None or cur.lease_token != lease_token:
+                            fenced = True
+                            fence_reason = fence_reason or "lease_lost"
+                            return
                         graph.mark_failed(node.subtask_id, error=node.error, dead_letter=True)
                         self.dlq.record_dead_letter(
                             task_id,
@@ -1127,7 +1157,8 @@ class WorkflowOrchestrator:
                             reason=node.error,
                             payload=node.model_dump(mode="json"),
                         )
-                        graph.save(self.backend)
+                        if not graph.save(self.backend):
+                            raise RuntimeError(f"checkpoint write refused for task {task_id}")
                     return
 
                 while node.attempt_count < node.max_attempts:
@@ -1140,7 +1171,8 @@ class WorkflowOrchestrator:
                         node.status = SubTaskStatus.STALE
                         node.error = pre_err
                         node.completed_at = _now_iso()
-                        await _checkpoint()
+                        if pre_err != "lease_lost":
+                            await _checkpoint()
                         return
 
                     node.attempt_count += 1
@@ -1160,6 +1192,11 @@ class WorkflowOrchestrator:
                             continue
                         # Retries exhausted -> DEAD_LETTER + cancel dependents + DLQ
                         async with save_lock:
+                            cur = self.taskmaster.get_task(task_id)
+                            if cur is None or cur.lease_token != lease_token:
+                                fenced = True
+                                fence_reason = fence_reason or "lease_lost"
+                                return
                             graph.mark_failed(node.subtask_id, error=node.error, dead_letter=True)
                             self.dlq.record_dead_letter(
                                 task_id,
@@ -1167,7 +1204,8 @@ class WorkflowOrchestrator:
                                 reason=node.error,
                                 payload=node.model_dump(mode="json"),
                             )
-                            graph.save(self.backend)
+                            if not graph.save(self.backend):
+                                raise RuntimeError(f"checkpoint write refused for task {task_id}")
                         return
 
                     # Fence BEFORE committing node output
@@ -1180,7 +1218,8 @@ class WorkflowOrchestrator:
                         node.status = SubTaskStatus.STALE
                         node.error = post_err
                         node.completed_at = _now_iso()
-                        await _checkpoint()
+                        if post_err != "lease_lost":
+                            await _checkpoint()
                         return
 
                     output_dict = (
@@ -1207,6 +1246,11 @@ class WorkflowOrchestrator:
 
                 # Attempt budget already exhausted prior to restart
                 async with save_lock:
+                    cur = self.taskmaster.get_task(task_id)
+                    if cur is None or cur.lease_token != lease_token:
+                        fenced = True
+                        fence_reason = fence_reason or "lease_lost"
+                        return
                     reason = node.error or "max_attempts_exhausted"
                     graph.mark_failed(node.subtask_id, error=reason, dead_letter=True)
                     self.dlq.record_dead_letter(
@@ -1215,9 +1259,17 @@ class WorkflowOrchestrator:
                         reason=reason,
                         payload=node.model_dump(mode="json"),
                     )
-                    graph.save(self.backend)
+                    if not graph.save(self.backend):
+                        raise RuntimeError(f"checkpoint write refused for task {task_id}")
 
         try:
+            skipped_from_checkpoint = self._merge_checkpoint(graph)
+            # We hold the exclusive fencing lease: any node persisted as RUNNING
+            # belonged to a crashed worker and is re-queued as PLANNED.
+            for node in graph.nodes.values():
+                if node.status is SubTaskStatus.RUNNING:
+                    node.status = SubTaskStatus.PLANNED
+            await _checkpoint()
             while not graph.is_complete():
                 cur_rec, err = self._check_fence(
                     task_id, expected_head_sha, expected_generation, lease_token
@@ -1226,7 +1278,8 @@ class WorkflowOrchestrator:
                     fenced = True
                     fence_reason = err or "fenced"
                     graph.mark_stale(fence_reason)
-                    await _checkpoint()
+                    if fence_reason != "lease_lost":
+                        await _checkpoint()
                     break
 
                 self.taskmaster.renew_lease(task_id, lease_token, ttl_s=self.lease_ttl_s)
@@ -1365,8 +1418,20 @@ class WorkflowOrchestrator:
             graph = TaskGraph.load(self.backend, task.task_id)
             if graph is None and graph_factory is not None:
                 graph = graph_factory(task)
-            if graph is None or graph.is_complete():
+            if graph is None:
                 continue
+            if graph.is_complete():
+                # Still resume a complete, all-succeeded graph whose final_stage transition
+                # did not commit before a crash.
+                all_ok = not graph.has_failures() and all(
+                    n.status in _SATISFIED_DEPENDENCY_STATUSES for n in graph.nodes.values()
+                )
+                needs_final = all_ok and (
+                    (final_stage is not None and task.stage is not final_stage)
+                    or any(n.stage == Stage.MERGE_READY.value for n in graph.nodes.values())
+                )
+                if not needs_final:
+                    continue
             res = await self.execute_graph(graph, executor, final_stage=final_stage)
             results.append(res)
         return results

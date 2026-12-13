@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from typing import Any
 import httpx
 
 try:  # cwd=backend / PYTHONPATH=backend
+    import llm_router
     from redaction import redact_text
     from review.pipeline import extract_json
     from sandboxes.providers_review import (
@@ -37,6 +39,7 @@ try:  # cwd=backend / PYTHONPATH=backend
         resolve_llm_provider,
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
+    from backend import llm_router  # type: ignore[no-redef]
     from backend.redaction import redact_text  # type: ignore[no-redef]
     from backend.review.pipeline import extract_json  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
@@ -223,6 +226,44 @@ def _resolve_runtime() -> tuple[str, str, str, str]:
     return provider, model, key, key_env
 
 
+def _resolve_verifier_routes(
+    generator_route: str | None = None,
+) -> tuple[list[tuple[str, str, str, str]], str]:
+    """Return ordered keyed ``(provider, model, key, key_env)`` verifier candidates.
+
+    Considers every route in ``llm_router.route_chain()`` (so a configured
+    fallback can verify when the primary has no key) and prefers routes distinct
+    from ``generator_route`` for verifier independence.
+    """
+    chain = llm_router.route_chain()
+    if not chain:
+        p, m, k, ke = _resolve_runtime()
+        return ([(p, m, k, ke)] if k else []), f"{ke} not configured"
+
+    distinct: list[tuple[str, str, str, str]] = []
+    same: list[tuple[str, str, str, str]] = []
+    missing_envs: list[str] = []
+    gen_norm = (generator_route or "").strip().lower()
+    for route in chain:
+        key, key_env = llm_key_for(route.provider)
+        if not key:
+            if key_env not in missing_envs:
+                missing_envs.append(key_env)
+            continue
+        item = (route.provider, route.model, key, key_env)
+        if gen_norm and f"{route.provider}:{route.model}".lower() == gen_norm:
+            same.append(item)
+        else:
+            distinct.append(item)
+
+    ordered = distinct + same
+    if ordered:
+        return ordered, ""
+    if len(missing_envs) == 1:
+        return [], f"{missing_envs[0]} not configured"
+    return [], f"no keyed verifier route available ({', '.join(missing_envs) or 'unconfigured'})"
+
+
 async def verify_fix(
     *,
     repo: str,
@@ -232,6 +273,7 @@ async def verify_fix(
     original: str,
     proposed: str,
     instruction: str = "",
+    generator_route: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> FixVerdict:
     """Ask an independent pass whether ``proposed`` fixes ``findings`` in ``file_path``."""
@@ -270,65 +312,79 @@ async def verify_fix(
             "answer `partial` and say which lines you need."
         )
 
-    provider, model, key, key_env = _resolve_runtime()
-    if not key:
+    candidates, missing_reason = _resolve_verifier_routes(generator_route=generator_route)
+    if not candidates:
         return FixVerdict(
             verdict="partial",
             confidence=0.0,
             available=False,
-            reason=f"{key_env} not configured",
+            reason=missing_reason,
         )
-    try:
-        llm_url, extra_headers, send_model = llm_chat_request(provider, model, repo, int(pr_number or 0))
-    except ValueError as exc:
-        return FixVerdict(verdict="partial", confidence=0.0, available=False, reason=str(exc))
 
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        **extra_headers,
-    }
-    payload: dict[str, Any] = {
-        "model": send_model,
-        "messages": [
-            {"role": "system", "content": _VERIFY_SYSTEM_PROMPT},
-            {"role": "user", "content": "\n\n".join(parts)},
-        ],
-        "response_format": {"type": "json_object"},
-    }
-    if provider == "omniroute":
-        payload["stream"] = False
+    messages = [
+        {"role": "system", "content": _VERIFY_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
 
+    raw = ""
+    last_reason = "verifier unavailable"
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)
     try:
         async with client_cm as http:
-            resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, payload))
-            if resp.status_code in (400, 422):
-                payload.pop("response_format", None)
-                resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, payload))
-            raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
-            if (
-                provider == "openrouter"
-                and send_model != OPENROUTER_FALLBACK_MODEL
-                and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
-            ):
-                fallback = {"model": OPENROUTER_FALLBACK_MODEL, "messages": payload["messages"]}
-                resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, fallback))
-                if resp.status_code == 200:
-                    raw = _extract_choice_content(resp.json())
-            if resp.status_code != 200 or not raw:
-                return FixVerdict(
-                    verdict="partial",
-                    confidence=0.0,
-                    available=False,
-                    reason=f"verifier HTTP {resp.status_code}",
-                )
+            for provider, model, key, _key_env in candidates:
+                try:
+                    llm_url, extra_headers, send_model = llm_chat_request(provider, model, repo, int(pr_number or 0))
+                except ValueError as exc:
+                    last_reason = str(exc)
+                    continue
+                headers = {
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    **extra_headers,
+                }
+                payload: dict[str, Any] = {
+                    "model": send_model,
+                    "messages": messages,
+                    "response_format": {"type": "json_object"},
+                }
+                if provider == "omniroute":
+                    payload["stream"] = False
+                try:
+                    resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, payload))
+                    if resp.status_code in (400, 422):
+                        payload.pop("response_format", None)
+                        resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, payload))
+                    raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
+                    if (
+                        provider == "openrouter"
+                        and send_model != OPENROUTER_FALLBACK_MODEL
+                        and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
+                    ):
+                        fallback = {"model": OPENROUTER_FALLBACK_MODEL, "messages": payload["messages"]}
+                        resp = await http.post(llm_url, headers=headers, json=adapt_llm_payload(llm_url, fallback))
+                        if resp.status_code == 200:
+                            raw = _extract_choice_content(resp.json())
+                    if resp.status_code == 200 and raw:
+                        break
+                    last_reason = f"verifier HTTP {resp.status_code}"
+                    raw = ""
+                except Exception as exc:
+                    last_reason = f"verifier unavailable ({type(exc).__name__})"
+                    raw = ""
     except Exception as exc:  # provider trouble is not a verdict
         return FixVerdict(
             verdict="partial",
             confidence=0.0,
             available=False,
             reason=f"verifier unavailable ({type(exc).__name__})",
+        )
+
+    if not raw:
+        return FixVerdict(
+            verdict="partial",
+            confidence=0.0,
+            available=False,
+            reason=last_reason,
         )
 
     parsed = extract_json(raw)
@@ -340,18 +396,35 @@ async def verify_fix(
             reason="unparseable verdict",
         )
 
-    verdict = _normalize_verdict(parsed.get("verdict"))
-    try:
-        confidence = float(parsed.get("confidence"))
-    except (TypeError, ValueError):
-        confidence = 0.0
-    confidence = max(0.0, min(1.0, confidence))
+    raw_verdict = parsed.get("verdict")
+    raw_confidence = parsed.get("confidence")
     raw_objections = parsed.get("objections")
+    if (
+        not isinstance(raw_verdict, str)
+        or not raw_verdict.strip()
+        or "confidence" not in parsed
+        or isinstance(raw_confidence, bool)
+        or not isinstance(raw_confidence, (int, float))
+        or not math.isfinite(float(raw_confidence))
+        or "objections" not in parsed
+        or not isinstance(raw_objections, (list, str))
+    ):
+        return FixVerdict(
+            verdict="partial",
+            confidence=0.0,
+            objections=["the verifier response missed required fields or used invalid field types"],
+            reason="invalid verdict schema",
+        )
+
+    verdict = _normalize_verdict(raw_verdict)
+    confidence = max(0.0, min(1.0, float(raw_confidence)))
     if isinstance(raw_objections, str):
-        raw_objections = [raw_objections]
+        raw_objections_list: list[Any] = [raw_objections]
+    else:
+        raw_objections_list = raw_objections
     objections = [
         re.sub(r"\s+", " ", str(item)).strip()[:400]
-        for item in (raw_objections or [])
-        if str(item).strip()
+        for item in raw_objections_list
+        if isinstance(item, str) and item.strip()
     ][:6]
     return FixVerdict(verdict=verdict, confidence=confidence, objections=objections)

@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from typing import Any, Awaitable, Callable, Iterable
 
 from .collector import (
@@ -35,6 +36,7 @@ from .collector import (
     apply_review_event,
     collect,
     detect_provider,
+    ext_findings_lock,
     handle_late_finding,
     merge_provenance,
     normalize_signal,
@@ -249,6 +251,7 @@ def github_fetcher(
         statuses: list[dict[str, Any]] = []
         requests_used = 0
         rate_limited = False
+        endpoint_failed = False
 
         async def _get_paginated(
             initial_url: str,
@@ -258,7 +261,7 @@ def github_fetcher(
             bucket: list[dict[str, Any]],
             extra_fields: dict[str, Any] | None = None,
         ) -> None:
-            nonlocal requests_used, rate_limited
+            nonlocal requests_used, rate_limited, endpoint_failed
             url: str | None = initial_url
             pages = 0
             while url and pages < page_limit and requests_used < req_limit and not rate_limited:
@@ -272,10 +275,12 @@ def github_fetcher(
                     rate_limited = True
                     return
                 if getattr(resp, "status_code", 0) != 200:
+                    endpoint_failed = True
                     return
                 try:
                     payload = resp.json()
                 except Exception:
+                    endpoint_failed = True
                     return
                 for item in extract(payload):
                     row = dict(item)
@@ -353,17 +358,41 @@ def github_fetcher(
             for run in check_runs:
                 output = run.get("output") if isinstance(run.get("output"), dict) else {}
                 raw_anns = output.get("annotations") if isinstance(output.get("annotations"), list) else []
-                for ann in raw_anns:
-                    if isinstance(ann, dict):
-                        ann_row = dict(ann)
-                        ann_row["source_type"] = "check_run_annotation"
-                        ann_row.setdefault("check_run_id", run.get("id"))
-                        ann_row.setdefault("name", run.get("name"))
-                        ann_row.setdefault("head_sha", run.get("head_sha") or head_sha)
-                        ann_row.setdefault("html_url", run.get("html_url") or run.get("details_url"))
-                        if isinstance(run.get("app"), dict):
-                            ann_row.setdefault("app", run["app"])
-                        annotations.append(ann_row)
+                ann_extra: dict[str, Any] = {
+                    "check_run_id": run.get("id"),
+                    "name": run.get("name"),
+                    "head_sha": run.get("head_sha") or head_sha,
+                    "html_url": run.get("html_url") or run.get("details_url"),
+                }
+                if isinstance(run.get("app"), dict):
+                    ann_extra["app"] = run["app"]
+                if raw_anns:
+                    for ann in raw_anns:
+                        if isinstance(ann, dict):
+                            ann_row = dict(ann)
+                            ann_row["source_type"] = "check_run_annotation"
+                            for k, v in ann_extra.items():
+                                ann_row.setdefault(k, v)
+                            annotations.append(ann_row)
+                else:
+                    try:
+                        ann_count = int(output.get("annotations_count") or 0)
+                    except (TypeError, ValueError):
+                        ann_count = 0
+                    ann_url = str(output.get("annotations_url") or "").strip()
+                    if (
+                        ann_count > 0
+                        and ann_url.startswith(f"{_GITHUB_API}/")
+                        and not rate_limited
+                        and requests_used < req_limit
+                    ):
+                        await _get_paginated(
+                            ann_url,
+                            extract=_list_extract,
+                            source_type="check_run_annotation",
+                            bucket=annotations,
+                            extra_fields=ann_extra,
+                        )
             await _get_paginated(
                 f"{_GITHUB_API}/repos/{repo}/commits/{head_sha}/status",
                 extract=_statuses_extract,
@@ -382,6 +411,9 @@ def github_fetcher(
         )
         if rate_limited:
             states["github_api"] = ProviderState.RATE_LIMITED
+        elif endpoint_failed:
+            # Non-terminal state prevents collect() from marking partial failed reads as complete.
+            states["github_api"] = ProviderState.IN_PROGRESS
         all_rows = reviews + comments + issue_comments + check_runs + annotations + statuses
         return all_rows, states
 
@@ -394,16 +426,21 @@ def _summarize(result: Any, head_sha: str) -> dict[str, Any]:
     for f in result.findings:
         sev = str(getattr(f, "severity", "") or "unknown").lower()
         by_sev[sev] = by_sev.get(sev, 0) + 1
+    incomplete_sources = list(result.incomplete_sources)
+    no_providers_clean = (
+        result.decided_by == "no_providers" and not incomplete_sources and not providers
+    )
     return {
         "head_sha": head_sha.lower(),
-        "complete": bool(result.complete),
+        "complete": bool(result.complete) or no_providers_clean,
         "decided_by": result.decided_by,
         "providers": providers,
-        "incomplete_sources": list(result.incomplete_sources),
+        "incomplete_sources": incomplete_sources,
         "finding_count": len(result.findings),
         "findings_by_severity": by_sev,
         "needs_revalidation": bool(result.needs_revalidation),
         "duplicates_dropped": int(result.duplicates_dropped),
+        **({"skipped_no_providers": True} if no_providers_clean else {}),
     }
 
 
@@ -432,13 +469,47 @@ async def run_collection(
     if expected_providers is not None:
         collect_kwargs["expected_providers"] = list(expected_providers)
     result = await collect_fn(fetcher, **collect_kwargs)
-    merged_findings = merge_provenance(list(result.findings or []))
-    st.rset_json(
-        findings_key(repo, pr_number, head_sha),
-        [f.model_dump(mode="json") for f in merged_findings],
-        ex=RESULT_TTL_S,
-    )
+    polled_findings = list(result.findings or [])
+    fkey = findings_key(repo, pr_number, head_sha)
+    with ext_findings_lock(st, fkey):
+        # Reconcile polled findings with any webhook-ingested additions/edits/deletions
+        # written concurrently during collection so webhook evidence is never lost.
+        existing_dicts = load_findings(repo, pr_number, head_sha)
+        existing_items: list[ExternalFinding] = []
+        for item in existing_dicts:
+            try:
+                existing_items.append(ExternalFinding.model_validate(item))
+            except Exception:
+                continue
+        by_key: dict[tuple[Any, ...], ExternalFinding] = {}
+        ordered_items: list[ExternalFinding] = []
+        for pf in polled_findings:
+            pk = _dedupe_key(pf)
+            if pk is not None:
+                by_key[pk] = pf
+            ordered_items.append(pf)
+        for ef in existing_items:
+            ek = _dedupe_key(ef)
+            if ek is not None and ek in by_key:
+                # Preserve explicit webhook DELETED tombstone or newer edit revision.
+                if ef.validation_status == "DELETED":
+                    idx = ordered_items.index(by_key[ek])
+                    ordered_items[idx] = ef
+                    by_key[ek] = ef
+            else:
+                if ek is not None:
+                    by_key[ek] = ef
+                ordered_items.append(ef)
+        active = [f for f in ordered_items if f.validation_status != "DELETED"]
+        deleted = [f for f in ordered_items if f.validation_status == "DELETED"]
+        merged_findings = merge_provenance(active) + deleted
+        st.rset_json(
+            fkey,
+            [f.model_dump(mode="json") for f in merged_findings],
+            ex=RESULT_TTL_S,
+        )
     summary = _summarize(result, head_sha)
+    summary["finding_count"] = len([f for f in merged_findings if f.validation_status != "DELETED"])
     st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     try:
         from .context import Ledger, LedgerEvent, StoreAdapter
@@ -505,18 +576,21 @@ async def sweep(
         if not isinstance(entry, dict) or not entry.get("head_sha") or "/" not in repo:
             continue
         head_sha = str(entry["head_sha"])
-        if not st.rset(_lease_key(repo, pr_number, head_sha), "1", ex=_LEASE_TTL_S, nx=True):
+        lease_k = _lease_key(repo, pr_number, head_sha)
+        lease_token = uuid.uuid4().hex
+        if not st.rset(lease_k, lease_token, ex=_LEASE_TTL_S, nx=True):
             continue  # another worker (or an earlier sweep) owns this head
         try:
             token, _kind = await token_for_repo(repo)
         except Exception:
             token = ""
         if not token:
-            st.rdelete(_lease_key(repo, pr_number, head_sha))
+            st.rdelete_if_equal(lease_k, lease_token)
             continue
 
         async def _task(repo: str = repo, pr_number: int = pr_number, head_sha: str = head_sha,
-                        token: str = token, risk: str = str(entry.get("risk") or "normal")) -> None:
+                        token: str = token, risk: str = str(entry.get("risk") or "normal"),
+                        lease_k: str = lease_k, lease_token: str = lease_token) -> None:
             try:
                 try:
                     import gh_http
@@ -531,7 +605,11 @@ async def sweep(
                     )
             except Exception as exc:
                 log.warning("collector: collection failed for %s#%s (%s)", repo, pr_number, type(exc).__name__)
-                st.rdelete(_lease_key(repo, pr_number, head_sha))  # allow a retry next sweep
+            finally:
+                try:
+                    st.rdelete_if_equal(lease_k, lease_token)
+                except Exception as exc:
+                    log.debug("collector lease release skipped (%s)", type(exc).__name__)
 
         task = asyncio.create_task(_task())
         _IN_FLIGHT.add(task)
@@ -563,48 +641,50 @@ def ingest_webhook_event(
     raw = dict(payload) if isinstance(payload, dict) else {}
     raw["action"] = action
 
-    existing_dicts = load_findings(repo, pr_number, head_sha)
-    existing_items: list[ExternalFinding] = []
-    for item in existing_dicts:
-        try:
-            existing_items.append(ExternalFinding.model_validate(item))
-        except Exception:
-            continue
+    fkey = findings_key(repo, pr_number, head_sha)
+    with ext_findings_lock(st, fkey):
+        existing_dicts = load_findings(repo, pr_number, head_sha)
+        existing_items: list[ExternalFinding] = []
+        for item in existing_dicts:
+            try:
+                existing_items.append(ExternalFinding.model_validate(item))
+            except Exception:
+                continue
 
-    probe = normalize_signal(raw)
-    probe_key = _dedupe_key(probe)
-    match_idx: int | None = None
-    for idx, cur in enumerate(existing_items):
-        cur_key = _dedupe_key(cur)
-        if probe_key is not None and cur_key == probe_key:
-            match_idx = idx
-            break
-        if probe.external_comment_id is not None and cur.external_comment_id == probe.external_comment_id and cur.provider == probe.provider:
-            match_idx = idx
-            break
-        if probe.external_review_id is not None and cur.external_review_id == probe.external_review_id and cur.provider == probe.provider and cur.external_comment_id is None and probe.external_comment_id is None:
-            match_idx = idx
-            break
-        if probe.fingerprint and cur.fingerprint == probe.fingerprint and cur.provider == probe.provider:
-            match_idx = idx
-            break
+        probe = normalize_signal(raw)
+        probe_key = _dedupe_key(probe)
+        match_idx: int | None = None
+        for idx, cur in enumerate(existing_items):
+            cur_key = _dedupe_key(cur)
+            if probe_key is not None and cur_key == probe_key:
+                match_idx = idx
+                break
+            if probe.external_comment_id is not None and cur.external_comment_id == probe.external_comment_id and cur.provider == probe.provider:
+                match_idx = idx
+                break
+            if probe.external_review_id is not None and cur.external_review_id == probe.external_review_id and cur.provider == probe.provider and cur.external_comment_id is None and probe.external_comment_id is None:
+                match_idx = idx
+                break
+            if probe.fingerprint and cur.fingerprint == probe.fingerprint and cur.provider == probe.provider:
+                match_idx = idx
+                break
 
-    matched_existing = existing_items[match_idx] if match_idx is not None else None
-    updated = apply_review_event(matched_existing, raw)
-    if match_idx is not None:
-        existing_items[match_idx] = updated
-    else:
-        existing_items.append(updated)
+        matched_existing = existing_items[match_idx] if match_idx is not None else None
+        updated = apply_review_event(matched_existing, raw)
+        if match_idx is not None:
+            existing_items[match_idx] = updated
+        else:
+            existing_items.append(updated)
 
-    # Preserve deleted items distinctly; merge provenance across active items.
-    active = [f for f in existing_items if f.validation_status != "DELETED"]
-    deleted = [f for f in existing_items if f.validation_status == "DELETED"]
-    merged = merge_provenance(active) + deleted
-    st.rset_json(
-        findings_key(repo, pr_number, head_sha),
-        [f.model_dump(mode="json") for f in merged],
-        ex=RESULT_TTL_S,
-    )
+        # Preserve deleted items distinctly; merge provenance across active items.
+        active = [f for f in existing_items if f.validation_status != "DELETED"]
+        deleted = [f for f in existing_items if f.validation_status == "DELETED"]
+        merged = merge_provenance(active) + deleted
+        st.rset_json(
+            findings_key(repo, pr_number, head_sha),
+            [f.model_dump(mode="json") for f in merged],
+            ex=RESULT_TTL_S,
+        )
 
     already_collected = load_result(repo, pr_number, head_sha) is not None
     is_late = already_collected and action != "deleted"
@@ -619,6 +699,21 @@ def ingest_webhook_event(
             ledger=ledger,
             store_mod=st,
         )
+        new_tid = str((late_result or {}).get("new_task_id") or "").strip()
+        if late_result and late_result.get("reopened") and new_tid:
+            try:
+                try:
+                    import durable as _durable
+                except ImportError:  # pragma: no cover
+                    from backend import durable as _durable  # type: ignore[no-redef]
+                if _durable.enabled() and os.getenv("HELIOS_WORKFLOW_SHADOW_ONLY", "").strip().lower() not in ("1", "true", "yes"):
+                    _durable.stage_workflow(
+                        new_tid,
+                        {"repo": repo, "pr_number": int(pr_number), "head_sha": head_sha},
+                    )
+                    _durable.submit_workflow(new_tid)
+            except Exception as exc:
+                log.warning("collector: durable submit for reopened task %s failed (%s)", new_tid, type(exc).__name__)
 
     return {
         "action": action,

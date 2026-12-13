@@ -73,6 +73,25 @@ _NON_CONFIRMING_OUTCOMES = frozenset({
     "cancelled",
     "timed_out",
     "error",
+    "passed",
+    "pass",
+    "success",
+    "succeeded",
+    "ok",
+})
+
+_DEFECT_PROVING_OUTCOMES = frozenset({
+    "confirmed",
+    "reproduced",
+    "failed",
+    "fail",
+    "failure",
+    "detected",
+    "violated",
+    "violation",
+    "matched",
+    "defect_confirmed",
+    "proof",
 })
 
 _HIGH_RISK_SEVERITIES = frozenset({
@@ -231,17 +250,50 @@ def _is_head_bound_deterministic_proof(
     if ev.kind not in DETERMINISTIC_PROOF_KINDS:
         return False
     outcome = getattr(ev, "outcome", None)
-    if outcome is not None:
-        if str(getattr(outcome, "value", outcome)).strip().lower() in _NON_CONFIRMING_OUTCOMES:
-            return False
-    # Check fingerprint match if carried on evidence; else require file match when file is known.
+    if outcome is None:
+        return False
+    outcome_norm = str(getattr(outcome, "value", outcome)).strip().lower()
+    if outcome_norm in _NON_CONFIRMING_OUTCOMES or outcome_norm not in _DEFECT_PROVING_OUTCOMES:
+        return False
+    # Require a finding-specific match (fingerprint/root_cause_key); generic
+    # file-level or repo-level CI results are context, never proof of a defect.
     for attr in ("fingerprint", "finding_fingerprint", "root_cause_key"):
         ev_fp = getattr(ev, attr, None)
         if ev_fp is not None:
             return str(ev_fp).strip() == fingerprint
-    if ev.file is not None and file_path is not None:
-        return _norm_path(ev.file) == _norm_path(file_path)
-    return ev.file is None and file_path is None
+    return False
+
+
+_DIFF_GIT_HEADER_RE = re.compile(r'^diff --git (?:"?a/([^"\n]+)"?) (?:"?b/([^"\n]+)"?)$')
+_DIFF_PLUS_MINUS_RE = re.compile(r'^(?:\+\+\+|---) (?:"?(?:[ab]/)?([^"\t\n]+)"?)')
+
+
+def _diff_includes_file(
+    included_diff: str,
+    file_path: str | None,
+    norm_diff_files: set[str] | None = None,
+) -> bool:
+    """Return True only when ``included_diff`` actually contains code for ``file_path``."""
+    if not included_diff or not included_diff.strip():
+        return False
+    if not file_path:
+        return True
+    target = _norm_path(file_path)
+    header_paths: set[str] = set()
+    for line in included_diff.splitlines():
+        m_git = _DIFF_GIT_HEADER_RE.match(line)
+        if m_git:
+            header_paths.add(_norm_path(m_git.group(1)))
+            header_paths.add(_norm_path(m_git.group(2)))
+            continue
+        m_pm = _DIFF_PLUS_MINUS_RE.match(line)
+        if m_pm:
+            cand = m_pm.group(1).strip()
+            if cand and cand != "/dev/null":
+                header_paths.add(_norm_path(cand))
+    if header_paths:
+        return target in header_paths
+    return bool(norm_diff_files and target in norm_diff_files)
 
 
 def _route_parts(route: Any) -> tuple[str, str]:
@@ -364,6 +416,8 @@ class FindingValidator:
         diff_files: Iterable[str] | None = None,
         static_evidence: Iterable[Any] | None = None,
         seen_fingerprints: dict[str, str] | set[str] | None = None,
+        repo_files: Iterable[str] | None = None,
+        file_contents_complete: bool = False,
     ) -> ValidationVerdict | None:
         """Run fast deterministic checks before any LLM validation.
 
@@ -418,9 +472,20 @@ class FindingValidator:
             )
 
         # 4. File / line / symbol existence checks against head file_contents.
+        norm_diff = {_norm_path(p) for p in (diff_files or ())}
+        norm_repo = {_norm_path(p) for p in repo_files} if repo_files is not None else None
+        if file_path and norm_repo is not None and file_path not in norm_repo:
+            return ValidationVerdict(
+                finding_id=fid,
+                fingerprint=fp,
+                state=ValidationState.FALSE_POSITIVE,
+                reachable=False,
+                applies_to_head=False,
+                prompt_injection_detected=inj_detected,
+                reasoning_summary=f"Claimed file {file_path} is not present in head repository inventory.",
+            )
         if file_contents is not None and file_path:
             norm_files = {_norm_path(k): v for k, v in file_contents.items()}
-            norm_diff = {_norm_path(p) for p in (diff_files or ())}
             if file_path in norm_files:
                 content = norm_files[file_path]
                 if content is None:
@@ -469,7 +534,7 @@ class FindingValidator:
                         prompt_injection_detected=inj_detected,
                         reasoning_summary=f"Claimed symbol {symbol!r} not found in {file_path}.",
                     )
-            elif norm_files and file_path not in norm_diff:
+            elif file_contents_complete and file_path not in norm_diff:
                 return ValidationVerdict(
                     finding_id=fid,
                     fingerprint=fp,
@@ -540,16 +605,22 @@ class FindingValidator:
         routes: Iterable[Any] | None = None,
         diff_files: Iterable[str] | None = None,
         seen_fingerprints: dict[str, str] | set[str] | None = None,
+        repo_files: Iterable[str] | None = None,
+        file_contents_complete: bool = False,
     ) -> ValidationVerdict:
         """Independently validate one finding with deterministic precheck + isolated LLM pass."""
         ev_list = _coerce_evidence(evidence)
+        diff_file_list = list(diff_files) if diff_files is not None else None
+        repo_file_list = list(repo_files) if repo_files is not None else None
         precheck = self.deterministic_precheck(
             finding,
             head_sha=head_sha,
             file_contents=file_contents,
-            diff_files=diff_files,
+            diff_files=diff_file_list,
             static_evidence=ev_list,
             seen_fingerprints=seen_fingerprints,
+            repo_files=repo_file_list,
+            file_contents_complete=file_contents_complete,
         )
         if precheck is not None:
             return precheck
@@ -665,9 +736,14 @@ class FindingValidator:
                 user_sections.append(f"Head file content ({file_path}):")
                 user_sections.append(llm_router.untrusted_block("file-content", snippet[:12000]))
         if diff_text:
-            code_present = True
+            included_diff = diff_text[:12000]
+            norm_diff_set = (
+                {_norm_path(p) for p in diff_file_list} if diff_file_list is not None else None
+            )
+            if _diff_includes_file(included_diff, file_path, norm_diff_set):
+                code_present = True
             user_sections.append("Pull request diff:")
-            user_sections.append(llm_router.untrusted_block("pr-diff", diff_text[:12000]))
+            user_sections.append(llm_router.untrusted_block("pr-diff", included_diff))
         if repo_context:
             user_sections.append("Repository context:")
             user_sections.append(llm_router.untrusted_block("repo-context", repo_context[:6000]))
@@ -756,6 +832,14 @@ class FindingValidator:
         # Enforce Helios epistemic invariants over the LLM proposal.
         final_state = proposed_state
 
+        contradictions: list[str] = []
+        if applies_to_head is False:
+            contradictions.append("applies_to_head=false")
+        if reachable is False:
+            contradictions.append("reachable=false")
+        if guard_present is True:
+            contradictions.append("guard_present=true")
+
         if inj_detected and not deterministic_proofs:
             # Injected text may never confirm or dismiss a finding.
             final_state = ValidationState.NEEDS_EXECUTION if is_high_risk else ValidationState.NEEDS_HUMAN_REVIEW
@@ -765,6 +849,8 @@ class FindingValidator:
             # Core Helios rule:
             # 1. Reviewer agreement alone without code/static/execution evidence NEVER confirms.
             # 2. High-risk/critical findings without deterministic proof escalate to NEEDS_EXECUTION.
+            # 3. Contradictory confirmation fields (applies_to_head=false / reachable=false /
+            #    guard_present=true) cannot stand as CONFIRMED.
             if not code_present:
                 if is_high_risk:
                     final_state = ValidationState.NEEDS_EXECUTION
@@ -788,6 +874,11 @@ class FindingValidator:
                 reasoning = (
                     (reasoning + " ") if reasoning else ""
                 ) + "Escalated to NEEDS_EXECUTION: high-risk findings require deterministic proof."
+            elif contradictions:
+                final_state = ValidationState.UNCERTAIN
+                reasoning = (
+                    (reasoning + " ") if reasoning else ""
+                ) + f"Downgraded from CONFIRMED: contradictory confirmation fields ({', '.join(contradictions)})."
         elif is_high_risk and final_state == ValidationState.UNVERIFIED:
             final_state = ValidationState.NEEDS_EXECUTION
             needs_exec_reason = needs_exec_reason or "High-risk finding remains unverified; execution required."
@@ -825,8 +916,15 @@ class FindingValidator:
         generator_provider: str | None = None,
         routes: Iterable[Any] | None = None,
         diff_files: Iterable[str] | None = None,
+        repo_files: Iterable[str] | None = None,
+        file_contents_complete: bool = False,
     ) -> list[ValidationVerdict]:
         """Validate a batch of findings, deduplicating canonical fingerprints within the batch."""
+        materialized_evidence = _coerce_evidence(evidence)
+        materialized_routes = list(routes) if routes is not None else None
+        materialized_diff_files = list(diff_files) if diff_files is not None else None
+        materialized_repo_files = list(repo_files) if repo_files is not None else None
+
         seen: dict[str, str] = {}
         verdicts: list[ValidationVerdict] = []
         for item in findings or ():
@@ -836,13 +934,15 @@ class FindingValidator:
                 file_contents=file_contents,
                 diff_text=diff_text,
                 repo_context=repo_context,
-                evidence=evidence,
+                evidence=materialized_evidence,
                 llm_call=llm_call,
                 generator_model=generator_model,
                 generator_provider=generator_provider,
-                routes=routes,
-                diff_files=diff_files,
+                routes=materialized_routes,
+                diff_files=materialized_diff_files,
                 seen_fingerprints=seen,
+                repo_files=materialized_repo_files,
+                file_contents_complete=file_contents_complete,
             )
             if verdict.fingerprint not in seen and verdict.state != ValidationState.STALE:
                 seen[verdict.fingerprint] = verdict.finding_id
@@ -882,7 +982,9 @@ def save_verdicts(
     """Persist validation verdicts for ``(repo, pr_number, head_sha)``."""
     key = verdicts_key(repo, pr_number, head_sha)
     payload = [v.model_dump(mode="json") for v in verdicts]
-    _store(store_mod).rset_json(key, payload, ex=ttl_s)
+    ok = _store(store_mod).rset_json(key, payload, ex=ttl_s)
+    if ok is False:
+        raise RuntimeError(f"Failed to persist validation verdicts at {key!r}")
     return key
 
 

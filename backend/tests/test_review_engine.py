@@ -657,7 +657,7 @@ def test_pass_a_walkthrough_retry_and_markdown_fallback():
     assert 1 <= wt_fb["effort"] <= 5
     assert len(wt_fb["file_table"]) == 3
     assert wt_fb["sequence_diagram"] is None
-    assert any("falling back to markdown" in l for l in logs)
+    assert any("falling back to markdown" in line for line in logs)
 
 
 def test_pass_b_injects_path_instructions_and_memories_and_retries():
@@ -809,12 +809,18 @@ def test_run_specialist_pass_rejects_unknown_role():
         )
 
 
-def _specialist_review(monkeypatch, enabled: bool, fail_security: bool = False):
+def _specialist_review(
+    monkeypatch,
+    enabled: bool,
+    fail_security: bool = False,
+    general_duplicate: bool = False,
+):
     """End-to-end review whose fake LLM answers each specialist pass distinctly.
 
     Focused passes are opted in through `.pragent.yaml` -- the real switch -- so
     this exercises base-branch config loading too.
     """
+    monkeypatch.delenv("REVIEW_SPECIALIST_PASSES", raising=False)
     head = "c" * 40
     repo = "acme/spec"
     cfg_yaml = b"specialists:\n  enabled: true\n  max_passes: 2\n"
@@ -873,7 +879,15 @@ diff --git a/backend/auth.py b/backend/auth.py
             return json.dumps({"findings": [{
                 "file": "backend/auth.py", "start_line": 3, "end_line": 3, "side": "RIGHT",
                 "severity": "major", "category": "security",
-                "title": f"env token comparison ({role})",
+                "title": "env token comparison" if general_duplicate else f"env token comparison ({role})",
+                "body": "Compare secrets in constant time.",
+                "confidence": 0.9, "learning_ids": [],
+            }]})
+        if general_duplicate:
+            return json.dumps({"findings": [{
+                "file": "backend/auth.py", "start_line": 3, "end_line": 3, "side": "RIGHT",
+                "severity": "major", "category": "security",
+                "title": "env token comparison",
                 "body": "Compare secrets in constant time.",
                 "confidence": 0.9, "learning_ids": [],
             }]})
@@ -912,6 +926,13 @@ def test_review_merges_and_dedupes_specialist_findings(monkeypatch):
     # The specialist finding reaches the published review exactly once.
     titles = [f["title"] for f in result["new_findings"]]
     assert titles.count("env token comparison (security_reviewer)") == 1  # nosec B101
+
+    # When both general and focused passes emit the identical finding, Pass C deduplicates to one.
+    store._MEM.clear()
+    dedup_res, dedup_calls = _specialist_review(monkeypatch, enabled=True, general_duplicate=True)
+    assert dedup_calls == ["security_reviewer"]  # nosec B101
+    dedup_titles = [f["title"] for f in dedup_res["new_findings"]]
+    assert dedup_titles.count("env token comparison") == 1  # nosec B101
 
 
 def test_failing_specialist_pass_degrades_honestly(monkeypatch):
@@ -1168,7 +1189,7 @@ def test_call_llm_openrouter_fallback_on_429(monkeypatch):
     )
     assert out == '{"ok": true}'
     assert models_seen == ["vendor/primary-model:free", OPENROUTER_FALLBACK_MODEL]
-    assert any(OPENROUTER_FALLBACK_MODEL in l for l in logs)
+    assert any(OPENROUTER_FALLBACK_MODEL in line for line in logs)
 
 
 # ---------------------------------------------------------------------------

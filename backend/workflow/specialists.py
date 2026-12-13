@@ -275,6 +275,9 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
     if changed_code_files >= _BROAD_CHANGE_FILES:
         flags.add("broad_change")
 
+    if changed_code_files == 0:
+        return "low", flags
+
     score = sum(points for family, points in _FAMILY_SCORES if flags & family)
     score = max(0, min(100, score))
     band = "low"
@@ -334,8 +337,7 @@ def plan_specialist_passes(
         return []
 
     band = str(getattr(risk_band, "value", risk_band) or "").strip().lower()
-    if band == "critical":
-        cap = min(cap + 1, 3)
+    cap = min(cap, 3)
     if partial:
         cap = min(cap, 1)
 

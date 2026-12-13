@@ -314,25 +314,112 @@ def _split_argv(command: str) -> list[str]:
     text = str(command or "").strip()
     if not text:
         return []
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return [text]
+    return shlex.split(text)
+
+
+def _manifest_dirs(paths: list[str], predicate: Any) -> list[str]:
+    """Return all distinct parent directories for matching manifests (root first, shallowest first)."""
+    dirs: set[str] = set()
+    for p in paths:
+        if predicate(p):
+            parent = PurePosixPath(p).parent.as_posix()
+            dirs.add("." if parent in ("", ".") else parent)
+    return sorted(dirs, key=lambda d: (0 if d == "." else 1, d.count("/"), len(d), d))
 
 
 def _manifest_dir(paths: list[str], predicate: Any) -> str | None:
     """Return '.' if a matching manifest is at root, else shallowest parent dir."""
-    matches = [p for p in paths if predicate(p)]
-    if not matches:
-        return None
-    dirs: list[str] = []
-    for m in matches:
-        parent = PurePosixPath(m).parent.as_posix()
-        dirs.append("." if parent in ("", ".") else parent)
-    if "." in dirs:
-        return "."
-    dirs.sort(key=lambda d: (d.count("/"), len(d), d))
-    return dirs[0]
+    dirs = _manifest_dirs(paths, predicate)
+    return dirs[0] if dirs else None
+
+
+def _path_in_dir(path: str, workdir: str) -> bool:
+    if workdir in ("", "."):
+        return True
+    prefix = workdir.rstrip("/") + "/"
+    return path == workdir or path.startswith(prefix)
+
+
+def _owning_project_dir(path: str, project_dirs: list[str]) -> str | None:
+    """Return the deepest directory in ``project_dirs`` that owns ``path``."""
+    best: str | None = None
+    best_rank: tuple[int, int, int] = (-1, -1, -1)
+    for d in project_dirs:
+        if _path_in_dir(path, d):
+            rank = (0, 0, 0) if d == "." else (1, d.count("/") + 1, len(d))
+            if rank > best_rank:
+                best_rank = rank
+                best = d
+    return best
+
+
+def _files_in_project(files: list[str], workdir: str, all_project_dirs: list[str]) -> list[str]:
+    """Return repo files belonging to ``workdir`` (excluding deeper nested projects)."""
+    nested = [
+        d for d in all_project_dirs
+        if d != workdir and _path_in_dir(d, workdir)
+    ]
+    out: list[str] = []
+    for f in files:
+        if not _path_in_dir(f, workdir):
+            continue
+        if any(_path_in_dir(f, child) for child in nested):
+            continue
+        out.append(f)
+    return out
+
+
+def _detect_node_pm(files: list[str], workdir: str, proj_files: list[str]) -> str:
+    """Detect package manager for ``workdir`` from project files, falling back to ancestor lockfiles."""
+    for candidate_files in (proj_files,):
+        if any(PurePosixPath(p).name.lower() == "pnpm-lock.yaml" for p in candidate_files):
+            return "pnpm"
+        if any(PurePosixPath(p).name.lower() == "yarn.lock" for p in candidate_files):
+            return "yarn"
+        if any(PurePosixPath(p).name.lower() == "package-lock.json" for p in candidate_files):
+            return "npm"
+    if workdir not in ("", "."):
+        # Walk up ancestor directories for workspace root lockfiles (never sibling packages).
+        ancestors: list[str] = []
+        cur = PurePosixPath(workdir).parent
+        while True:
+            anc_str = "." if cur.as_posix() in ("", ".") else cur.as_posix()
+            ancestors.append(anc_str)
+            if anc_str == ".":
+                break
+            cur = cur.parent
+        for anc in ancestors:
+            anc_prefix = "" if anc == "." else anc.rstrip("/") + "/"
+            if f"{anc_prefix}pnpm-lock.yaml" in files:
+                return "pnpm"
+            if f"{anc_prefix}yarn.lock" in files:
+                return "yarn"
+            if f"{anc_prefix}package-lock.json" in files:
+                return "npm"
+    return "npm"
+
+
+def _select_ecosystem_dirs(
+    eco_dirs: list[str],
+    all_project_dirs: list[str],
+    *,
+    changed: list[str],
+    tests: list[str],
+    level: str,
+) -> list[str]:
+    """Choose which project dirs of an ecosystem should run given changed/matched paths."""
+    if not eco_dirs:
+        return []
+    if not changed and not tests:
+        return list(eco_dirs)
+    if level == "full":
+        return list(eco_dirs)
+    selected: list[str] = []
+    for path in (*changed, *tests):
+        owner = _owning_project_dir(path, all_project_dirs)
+        if owner in eco_dirs and owner not in selected:
+            selected.append(owner)
+    return selected
 
 
 def _rel_to_workdir(path: str, workdir: str) -> str:
@@ -371,10 +458,11 @@ def build_repo_verification_plan(
     files = [_norm_posix(f) for f in (repo_files or ()) if str(f or "").strip()]
     changed = [_norm_posix(p) for p in (changed_paths or ()) if str(p or "").strip()]
     tests = [_norm_posix(t) for t in (matched_tests or ()) if str(t or "").strip()]
+    flags = [str(f) for f in (impact_flags or ()) if str(f or "").strip()]
     band = str(getattr(risk_band, "value", risk_band) or "normal").strip().lower()
 
     legacy = plan_verification(
-        impact_flags,
+        flags,
         risk_band=band,
         budget_verification_level=budget_verification_level,
     )
@@ -423,44 +511,58 @@ def build_repo_verification_plan(
         _append_unique_category(categories, VerificationCategory.UNIT_TESTS)
         _append_unique_category(categories, VerificationCategory.LINT)
 
-    # Ecosystem detection from repository files.
-    py_dir = _manifest_dir(
+    # Ecosystem project discovery from repository files.
+    py_dirs = _manifest_dirs(
         files,
         lambda p: PurePosixPath(p).name.lower() in (
             "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "pytest.ini", "pipfile"
         ),
     )
-    if py_dir is None and any(p.lower().endswith(".py") for p in files):
-        py_dir = "."
+    if not py_dirs and any(p.lower().endswith(".py") for p in files):
+        py_dirs = ["."]
 
-    node_dir = _manifest_dir(
+    node_dirs = _manifest_dirs(
         files, lambda p: PurePosixPath(p).name.lower() == "package.json"
     )
-    ts_dir = _manifest_dir(
+    ts_dirs = _manifest_dirs(
         files, lambda p: PurePosixPath(p).name.lower() == "tsconfig.json"
     )
-    rust_dir = _manifest_dir(
+    rust_dirs = _manifest_dirs(
         files, lambda p: PurePosixPath(p).name.lower() == "cargo.toml"
     )
-    dotnet_dir = _manifest_dir(
+    dotnet_dirs = _manifest_dirs(
         files, lambda p: p.lower().endswith((".csproj", ".sln"))
     )
-    go_dir = _manifest_dir(
+    go_dirs = _manifest_dirs(
         files, lambda p: PurePosixPath(p).name.lower() == "go.mod"
     )
 
-    has_pyright = any(PurePosixPath(p).name.lower() == "pyrightconfig.json" for p in files)
-    has_mypy_cfg = any(PurePosixPath(p).name.lower() in ("mypy.ini", ".mypy.ini") for p in files)
-    has_playwright = any("playwright.config" in PurePosixPath(p).name.lower() for p in files)
-    has_vitest = any("vitest.config" in PurePosixPath(p).name.lower() for p in files)
+    standalone_ts_dirs = [
+        td for td in ts_dirs if _owning_project_dir(td, node_dirs) is None
+    ]
+    all_project_dirs: list[str] = []
+    for d in (*py_dirs, *node_dirs, *standalone_ts_dirs, *rust_dirs, *dotnet_dirs, *go_dirs):
+        if d not in all_project_dirs:
+            all_project_dirs.append(d)
 
-    def _touches_dir(workdir: str | None) -> bool:
-        if workdir is None:
-            return False
-        if not changed or level == "full" or workdir == ".":
-            return True
-        prefix = workdir.rstrip("/") + "/"
-        return any(p.startswith(prefix) or p == workdir for p in changed)
+    selected_py_dirs = _select_ecosystem_dirs(
+        py_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
+    selected_node_dirs = _select_ecosystem_dirs(
+        node_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
+    selected_standalone_ts_dirs = _select_ecosystem_dirs(
+        standalone_ts_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
+    selected_rust_dirs = _select_ecosystem_dirs(
+        rust_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
+    selected_dotnet_dirs = _select_ecosystem_dirs(
+        dotnet_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
+    selected_go_dirs = _select_ecosystem_dirs(
+        go_dirs, all_project_dirs, changed=changed, tests=tests, level=level
+    )
 
     commands: list[VerificationCommand] = []
 
@@ -487,8 +589,12 @@ def build_repo_verification_plan(
         )
 
     # -- Python commands -----------------------------------------------------
-    if py_dir is not None and _touches_dir(py_dir):
-        py_tests = [t for t in tests if t.lower().endswith(".py")]
+    all_py_tests = [t for t in tests if t.lower().endswith(".py")]
+    for py_dir in selected_py_dirs:
+        proj_files = _files_in_project(files, py_dir, all_project_dirs)
+        has_pyright = any(PurePosixPath(p).name.lower() == "pyrightconfig.json" for p in proj_files)
+        has_mypy_cfg = any(PurePosixPath(p).name.lower() in ("mypy.ini", ".mypy.ini") for p in proj_files)
+        py_tests = [t for t in all_py_tests if _owning_project_dir(t, py_dirs) == py_dir]
         if level == "targeted" and py_tests:
             rel_tests = [_rel_to_workdir(t, py_dir) for t in py_tests]
             _add_cmd(
@@ -556,90 +662,97 @@ def build_repo_verification_plan(
             )
 
     # -- JavaScript / TypeScript commands ------------------------------------
-    js_dir = node_dir if node_dir is not None else ts_dir
-    if js_dir is not None and _touches_dir(js_dir):
-        if any(PurePosixPath(p).name.lower() == "pnpm-lock.yaml" for p in files):
-            pm = "pnpm"
-        elif any(PurePosixPath(p).name.lower() == "yarn.lock" for p in files):
-            pm = "yarn"
-        else:
-            pm = "npm"
-
-        if ts_dir is not None:
+    all_js_tests = [
+        t for t in tests
+        if t.lower().endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))
+    ]
+    for node_dir in selected_node_dirs:
+        proj_files = _files_in_project(files, node_dir, all_project_dirs)
+        pm = _detect_node_pm(files, node_dir, proj_files)
+        has_vitest = any("vitest.config" in PurePosixPath(p).name.lower() for p in proj_files)
+        has_playwright = any("playwright.config" in PurePosixPath(p).name.lower() for p in proj_files)
+        proj_ts_dirs = [td for td in ts_dirs if _owning_project_dir(td, node_dirs) == node_dir]
+        if proj_ts_dirs:
+            ts_workdir = node_dir if node_dir in proj_ts_dirs else proj_ts_dirs[0]
             _add_cmd(
                 VerificationCategory.TYPECHECK,
                 "TypeScript typecheck",
                 ["npx", "tsc", "--noEmit"],
                 timeout_s=180,
-                working_dir=ts_dir,
+                working_dir=ts_workdir,
             )
 
-        if node_dir is not None:
+        _add_cmd(
+            VerificationCategory.BUILD,
+            f"Node build ({pm})",
+            [pm, "run", "build"] if pm != "yarn" else ["yarn", "build"],
+            timeout_s=300,
+            working_dir=node_dir,
+        )
+        js_tests = [t for t in all_js_tests if _owning_project_dir(t, node_dirs) == node_dir]
+        if level == "targeted" and js_tests:
+            rel_js = [_rel_to_workdir(t, node_dir) for t in js_tests]
+            if has_vitest:
+                argv = ["npx", "vitest", "run", *rel_js]
+            elif pm == "npm":
+                argv = ["npm", "test", "--", *rel_js]
+            else:
+                argv = [pm, "test", *rel_js]
             _add_cmd(
-                VerificationCategory.BUILD,
-                f"Node build ({pm})",
-                [pm, "run", "build"] if pm != "yarn" else ["yarn", "build"],
+                VerificationCategory.UNIT_TESTS,
+                f"Node targeted tests ({pm})",
+                argv,
+                timeout_s=240,
+                working_dir=node_dir,
+            )
+        else:
+            _add_cmd(
+                VerificationCategory.UNIT_TESTS,
+                f"Node unit tests ({pm})",
+                [pm, "test"],
                 timeout_s=300,
                 working_dir=node_dir,
             )
-            js_tests = [
-                t for t in tests
-                if t.lower().endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))
-            ]
-            if level == "targeted" and js_tests:
-                rel_js = [_rel_to_workdir(t, node_dir) for t in js_tests]
-                if has_vitest:
-                    argv = ["npx", "vitest", "run", *rel_js]
-                elif pm == "npm":
-                    argv = ["npm", "test", "--", *rel_js]
-                else:
-                    argv = [pm, "test", *rel_js]
-                _add_cmd(
-                    VerificationCategory.UNIT_TESTS,
-                    f"Node targeted tests ({pm})",
-                    argv,
-                    timeout_s=240,
-                    working_dir=node_dir,
-                )
-            else:
-                _add_cmd(
-                    VerificationCategory.UNIT_TESTS,
-                    f"Node unit tests ({pm})",
-                    [pm, "test"],
-                    timeout_s=300,
-                    working_dir=node_dir,
-                )
 
-            if VerificationCategory.LINT in categories or level == "full":
-                _add_cmd(
-                    VerificationCategory.LINT,
-                    f"Node lint ({pm})",
-                    [pm, "run", "lint"] if pm != "yarn" else ["yarn", "lint"],
-                    timeout_s=120,
-                    required=(level == "full"),
-                    working_dir=node_dir,
-                )
+        if VerificationCategory.LINT in categories or level == "full":
+            _add_cmd(
+                VerificationCategory.LINT,
+                f"Node lint ({pm})",
+                [pm, "run", "lint"] if pm != "yarn" else ["yarn", "lint"],
+                timeout_s=120,
+                required=(level == "full"),
+                working_dir=node_dir,
+            )
 
-            if VerificationCategory.UI_SMOKE in categories and has_playwright:
-                _add_cmd(
-                    VerificationCategory.UI_SMOKE,
-                    "UI smoke tests (playwright)",
-                    ["npx", "playwright", "test"],
-                    timeout_s=300,
-                    working_dir=node_dir,
-                )
+        if VerificationCategory.UI_SMOKE in categories and has_playwright:
+            _add_cmd(
+                VerificationCategory.UI_SMOKE,
+                "UI smoke tests (playwright)",
+                ["npx", "playwright", "test"],
+                timeout_s=300,
+                working_dir=node_dir,
+            )
 
-            if VerificationCategory.DEPENDENCY_CHECK in categories:
-                _add_cmd(
-                    VerificationCategory.DEPENDENCY_CHECK,
-                    f"Node dependency audit ({pm})",
-                    [pm, "audit", "--audit-level=high"],
-                    timeout_s=180,
-                    working_dir=node_dir,
-                )
+        if VerificationCategory.DEPENDENCY_CHECK in categories:
+            _add_cmd(
+                VerificationCategory.DEPENDENCY_CHECK,
+                f"Node dependency audit ({pm})",
+                [pm, "audit", "--audit-level=high"],
+                timeout_s=180,
+                working_dir=node_dir,
+            )
+
+    for ts_dir in selected_standalone_ts_dirs:
+        _add_cmd(
+            VerificationCategory.TYPECHECK,
+            "TypeScript typecheck",
+            ["npx", "tsc", "--noEmit"],
+            timeout_s=180,
+            working_dir=ts_dir,
+        )
 
     # -- Rust commands -------------------------------------------------------
-    if rust_dir is not None and _touches_dir(rust_dir):
+    for rust_dir in selected_rust_dirs:
         _add_cmd(
             VerificationCategory.BUILD,
             "Rust check",
@@ -673,7 +786,7 @@ def build_repo_verification_plan(
             )
 
     # -- .NET / C# commands --------------------------------------------------
-    if dotnet_dir is not None and _touches_dir(dotnet_dir):
+    for dotnet_dir in selected_dotnet_dirs:
         _add_cmd(
             VerificationCategory.BUILD,
             ".NET build",
@@ -699,7 +812,7 @@ def build_repo_verification_plan(
             )
 
     # -- Go commands ---------------------------------------------------------
-    if go_dir is not None and _touches_dir(go_dir):
+    for go_dir in selected_go_dirs:
         _add_cmd(
             VerificationCategory.BUILD,
             "Go build",
@@ -757,12 +870,21 @@ def build_repo_verification_plan(
                         cat = VerificationCategory.PERFORMANCE
                     else:
                         cat = VerificationCategory.UNIT_TESTS
+            try:
+                override_argv = _split_argv(cmd_str)
+            except ValueError as exc:
+                notes.append(
+                    f"ignored malformed .pragent.yaml verification.commands override for '{key_norm}': {exc}"
+                )
+                continue
+            if not override_argv:
+                continue
             _append_unique_category(categories, cat)
             override_cmd = VerificationCommand(
                 category=cat,
                 label=f"Repo override ({key_norm})",
                 command=cmd_str,
-                argv=_split_argv(cmd_str),
+                argv=override_argv,
                 timeout_s=300,
                 required=True,
                 working_dir=".",
@@ -784,7 +906,7 @@ def build_repo_verification_plan(
         VerificationCategory.INTEGRATION_TESTS,
         VerificationCategory.DEPENDENCY_CHECK,
     }
-    flags_lower = {str(f).strip().lower() for f in (impact_flags or ())}
+    flags_lower = {f.strip().lower() for f in flags}
     if (
         band in ("high", "critical")
         or any(c in strict_categories for c in categories)

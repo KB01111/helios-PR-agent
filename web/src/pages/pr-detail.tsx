@@ -219,9 +219,7 @@ export default function PrDetailPage() {
   };
 
   const reloadDetail = async () => {
-    await q.reload();
-    void fixesQ.reload();
-    void reloadWorkflow();
+    await Promise.all([q.reload(), fixesQ.reload(), reloadWorkflow()]);
   };
 
   const startReview = async (forceFull: boolean) => {
@@ -369,6 +367,8 @@ export default function PrDetailPage() {
         owner={parsed.owner}
         repo={parsed.repoName}
         prNumber={parsed.prNumber}
+        baseBranch={pr?.base_ref}
+        liveHeadSha={pr?.head_sha}
         onActionComplete={reloadDetail}
       />
 

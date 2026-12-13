@@ -71,8 +71,10 @@ import {
   inspectTaskNode,
   sandboxOutcomeTone,
   summarizeBudgetCost,
+  summarizeFixVerification,
   workStateMeta,
   type BudgetCostSummary,
+  type FixVerificationSummary,
   type StaleResponseGuard,
   type StaleResponseToken,
   type TaskNodeInspection,
@@ -94,8 +96,10 @@ export {
   inspectTaskNode,
   sandboxOutcomeTone,
   summarizeBudgetCost,
+  summarizeFixVerification,
   workStateMeta,
   type BudgetCostSummary,
+  type FixVerificationSummary,
   type StaleResponseGuard,
   type StaleResponseToken,
   type TaskNodeInspection,
@@ -254,6 +258,7 @@ function OperatorControls({
   owner,
   repo,
   prNumber,
+  baseBranch,
   currentBudgetMode,
   cancelled,
   apiOverride,
@@ -263,6 +268,7 @@ function OperatorControls({
   owner: string;
   repo: string;
   prNumber: number;
+  baseBranch?: string | null;
   currentBudgetMode: string | null;
   cancelled: boolean;
   apiOverride?: Api;
@@ -294,14 +300,22 @@ function OperatorControls({
     };
   }, []);
 
-  const runAction = async (key: string, fn: () => Promise<string>, refresh = true) => {
+  const runAction = async (
+    key: string,
+    fn: () => Promise<string | { ok: boolean; text: string }>,
+    refresh = true,
+  ) => {
     if (busyAction) return;
     setBusyAction(key);
     setFeedback(null);
     try {
-      const msg = await fn();
+      const outcome = await fn();
       if (!mounted.current) return;
-      setFeedback({ tone: "info", text: msg });
+      const ok = typeof outcome === "string" ? true : outcome.ok;
+      const text = typeof outcome === "string" ? outcome : outcome.text;
+      if (text) {
+        setFeedback({ tone: ok ? "info" : "danger", text });
+      }
       if (refresh && onActionComplete) await onActionComplete();
     } catch (e) {
       if (!mounted.current) return;
@@ -309,7 +323,7 @@ function OperatorControls({
     } finally {
       if (mounted.current) {
         setBusyAction(null);
-        setConfirmCancel(false);
+        if (key === "cancel") setConfirmCancel(false);
       }
     }
   };
@@ -357,12 +371,35 @@ function OperatorControls({
             disabled={!!busyAction && busyAction !== "verify"}
             onClick={() =>
               void runAction("verify", async () => {
-                const res = await api.workflowVerify(fullRepo, prNumber, { deeper: true });
-                return clean(res?.message) ?? clean(res?.status) ?? "Deeper verification requested.";
+                const res = await api.workflowVerify(fullRepo, prNumber, {});
+                const verification =
+                  res && typeof res.verification === "object" && res.verification !== null
+                    ? (res.verification as Record<string, unknown>)
+                    : null;
+                const ok =
+                  res?.ok !== false &&
+                  verification?.ok !== false &&
+                  verification?.cleaned_up !== false;
+                if (!ok) {
+                  const guidance =
+                    clean(verification?.operator_action) ??
+                    clean(verification?.error) ??
+                    clean(res?.message) ??
+                    clean(res?.detail) ??
+                    "Sandbox smoke test failed.";
+                  return { ok: false, text: guidance };
+                }
+                const note = clean(verification?.gate_note);
+                return {
+                  ok: true,
+                  text: note
+                    ? `Sandbox smoke test passed (smoke-only: ${note}).`
+                    : (clean(res?.message) ?? "Sandbox smoke test passed (smoke-only; does not verify PR commit)."),
+                };
               })
             }
           >
-            <Terminal /> Deeper verification
+            <Terminal /> Sandbox smoke test
           </Button>
           <div className="inline-flex items-center gap-1">
             <label htmlFor={`budget-profile-${prNumber}`} className="sr-only">
@@ -405,12 +442,29 @@ function OperatorControls({
               void runAction(
                 "enforcement",
                 async () => {
-                  const res = await api.mergeGateEnforcement(fullRepo);
+                  const targetBase = clean(baseBranch);
+                  const res = await (
+                    api.mergeGateEnforcement as (repo: string, branch?: string) => Promise<WorkflowEnforcement>
+                  )(fullRepo, targetBase ?? undefined);
+                  if (!mounted.current) return "";
+                  const auditedBranch = clean(res.branch);
                   onEnforcementResult(res);
-                  if (res.error) return `Enforcement check returned error: ${res.error}`;
+                  if (res.error) return { ok: false, text: `Enforcement check returned error: ${res.error}` };
+                  if (!targetBase) {
+                    const label = auditedBranch ?? "default branch";
+                    return res.enforcement_active
+                      ? `Branch "${label}" enforcement is active on GitHub (PR base branch unknown — informational only).`
+                      : `Branch "${label}" enforcement is not active on GitHub (PR base branch unknown — informational only).`;
+                  }
+                  if (auditedBranch && auditedBranch !== targetBase) {
+                    return {
+                      ok: false,
+                      text: `Enforcement audit returned branch "${auditedBranch}", which does not match PR base branch "${targetBase}".`,
+                    };
+                  }
                   return res.enforcement_active
-                    ? "GitHub branch/ruleset enforcement reported active."
-                    : "GitHub enforcement is not fully active — review missing requirements below.";
+                    ? `GitHub branch/ruleset enforcement reported active on "${targetBase}".`
+                    : `GitHub enforcement is not fully active on "${targetBase}" — review missing requirements below.`;
                 },
                 false,
               )
@@ -949,24 +1003,28 @@ function ExecutionAndRepairSection({
           </h3>
           <ul className="mt-2 grid gap-2 text-xs">
             {fixes.map((fx) => {
-              const verdict = clean(fx.verification_verdict);
-              const objections = Array.isArray(fx.verification_objections)
-                ? fx.verification_objections.filter((o): o is string => typeof o === "string" && !!o.trim())
-                : [];
+              const vSummary = summarizeFixVerification(fx);
               return (
                 <li key={fx.id} className="grid gap-1.5 rounded-lg border border-border/80 bg-surface-subtle/65 px-3 py-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <WorkStatePill state={classifyWorkState(fx.status)} labelOverride={humanize(fx.status)} />
-                      {verdict ? (
+                      {vSummary.overallVerdict ? (
                         <StatusPill
-                          tone={fixVerificationTone(verdict)}
-                          icon={fixVerificationTone(verdict) === "success" ? <CheckCircle aria-hidden="true" /> : undefined}
+                          tone={fixVerificationTone(vSummary.overallVerdict)}
+                          icon={
+                            fixVerificationTone(vSummary.overallVerdict) === "success" ? (
+                              <CheckCircle aria-hidden="true" />
+                            ) : undefined
+                          }
                         >
-                          verifier: {humanize(verdict)}
+                          verifier: {humanize(vSummary.overallVerdict)}
                         </StatusPill>
                       ) : (
                         <Badge>unverified</Badge>
+                      )}
+                      {vSummary.iterations != null && vSummary.iterations > 1 && (
+                        <Badge className="tabular-nums">{vSummary.iterations} attempts</Badge>
                       )}
                     </div>
                     <CodeChip copyText={fx.id}>{fx.id.slice(0, 10)}</CodeChip>
@@ -990,13 +1048,54 @@ function ExecutionAndRepairSection({
                       </a>
                     )}
                   </div>
-                  {objections.length > 0 && (
+                  {vSummary.files.length > 0 ? (
+                    <ul className="grid gap-1.5 border-t border-border/60 pt-1.5 text-[11px]">
+                      {vSummary.files.map((entry, idx) => {
+                        const entryVerdict = clean(entry.verdict);
+                        const entryObjections = Array.isArray(entry.objections)
+                          ? entry.objections.filter((o): o is string => typeof o === "string" && !!o.trim())
+                          : [];
+                        return (
+                          <li key={`${clean(entry.file) ?? "file"}-${idx}`} className="grid gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <StatusPill
+                                tone={fixVerificationTone(entryVerdict)}
+                                icon={
+                                  fixVerificationTone(entryVerdict) === "success" ? (
+                                    <CheckCircle aria-hidden="true" />
+                                  ) : undefined
+                                }
+                              >
+                                {entryVerdict ? humanize(entryVerdict) : "unverified"}
+                              </StatusPill>
+                              {clean(entry.file) && <CodeChip copyText={entry.file!}>{entry.file}</CodeChip>}
+                              {typeof entry.confidence === "number" && entry.confidence > 0 && (
+                                <span className="font-mono text-muted-foreground tabular-nums">
+                                  {Math.round(entry.confidence * 100)}%
+                                </span>
+                              )}
+                            </div>
+                            {entryObjections.length > 0 && (
+                              <ul className="list-disc space-y-0.5 pl-4 text-warning">
+                                {entryObjections.map((obj, j) => (
+                                  <li key={j}>{obj}</li>
+                                ))}
+                              </ul>
+                            )}
+                            {entry.available === false && clean(entry.reason) && (
+                              <p className="text-muted-foreground">{entry.reason}</p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : vSummary.legacyObjections.length > 0 ? (
                     <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-warning">
-                      {objections.map((obj, idx) => (
+                      {vSummary.legacyObjections.map((obj, idx) => (
                         <li key={idx}>{obj}</li>
                       ))}
                     </ul>
-                  )}
+                  ) : null}
                 </li>
               );
             })}
@@ -1031,41 +1130,77 @@ function ExecutionAndRepairSection({
             </div>
           ) : (
             <div className="mt-2 grid gap-2 text-xs">
-              {lastResult ? (
-                <div className="grid gap-1.5 rounded-lg border border-border/80 bg-surface-subtle/65 px-3 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-foreground">{clean(lastResult.provider) ?? "Sandbox run"}</span>
-                    <StatusPill
-                      tone={sandboxOutcomeTone(lastResult.outcome, lastResult.exit_code)}
-                      icon={
-                        sandboxOutcomeTone(lastResult.outcome, lastResult.exit_code) === "success" ? (
-                          <CheckCircle aria-hidden="true" />
-                        ) : undefined
-                      }
-                    >
-                      {clean(lastResult.outcome) ? humanize(lastResult.outcome!) : "outcome not reported"}
-                    </StatusPill>
+              {lastResult ? (() => {
+                const lrOk = typeof lastResult.ok === "boolean" ? lastResult.ok : undefined;
+                const lrGateSatisfied =
+                  typeof lastResult.execution_gate_satisfied === "boolean"
+                    ? lastResult.execution_gate_satisfied
+                    : undefined;
+                const lrSmokeVerified = lastResult.smoke_verified === true;
+                const lrGateNote = clean(lastResult.gate_note);
+                const lrOperatorAction = clean(lastResult.operator_action);
+                const probeFailed = lrOk === false || lastResult.cleaned_up === false;
+                const isCommitVerified =
+                  !probeFailed &&
+                  (lrGateSatisfied === true || clean(lastResult.outcome)?.toLowerCase() === "verified");
+                const isSmokeOnly =
+                  !isCommitVerified && (lrGateSatisfied === false || lrSmokeVerified || !!lrGateNote);
+                const tone = sandboxOutcomeTone(lastResult.outcome, lastResult.exit_code, {
+                  ok: lrOk,
+                  cleanedUp: lastResult.cleaned_up,
+                  smokeOnly: isSmokeOnly,
+                });
+                const rawOutcome = clean(lastResult.outcome);
+                const outcomeLabel = probeFailed
+                  ? rawOutcome && !/^(passed|pass|verified|verified_pass)$/i.test(rawOutcome)
+                    ? humanize(rawOutcome)
+                    : lastResult.cleaned_up === false
+                      ? "cleanup failed"
+                      : "failed"
+                  : rawOutcome
+                    ? humanize(rawOutcome)
+                    : "outcome not reported";
+                return (
+                  <div className="grid gap-1.5 rounded-lg border border-border/80 bg-surface-subtle/65 px-3 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">{clean(lastResult.provider) ?? "Sandbox run"}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isSmokeOnly && <Badge>smoke-only</Badge>}
+                        <StatusPill
+                          tone={tone}
+                          icon={tone === "success" ? <CheckCircle aria-hidden="true" /> : undefined}
+                        >
+                          {outcomeLabel}
+                        </StatusPill>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
+                      {clean(lastResult.commit_sha) && (
+                        <CodeChip copyText={lastResult.commit_sha!}>{lastResult.commit_sha!.slice(0, 8)}</CodeChip>
+                      )}
+                      {typeof lastResult.exit_code === "number" && (
+                        <span className={cn("tabular-nums", lastResult.exit_code !== 0 && "text-destructive")}>
+                          cmd exit {lastResult.exit_code}
+                        </span>
+                      )}
+                      {typeof lastResult.duration_s === "number" && (
+                        <span className="tabular-nums">{lastResult.duration_s.toFixed(1)}s</span>
+                      )}
+                      {typeof lastResult.cleaned_up === "boolean" && (
+                        <Badge tone={lastResult.cleaned_up ? "neutral" : "warning"}>
+                          {lastResult.cleaned_up ? "cleaned up" : "teardown pending"}
+                        </Badge>
+                      )}
+                    </div>
+                    {lrOperatorAction && (
+                      <p className={cn("text-[11px]", probeFailed ? "text-destructive" : "text-muted-foreground")}>
+                        {lrOperatorAction}
+                      </p>
+                    )}
+                    {lrGateNote && <p className="text-[11px] text-muted-foreground">{lrGateNote}</p>}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
-                    {clean(lastResult.commit_sha) && (
-                      <CodeChip copyText={lastResult.commit_sha!}>{lastResult.commit_sha!.slice(0, 8)}</CodeChip>
-                    )}
-                    {typeof lastResult.exit_code === "number" && (
-                      <span className={cn("tabular-nums", lastResult.exit_code !== 0 && "text-destructive")}>
-                        exit {lastResult.exit_code}
-                      </span>
-                    )}
-                    {typeof lastResult.duration_s === "number" && (
-                      <span className="tabular-nums">{lastResult.duration_s.toFixed(1)}s</span>
-                    )}
-                    {typeof lastResult.cleaned_up === "boolean" && (
-                      <Badge tone={lastResult.cleaned_up ? "neutral" : "warning"}>
-                        {lastResult.cleaned_up ? "cleaned up" : "teardown pending"}
-                      </Badge>
-                    )}
-                  </div>
-                </div>
-              ) : (
+                );
+              })() : (
                 <p className="text-muted-foreground">Sandbox configured — no execution result recorded for this head yet.</p>
               )}
 
@@ -1197,8 +1332,17 @@ function BudgetCostSection({ budget }: { budget: WorkflowBudget | null | undefin
 
 /* ------------------------------------------- GitHub Enforcement Card */
 
-function EnforcementBlock({ enforcement }: { enforcement: WorkflowEnforcement | null | undefined }) {
+function EnforcementBlock({
+  enforcement,
+  baseBranch,
+}: {
+  enforcement: WorkflowEnforcement | null | undefined;
+  baseBranch?: string | null;
+}) {
   if (!enforcement) return null;
+  const auditedBranch = clean(enforcement.branch);
+  const targetBase = clean(baseBranch);
+  const matchesPrBase = !!targetBase && (!auditedBranch || auditedBranch === targetBase);
   const missing = Array.isArray(enforcement.missing_requirements)
     ? enforcement.missing_requirements.filter((x): x is string => typeof x === "string" && !!x.trim())
     : [];
@@ -1209,7 +1353,9 @@ function EnforcementBlock({ enforcement }: { enforcement: WorkflowEnforcement | 
   return (
     <div className="mt-3 rounded-lg border border-border/80 bg-surface-subtle/60 px-3 py-2.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-medium text-foreground">GitHub branch / ruleset enforcement</span>
+        <span className="font-medium text-foreground">
+          GitHub branch / ruleset enforcement{auditedBranch ? ` (${auditedBranch})` : ""}
+        </span>
         {clean(enforcement.error) ? (
           <StatusPill tone="danger">Check failed</StatusPill>
         ) : enforcement.enforcement_active ? (
@@ -1220,6 +1366,13 @@ function EnforcementBlock({ enforcement }: { enforcement: WorkflowEnforcement | 
           <StatusPill tone="neutral">Not checked</StatusPill>
         )}
       </div>
+      {!matchesPrBase && (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          {targetBase
+            ? `Branch-specific audit for "${auditedBranch ?? "unknown"}" does not match PR base "${targetBase}" — not used as PR verdict.`
+            : "Branch-specific audit only (PR base branch unknown — not used as PR verdict)."}
+        </p>
+      )}
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         {typeof enforcement.check_required === "boolean" && (
           <Badge tone={enforcement.check_required ? "info" : "warning"}>
@@ -1266,6 +1419,8 @@ export function PrIntelligence({
   owner,
   repo,
   prNumber,
+  baseBranch = null,
+  liveHeadSha = null,
   apiOverride,
   onActionComplete,
 }: {
@@ -1275,14 +1430,28 @@ export function PrIntelligence({
   owner?: string;
   repo?: string;
   prNumber?: number;
+  baseBranch?: string | null;
+  liveHeadSha?: string | null;
   apiOverride?: Api;
   onActionComplete?: () => void | Promise<void>;
 }) {
-  const [liveEnforcement, setLiveEnforcement] = useState<WorkflowEnforcement | null>(null);
+  const scopeKey = `${clean(owner) ?? ""}/${clean(repo) ?? ""}#${prNumber ?? ""}`;
+  const [liveEnforcementState, setLiveEnforcementState] = useState<{
+    result: WorkflowEnforcement;
+    scopeKey: string;
+    dataRef: WorkflowIntelligence | null | undefined;
+  } | null>(null);
 
-  useEffect(() => {
-    setLiveEnforcement(null);
-  }, [owner, repo, prNumber]);
+  const liveEnforcement =
+    liveEnforcementState &&
+    liveEnforcementState.scopeKey === scopeKey &&
+    liveEnforcementState.dataRef === data
+      ? liveEnforcementState.result
+      : null;
+
+  const handleEnforcementResult = (result: WorkflowEnforcement) => {
+    setLiveEnforcementState({ result, scopeKey, dataRef: data });
+  };
 
   if (loading && data == null) {
     return (
@@ -1302,7 +1471,23 @@ export function PrIntelligence({
   }
 
   const canOperate = !!clean(owner) && !!clean(repo) && typeof prNumber === "number" && prNumber > 0;
-  const effectiveEnforcement = liveEnforcement ?? data?.enforcement ?? null;
+  const normalizedBase = clean(baseBranch);
+  const liveMatchesBase =
+    !!liveEnforcement &&
+    !!normalizedBase &&
+    (!clean(liveEnforcement.branch) || clean(liveEnforcement.branch) === normalizedBase);
+  const cachedMatchesBase =
+    !!data?.enforcement &&
+    !!normalizedBase &&
+    (!clean(data.enforcement.branch) || clean(data.enforcement.branch) === normalizedBase);
+  const effectiveEnforcement =
+    liveEnforcement && (liveMatchesBase || !cachedMatchesBase)
+      ? liveEnforcement
+      : (data?.enforcement ?? liveEnforcement ?? null);
+  const effectiveEnforcementMatchesPrBase =
+    !!effectiveEnforcement &&
+    !!normalizedBase &&
+    (!clean(effectiveEnforcement.branch) || clean(effectiveEnforcement.branch) === normalizedBase);
 
   if (!data || !hasWorkflowData(data)) {
     return (
@@ -1315,14 +1500,15 @@ export function PrIntelligence({
             owner={owner!}
             repo={repo!}
             prNumber={prNumber!}
+            baseBranch={normalizedBase}
             currentBudgetMode={null}
             cancelled={false}
             apiOverride={apiOverride}
-            onEnforcementResult={setLiveEnforcement}
+            onEnforcementResult={handleEnforcementResult}
             onActionComplete={onActionComplete}
           />
         )}
-        {effectiveEnforcement && <EnforcementBlock enforcement={effectiveEnforcement} />}
+        {effectiveEnforcement && <EnforcementBlock enforcement={effectiveEnforcement} baseBranch={normalizedBase} />}
         {specialists ? (
           <div className="mt-3 border-t border-border/70 pt-3">
             <SpecialistPasses specialists={specialists} />
@@ -1343,6 +1529,8 @@ export function PrIntelligence({
   const statusStr = clean(data.status);
   const workState = data.cancelled ? "failed" : statusStr ? classifyWorkState(statusStr) : null;
   const headSha = clean(data.head_sha);
+  const liveHead = clean(liveHeadSha);
+  const headMismatch = !!liveHead && !!headSha && liveHead.toLowerCase() !== headSha.toLowerCase();
   const baseSha = clean(data.base_sha);
   const riskBand = clean(data.risk_band);
   const gaps = (Array.isArray(data.coverage_gaps) ? data.coverage_gaps : []).filter(
@@ -1395,12 +1583,14 @@ export function PrIntelligence({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {effectiveEnforcement && (
+          {effectiveEnforcement && effectiveEnforcementMatchesPrBase && (
             <Badge tone={effectiveEnforcement.enforcement_active ? "info" : "warning"}>
               {effectiveEnforcement.enforcement_active ? "GitHub enforced" : "GitHub unenforced"}
             </Badge>
           )}
-          {gateStatus ? (
+          {headMismatch ? (
+            <StatusPill tone="warning">Pending new head</StatusPill>
+          ) : gateStatus ? (
             <StatusPill tone={gateTone} icon={isMergeReady ? <CheckCircle aria-hidden="true" /> : undefined}>
               {gateStatus}
             </StatusPill>
@@ -1483,10 +1673,11 @@ export function PrIntelligence({
           owner={owner!}
           repo={repo!}
           prNumber={prNumber!}
+          baseBranch={normalizedBase}
           currentBudgetMode={budgetMode}
           cancelled={data.cancelled === true}
           apiOverride={apiOverride}
-          onEnforcementResult={setLiveEnforcement}
+          onEnforcementResult={handleEnforcementResult}
           onActionComplete={onActionComplete}
         />
       )}
@@ -1585,7 +1776,18 @@ export function PrIntelligence({
               </span>
             ) : null}
           </h3>
-          {!gateStatus && blockers.length === 0 && incomplete.length === 0 ? (
+          {headMismatch ? (
+            <div className="mt-2 grid gap-2 text-xs">
+              <p className="flex flex-wrap items-center gap-2">
+                <span className="text-muted-foreground">Status:</span>
+                <StatusPill tone="warning">Pending sync for {liveHead!.slice(0, 8)}</StatusPill>
+              </p>
+              <p className="text-muted-foreground">
+                Stored workflow gate is for head <code className="font-mono">{headSha!.slice(0, 8)}</code>; waiting for
+                workflow state to update for live PR head <code className="font-mono">{liveHead!.slice(0, 8)}</code>.
+              </p>
+            </div>
+          ) : !gateStatus && blockers.length === 0 && incomplete.length === 0 ? (
             <p className="mt-2 text-xs text-muted-foreground">Gate status unknown — no gate reported for this PR.</p>
           ) : (
             <div className="mt-2 grid gap-2.5 text-xs">
@@ -1637,7 +1839,7 @@ export function PrIntelligence({
               )}
             </div>
           )}
-          <EnforcementBlock enforcement={effectiveEnforcement} />
+          <EnforcementBlock enforcement={effectiveEnforcement} baseBranch={normalizedBase} />
         </section>
 
         <section aria-label="Coverage">

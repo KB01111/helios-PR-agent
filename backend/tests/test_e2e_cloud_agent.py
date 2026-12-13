@@ -694,7 +694,8 @@ def test_production_security_and_reliability_hardening(monkeypatch):
     t_resp = client.post("/events/ticket", headers=auth)
     assert t_resp.status_code == 200
     ticket = t_resp.json()["ticket"]
-    assert store.rget(f"streamticket:{ticket}") == "1"
+    ticket_rec = store.rget_json(f"streamticket:{ticket}")
+    assert isinstance(ticket_rec, dict) and ticket_rec.get("tenant_id") == "default"
     assert main._consume_stream_ticket(ticket) is True
     assert main._consume_stream_ticket(ticket) is False  # replay rejected!
     assert main._consume_stream_ticket("../bad") is False

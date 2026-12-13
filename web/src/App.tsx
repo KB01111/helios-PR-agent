@@ -345,6 +345,8 @@ function Shell({ me }: { me: Me }) {
   const activeReviews = useActiveReviews();
   const drawerRef = useRef<HTMLElement | null>(null);
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
   const isCallback = path === "/github-app/callback";
   const prMatch = /^\/pulls\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path);
   const isPrDetail = prMatch !== null;
@@ -365,17 +367,29 @@ function Shell({ me }: { me: Me }) {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((v) => !v);
+        setPaletteOpen((v) => {
+          if (!v) setOpen(false);
+          return !v;
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Mobile drawer: keep keyboard focus inside it, close on Escape, and restore
-  // focus to the menu button. Mirrors the Dialog primitive's behaviour.
+  // Mobile drawer: keep keyboard focus inside it, close on Escape or desktop breakpoint,
+  // and restore focus to the menu button. Mirrors the Dialog primitive's behaviour.
   useEffect(() => {
     if (!open) return;
+    const desktopMq = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 768px)") : null;
+    if (desktopMq?.matches) {
+      setOpen(false);
+      return;
+    }
+    const onDesktopChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setOpen(false);
+    };
+    desktopMq?.addEventListener?.("change", onDesktopChange);
     const drawer = drawerRef.current;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusables = () =>
@@ -388,6 +402,7 @@ function Shell({ me }: { me: Me }) {
         : [];
     (focusables()[0] ?? drawer)?.focus();
     const onKey = (e: KeyboardEvent) => {
+      if (paletteOpenRef.current) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);
@@ -420,7 +435,10 @@ function Shell({ me }: { me: Me }) {
     return () => {
       document.body.style.overflow = "";
       window.removeEventListener("keydown", onKey);
-      (previous ?? menuButtonRef.current)?.focus();
+      desktopMq?.removeEventListener?.("change", onDesktopChange);
+      if (!paletteOpenRef.current && !desktopMq?.matches) {
+        (previous ?? menuButtonRef.current)?.focus();
+      }
     };
   }, [open]);
 
@@ -610,7 +628,10 @@ function Shell({ me }: { me: Me }) {
             {/* Cmd+K Search Trigger */}
             <button
               type="button"
-              onClick={() => setPaletteOpen(true)}
+              onClick={() => {
+                setOpen(false);
+                setPaletteOpen(true);
+              }}
               aria-label="Quick search"
               className="flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-subtle/80 px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:text-foreground sm:w-52 lg:w-64"
             >

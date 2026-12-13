@@ -268,7 +268,11 @@ def _evidence_match_strength(ev: Evidence, key: str, file: str) -> str | None:
     return None
 
 
-_POSITIVE_OUTCOMES = {"passed", "pass", "success", "succeeded", "ok"}
+_POSITIVE_OUTCOMES = {
+    "passed", "pass", "success", "succeeded", "ok",
+    "confirmed", "reproduced", "detected",
+}
+_LEGACY_ABSENT_OUTCOME_KINDS = frozenset({"check", "test_run"})
 
 
 def _evidence_confirms(ev: Evidence) -> bool:
@@ -276,13 +280,18 @@ def _evidence_confirms(ev: Evidence) -> bool:
 
     A check/test_run whose ``outcome`` is present but not a positive pass
     (not_executed/not_run/skipped/unknown/failed/...) corroborates at
-    most; it never confirms. Absent outcome keeps the legacy behaviour.
+    most; it never confirms. Absent outcome keeps legacy behaviour ONLY for
+    ``check`` and ``test_run``; newer confirmation kinds (``static_analysis``,
+    ``execution``, ``ci``, ``test``) require an explicit supporting outcome.
     """
     outcome = getattr(ev, "outcome", None)
     if outcome is None and isinstance(ev, dict):
         outcome = ev.get("outcome")
     if outcome is None:
-        return True
+        kind = getattr(ev, "kind", None)
+        if kind is None and isinstance(ev, dict):
+            kind = ev.get("kind")
+        return str(getattr(kind, "value", kind) or "").strip().lower() in _LEGACY_ABSENT_OUTCOME_KINDS
     return str(getattr(outcome, "value", outcome)).strip().lower() in _POSITIVE_OUTCOMES
 
 
@@ -390,7 +399,15 @@ def unify(
 
         corroborating = fresh if head_known else matched
         kinds: set[str] = {str(ev.kind) for ev in corroborating}
-        for d in members:
+        corroborating_members = (
+            [
+                d for d in members
+                if d.get("head_sha") is None or str(d.get("head_sha")) == str(effective_head)
+            ]
+            if head_known
+            else members
+        )
+        for d in corroborating_members:
             s = str(d.get("source") or "")
             if s in _EVIDENCE_KINDS:
                 kinds.add(s)

@@ -909,6 +909,7 @@ async def run_pr_fix(
             current_content = original
             applied_here = False
             needs_llm: list[tuple[str, dict[str, Any]]] = []
+            applied_suggestions: list[tuple[str, str]] = []
 
             # Sort findings bottom-to-top so line-number suggestions don't shift earlier lines
             ordered = sorted(
@@ -936,6 +937,7 @@ async def run_pr_fix(
                         current_content = patched
                         applied_here = True
                         fixed_fps.append(fp)
+                        applied_suggestions.append((fp, str(sugg)))
                         summaries.append(f"Applied suggestion for `{fitem.get('title', fp[:8])}` in `{file_path}`")
                         continue
                 needs_llm.append((fp, fitem))
@@ -961,6 +963,12 @@ async def run_pr_fix(
                 if llm_applied and patched != current_content:
                     current_content = patched
                     applied_here = True
+                    # Drop attribution for any line suggestion overwritten by the LLM/retry edit.
+                    norm_final = _norm_code_span(current_content)
+                    for s_fp, s_patch in applied_suggestions:
+                        norm_sugg = _norm_code_span(s_patch)
+                        if norm_sugg and norm_sugg not in norm_final and s_fp in fixed_fps:
+                            fixed_fps.remove(s_fp)
                 summaries.extend(llm_summaries)
                 errors.extend(llm_errors)
 
@@ -981,6 +989,8 @@ async def run_pr_fix(
                 error="; ".join(errors)[:500] if errors else None,
                 author=author,
                 created_at=now_iso,
+                verification=verifications,
+                iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
             )
             return _save_fix_run(run)
 

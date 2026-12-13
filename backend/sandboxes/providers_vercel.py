@@ -76,12 +76,12 @@ class VercelSandboxProvider:
 
         sandbox_id = ""
         output = ""
-        async with httpx.AsyncClient(timeout=max(60.0, exec_timeout + 10.0)) as client:
-            # 1. Create sandbox
+        # 1. Create sandbox (dedicated 60s timeout so create never inherits long exec timeouts).
+        async with httpx.AsyncClient(timeout=60.0) as create_client:
             payload: dict[str, Any] = {"command": ["sleep", "600"]}
             if project_id:
                 payload["projectId"] = project_id
-            resp = await client.post(SANDBOX_API, headers=headers, params=params, json=payload)
+            resp = await create_client.post(SANDBOX_API, headers=headers, params=params, json=payload)
             if resp.status_code not in (200, 201, 202):
                 logs.append(f"vercel_sandbox: create failed HTTP {resp.status_code}.")
                 raise RuntimeError(f"sandbox create HTTP {resp.status_code}")
@@ -92,14 +92,15 @@ class VercelSandboxProvider:
             if not sandbox_id:
                 raise RuntimeError("sandbox create returned no id")
 
-            # 2. Exec agent steps — teardown is guaranteed in finally on failure/timeout/cancel.
-            try:
-                exec_payload: dict[str, Any] = {"command": ["sh", "-c", script]}
-                if github_token:
-                    # Pass GitHub token strictly via env (never interpolated into argv/URLs).
-                    exec_payload["env"] = {"GH_TOKEN": github_token}
+        # 2. Exec agent steps — teardown is guaranteed in finally on failure/timeout/cancel.
+        try:
+            exec_payload: dict[str, Any] = {"command": ["sh", "-c", script]}
+            if github_token:
+                # Pass GitHub token strictly via env (never interpolated into argv/URLs).
+                exec_payload["env"] = {"GH_TOKEN": github_token}
+            async with httpx.AsyncClient(timeout=max(60.0, exec_timeout + 10.0)) as exec_client:
                 exec_resp = await asyncio.wait_for(
-                    client.post(
+                    exec_client.post(
                         f"{SANDBOX_API}/{sandbox_id}/exec",
                         headers=headers,
                         params=params,
@@ -107,40 +108,41 @@ class VercelSandboxProvider:
                     ),
                     timeout=exec_timeout,
                 )
-                if exec_resp.status_code in (200, 201):
-                    edata = exec_resp.json() if exec_resp.content else {}
-                    exit_code = edata.get("exitCode", edata.get("exit_code"))
-                    if type(exit_code) is not int or exit_code != 0:
-                        logs.append(f"vercel_sandbox: exec exit code {exit_code if type(exit_code) is int else 'unavailable'}.")
-                        raise RuntimeError("sandbox exec did not succeed")
-                    output = _scrub(edata.get("output") or edata.get("stdout") or "")
-                    logs.append("vercel_sandbox: exec ok.")
-                else:
-                    logs.append(f"vercel_sandbox: exec HTTP {exec_resp.status_code}.")
-                    output = _scrub(exec_resp.text)
-                    # Honest failure: caller (run) falls back to review-only
-                    # instead of reporting a failed exec as completed.
-                    raise RuntimeError(f"sandbox exec HTTP {exec_resp.status_code}")
-            except asyncio.TimeoutError:
-                logs.append("vercel_sandbox: exec timed out.")
-                raise RuntimeError("sandbox exec timed out")
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                logs.append(f"vercel_sandbox: exec error ({type(exc).__name__}).")
-                raise
-            finally:
-                # 3. Teardown always runs, on its own client and task, so
-                # cancellation/timeout/error (or closing this client) can't interrupt it.
-                if sandbox_id:
-                    task = asyncio.ensure_future(
-                        _teardown(sandbox_id, headers, params, logs)
-                    )
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        await asyncio.wait({task}, timeout=20)
-                        raise
+            if exec_resp.status_code in (200, 201):
+                edata = exec_resp.json() if exec_resp.content else {}
+                exit_code = edata.get("exitCode", edata.get("exit_code"))
+                valid_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                if not valid_exit or exit_code != 0:
+                    logs.append(f"vercel_sandbox: exec exit code {exit_code if valid_exit else 'unavailable'}.")
+                    raise RuntimeError("sandbox exec did not succeed")
+                output = _scrub(edata.get("output") or edata.get("stdout") or "")
+                logs.append("vercel_sandbox: exec ok.")
+            else:
+                logs.append(f"vercel_sandbox: exec HTTP {exec_resp.status_code}.")
+                output = _scrub(exec_resp.text)
+                # Honest failure: caller (run) falls back to review-only
+                # instead of reporting a failed exec as completed.
+                raise RuntimeError(f"sandbox exec HTTP {exec_resp.status_code}")
+        except asyncio.TimeoutError:
+            logs.append("vercel_sandbox: exec timed out.")
+            raise RuntimeError("sandbox exec timed out")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            logs.append(f"vercel_sandbox: exec error ({type(exc).__name__}).")
+            raise
+        finally:
+            # 3. Teardown always runs, on its own client and task, so
+            # cancellation/timeout/error (or closing this client) can't interrupt it.
+            if sandbox_id:
+                task = asyncio.ensure_future(
+                    _teardown(sandbox_id, headers, params, logs)
+                )
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await asyncio.wait({task}, timeout=20)
+                    raise
 
         logs.extend(output.splitlines()[:50])
         return {
@@ -191,7 +193,7 @@ trap 'rm -f "$capture_status_file" "$git_askpass_file"' 0
 export GIT_ASKPASS="$git_askpass_file" GIT_TERMINAL_PROMPT=0
 """
 
-_GIT_ASKPASS_CLEANUP = 'unset GH_TOKEN GIT_ASKPASS; rm -f "$git_askpass_file"; '
+_GIT_ASKPASS_CLEANUP = '{ unset GH_TOKEN GIT_ASKPASS; rm -f "$git_askpass_file"; } && '
 
 
 def _build_command(agent_config: dict, pr_context: dict) -> str:

@@ -71,6 +71,8 @@ class UpstashBoxProvider:
 
         started = time.monotonic()
         box = await AsyncEphemeralBox.create(**create_kwargs)
+        text = ""
+        elapsed = 0.0
         async with box:
             try:
                 try:
@@ -88,15 +90,6 @@ class UpstashBoxProvider:
                 elapsed = time.monotonic() - started
                 logs.append(f"upstash_box: exec ok ({len(text)} chars output).")
                 logs.extend(text.splitlines()[:50])
-                return {
-                    "provider": "upstash_box",
-                    "status": "completed",
-                    "logs": [_scrub(line) for line in logs],
-                    "diff": text[:DIFF_TRUNCATE],
-                    "executed_sha": pr_context.get("sha"),
-                    "cpu_seconds": round(elapsed, 2),
-                    "pr_comment_posted": False,
-                }
             finally:
                 delete_task = asyncio.ensure_future(box.delete())
                 try:
@@ -107,6 +100,15 @@ class UpstashBoxProvider:
                     raise
                 except Exception:
                     logs.append("upstash_box: Box cleanup deferred to the sandbox TTL.")
+        return {
+            "provider": "upstash_box",
+            "status": "completed",
+            "logs": [_scrub(line) for line in logs],
+            "diff": text[:DIFF_TRUNCATE],
+            "executed_sha": pr_context.get("sha"),
+            "cpu_seconds": round(elapsed, 2),
+            "pr_comment_posted": False,
+        }
 
     async def _review_fallback(self, agent_config: dict, pr_context: dict,
                                logs: list[str]) -> dict:
@@ -138,7 +140,7 @@ trap 'rm -f "$capture_status_file" "$git_askpass_file"' 0
 export GIT_ASKPASS="$git_askpass_file" GIT_TERMINAL_PROMPT=0
 """
 
-_GIT_ASKPASS_CLEANUP = 'unset GH_TOKEN GIT_ASKPASS; rm -f "$git_askpass_file"; '
+_GIT_ASKPASS_CLEANUP = '{ unset GH_TOKEN GIT_ASKPASS; rm -f "$git_askpass_file"; } && '
 
 
 def _build_script(agent_config: dict, pr_context: dict) -> str:

@@ -200,6 +200,7 @@ class _NonReentrantRecordingBackend(InMemoryBackend):
         super().__init__()
         self._strict_locks: dict[str, threading.Lock] = {}
         self.acquired_keys: list[str] = []
+        self.contention_keys: list[str] = []
 
     @contextlib.contextmanager
     def lock(self, key: str):
@@ -207,6 +208,7 @@ class _NonReentrantRecordingBackend(InMemoryBackend):
             lk = self._strict_locks.setdefault(key, threading.Lock())
         acquired = lk.acquire(blocking=False)
         if not acquired:
+            self.contention_keys.append(key)
             raise RuntimeError(f"Non-reentrant double-lock detected on key {key!r}")
         self.acquired_keys.append(key)
         try:
@@ -233,6 +235,7 @@ def test_taskmaster_unified_head_lock_no_double_lock_and_metadata_propagation():
     assert created is True
     assert "wfheadlock:acme/helios:7" in backend.acquired_keys
     assert not any(k.startswith("wflock:pointer:") for k in backend.acquired_keys)
+    assert backend.contention_keys == []
 
     # supersede_on_new_head propagates optional metadata kwargs and never double-locks
     old = tm.supersede_on_new_head(
@@ -253,6 +256,7 @@ def test_taskmaster_unified_head_lock_no_double_lock_and_metadata_propagation():
     assert cur.repo_id == 404
     assert cur.base_sha == "base-2"
     assert cur.budget_mode == "PRECISE"
+    assert backend.contention_keys == []
 
     # A -> B -> A revisit also propagates metadata kwargs cleanly
     tm.supersede_on_new_head(
@@ -277,6 +281,7 @@ def test_taskmaster_unified_head_lock_no_double_lock_and_metadata_propagation():
     sup_base = tm.supersede_on_base_change("Acme/Helios", 7, "sha-1", "base-4")
     assert sup_base is not None and sup_base.stage is Stage.SUPERSEDED
     assert not any(k.startswith("wflock:pointer:") for k in backend.acquired_keys)
+    assert backend.contention_keys == []
 
     # update_metadata updates only non-None allowed fields safely under wflock:{task_id}
     live = tm.current_task("Acme/Helios", 7)

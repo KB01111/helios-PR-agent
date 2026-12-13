@@ -2,8 +2,10 @@
 // Kept framework-free so Vitest tests run directly in Node without loading UI icon bundles.
 import type { Tone } from "../components/ui";
 import type {
+  FixVerification,
   WorkflowBudget,
   WorkflowBudgetMode,
+  WorkflowFix,
   WorkflowIntelligence,
   WorkflowTaskGraph,
   WorkflowTaskNode,
@@ -125,6 +127,8 @@ export function classifyWorkState(raw: string | null | undefined): WorkState {
   }
   if (
     s === "failed" ||
+    s === "dead_letter" ||
+    s === "deadletter" ||
     s === "error" ||
     s === "crashed" ||
     s === "rejected" ||
@@ -196,24 +200,84 @@ export function gateStatusTone(status: string | null | undefined): Tone {
 
 /**
  * Strict sandbox execution tone: ONLY `"verified"` or explicit passing execution with exit_code === 0
- * gets `"success"`. Summary-only or missing-exit outcomes never get `"success"`.
+ * gets `"success"`, and only when overall probe success / cleanup did not fail and the result is not smoke-only.
+ * Summary-only or missing-exit outcomes never get `"success"`.
  */
-export function sandboxOutcomeTone(outcome: string | null | undefined, exitCode?: number | null): Tone {
+export function sandboxOutcomeTone(
+  outcome: string | null | undefined,
+  exitCode?: number | null,
+  opts?: { ok?: boolean | null; cleanedUp?: boolean | null; smokeOnly?: boolean },
+): Tone {
+  if (opts?.ok === false || opts?.cleanedUp === false) return "danger";
   const s = (outcome ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (!s) {
     if (typeof exitCode === "number" && exitCode !== 0) return "danger";
     return "neutral";
   }
   if (s === "verified" || s === "verified_pass") {
-    return typeof exitCode === "number" && exitCode !== 0 ? "danger" : "success";
+    if (typeof exitCode === "number" && exitCode !== 0) return "danger";
+    return opts?.smokeOnly ? "info" : "success";
   }
   if ((s === "passed" || s === "pass") && exitCode === 0) {
-    return "success";
+    return opts?.smokeOnly ? "info" : "success";
   }
   if (typeof exitCode === "number" && exitCode !== 0) return "danger";
   if (/fail|error|crash|reject|cancel/.test(s)) return "danger";
   if (/unavailable|disabled|unconfigured|skipped|unknown/.test(s)) return "neutral";
   return "warning";
+}
+
+const FIX_VERDICT_RANK: Record<string, number> = {
+  not_fixed: 5,
+  failed: 5,
+  rejected: 5,
+  partial: 4,
+  needs_execution: 4,
+  human_required: 4,
+  stale: 4,
+  unverified: 3,
+  fixed: 2,
+  completed: 2,
+  review_only: 2,
+  verified: 1,
+  sandbox_verified: 1,
+};
+
+export interface FixVerificationSummary {
+  overallVerdict: string | null;
+  files: FixVerification[];
+  iterations: number | null;
+  legacyObjections: string[];
+}
+
+/** Extract per-file verification evidence from FixRun.verification[], falling back to legacy fields when absent. */
+export function summarizeFixVerification(fx: WorkflowFix): FixVerificationSummary {
+  const rawList = (fx as { verification?: unknown }).verification;
+  const files = Array.isArray(rawList)
+    ? rawList.filter((v): v is FixVerification => !!v && typeof v === "object")
+    : [];
+  const rawIterations = (fx as { iterations?: unknown }).iterations;
+  const iterations = typeof rawIterations === "number" && Number.isFinite(rawIterations) ? rawIterations : null;
+  if (files.length > 0) {
+    let worstVerdict: string | null = null;
+    let worstRank = 0;
+    for (const entry of files) {
+      const v = clean(entry.verdict);
+      if (!v) continue;
+      const key = v.toLowerCase().replace(/[\s-]+/g, "_");
+      const rank = FIX_VERDICT_RANK[key] ?? 3;
+      if (rank >= worstRank) {
+        worstRank = rank;
+        worstVerdict = v;
+      }
+    }
+    return { overallVerdict: worstVerdict, files, iterations, legacyObjections: [] };
+  }
+  const legacyVerdict = clean(fx.verification_verdict);
+  const legacyObjections = Array.isArray(fx.verification_objections)
+    ? fx.verification_objections.filter((o): o is string => typeof o === "string" && !!o.trim())
+    : [];
+  return { overallVerdict: legacyVerdict, files: [], iterations, legacyObjections };
 }
 
 /**

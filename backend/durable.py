@@ -229,8 +229,48 @@ def lease_alive(run_id: str) -> bool:
     return bool(store.rget(_lease_key(run_id)))
 
 
+def resubmit_orphan_workflows() -> int:
+    """Re-submit staged workflow handoffs the durable worker never accepted."""
+    if not enabled():
+        return 0
+    if os.getenv("HELIOS_WORKFLOW_SHADOW_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return 0
+    count = 0
+    try:
+        keys = store.rkeys("durablewf:*")
+    except Exception as exc:
+        log.warning("orphan workflow scan failed: %s", exc)
+        return 0
+    if not keys:
+        return 0
+    try:
+        from workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+    tm = TaskMaster(StoreTaskBackend(store))
+    now = time.time()
+    for key in keys:
+        task_id = key.split(":", 1)[1]
+        staged = store.rget_json(key)
+        if not isinstance(staged, dict) or store.rget(_workflow_submitted_key(task_id)):
+            continue
+        if now - float(staged.get("staged_at") or 0) < ORPHAN_AFTER_S:
+            continue
+        rec = tm.get_task(task_id)
+        if rec is None or rec.cancelled or rec.stage in TERMINAL_STAGES:
+            store.rdelete(key)
+            continue
+        current = tm.current_task(rec.repo, rec.pr_number)
+        if current is not None and current.task_id != rec.task_id:
+            store.rdelete(key)
+            continue
+        if submit_workflow(task_id):
+            count += 1
+    return count
+
+
 def resubmit_orphans() -> int:
-    """Re-submit staged jobs the worker never accepted (the process died between staging and submitting)."""
+    """Re-submit staged jobs and workflows the worker never accepted (the process died between staging and submitting)."""
     if not enabled():
         return 0
     count = 0
@@ -238,7 +278,7 @@ def resubmit_orphans() -> int:
         keys = store.rkeys("durablejob:*")
     except Exception as exc:
         log.warning("orphan scan failed: %s", exc)
-        return 0
+        keys = []
     for key in keys:
         run_id = key.split(":", 1)[1]
         job = store.rget_json(key)
@@ -252,6 +292,7 @@ def resubmit_orphans() -> int:
             continue
         if submit(run_id):
             count += 1
+    count += resubmit_orphan_workflows()
     return count
 
 
@@ -294,13 +335,18 @@ def load_staged_workflow(task_id: str) -> dict[str, Any] | None:
     return raw
 
 
-def discard_workflow(task_id: str) -> None:
+def discard_workflow(task_id: str, *, raise_on_error: bool = False) -> None:
     """Clear staged workflow payload and submitted marker."""
+    first_exc: Exception | None = None
     for key in (workflow_key(task_id), _workflow_submitted_key(task_id)):
         try:
             store.rdelete(key)
         except Exception as exc:
             log.warning("could not clear %s: %s", key, exc)
+            if first_exc is None:
+                first_exc = exc
+    if raise_on_error and first_exc is not None:
+        raise first_exc
 
 
 def submit_workflow(task_id: str, max_age_s: int | None = None) -> bool:
