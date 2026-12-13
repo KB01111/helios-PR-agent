@@ -1077,28 +1077,39 @@ def handle_late_finding(
 
     task_invalidated = False
     invalidated_task_id: str | None = None
+    replacement_task_id: str | None = None
     task_conflict: dict[str, Any] | None = None
     if should_reopen and taskmaster is not None:
-        rec = None
-        if hasattr(taskmaster, "current_task"):
-            cur = taskmaster.current_task(repo, pr_int)
-            if cur is not None and str(getattr(cur, "head_sha", "")).lower() == head_norm:
-                rec = cur
-        if rec is None and hasattr(taskmaster, "task_id_for") and hasattr(taskmaster, "get_task"):
-            tid = taskmaster.task_id_for(repo, pr_int, head_sha)
-            rec = taskmaster.get_task(tid)
-        if rec is not None and str(getattr(rec.stage, "value", rec.stage)) == "MERGE_READY":
-            res = taskmaster.transition(
-                rec.task_id,
-                "SUPERSEDED",
-                expected_version=rec.version,
-                reason="late_finding_reopen",
+        if callable(getattr(taskmaster, "reopen_for_late_finding", None)):
+            old_rec, new_rec = taskmaster.reopen_for_late_finding(
+                repo, pr_int, head_sha, reason="late_finding_reopen"
             )
-            if isinstance(res, dict) and "conflict" in res:
-                task_conflict = res
-            else:
+            if old_rec is not None:
                 task_invalidated = True
-                invalidated_task_id = rec.task_id
+                invalidated_task_id = old_rec.task_id
+            if new_rec is not None:
+                replacement_task_id = new_rec.task_id
+        else:
+            rec = None
+            if hasattr(taskmaster, "current_task"):
+                cur = taskmaster.current_task(repo, pr_int)
+                if cur is not None and str(getattr(cur, "head_sha", "")).lower() == head_norm:
+                    rec = cur
+            if rec is None and hasattr(taskmaster, "task_id_for") and hasattr(taskmaster, "get_task"):
+                tid = taskmaster.task_id_for(repo, pr_int, head_sha)
+                rec = taskmaster.get_task(tid)
+            if rec is not None and str(getattr(rec.stage, "value", rec.stage)) == "MERGE_READY":
+                res = taskmaster.transition(
+                    rec.task_id,
+                    "SUPERSEDED",
+                    expected_version=rec.version,
+                    reason="late_finding_reopen",
+                )
+                if isinstance(res, dict) and "conflict" in res:
+                    task_conflict = res
+                else:
+                    task_invalidated = True
+                    invalidated_task_id = rec.task_id
 
     ledger_recorded = False
     if should_reopen:
@@ -1116,6 +1127,18 @@ def handle_late_finding(
                 except ImportError:
                     from workflow.context import LedgerEvent  # type: ignore[no-redef]
                 ev_id = f"late-reopen:{head_norm}:{normalized.fingerprint}"
+                ledger_payload: dict[str, Any] = {
+                    "provider": normalized.provider,
+                    "severity": normalized.severity,
+                    "fingerprint": normalized.fingerprint,
+                    "source_type": normalized.source_type,
+                    "source_url": normalized.source_url,
+                    "task_invalidated": task_invalidated,
+                    "task_id": invalidated_task_id,
+                    "reopened": True,
+                }
+                if replacement_task_id is not None:
+                    ledger_payload["replacement_task_id"] = replacement_task_id
                 target_ledger.append_event(
                     repo,
                     pr_int,
@@ -1124,16 +1147,7 @@ def handle_late_finding(
                         event_id=ev_id,
                         kind="late_finding_reopen",
                         idempotency_key=ev_id,
-                        payload={
-                            "provider": normalized.provider,
-                            "severity": normalized.severity,
-                            "fingerprint": normalized.fingerprint,
-                            "source_type": normalized.source_type,
-                            "source_url": normalized.source_url,
-                            "task_invalidated": task_invalidated,
-                            "task_id": invalidated_task_id,
-                            "reopened": True,
-                        },
+                        payload=ledger_payload,
                     ),
                 )
                 ledger_recorded = True
@@ -1151,6 +1165,7 @@ def handle_late_finding(
         "persisted": persisted,
         "task_invalidated": task_invalidated,
         "task_id": invalidated_task_id,
+        "replacement_task_id": replacement_task_id,
         "ledger_event_recorded": ledger_recorded,
     }
     if task_conflict is not None:

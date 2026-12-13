@@ -213,7 +213,7 @@ class CodeSandboxProvider:
                     "codesandbox: cloud test command finished "
                     f"exit_code={result.exit_code} status={result.execution_status.value}."
                 )
-                if result.exit_code != 0 or not execution_gate_satisfied(result):
+                if result.exit_code != 0 or not execution_gate_satisfied(result, expected_sha=sha or None):
                     # A completed cloud run with failing/unverified tests is
                     # NOT a completed review: never suppress the review (or
                     # claim success) on exit_code != 0 / unverified evidence.

@@ -190,8 +190,12 @@ def test_migrate_legacy_endpoint_adopts_default_agents_and_installations(client)
     member = _tenant("org_migrated", "member", "u_m")
     assert client.post("/tenancy/migrate-legacy", headers=member, json={}).status_code == 403  # nosec B101
 
+    # Restricted org admin cannot adopt global legacy state across shared deployment
     admin = _tenant("org_migrated", "admin", "u_a")
-    res = client.post("/tenancy/migrate-legacy", headers=admin, json={})
+    assert client.post("/tenancy/migrate-legacy", headers=admin, json={}).status_code == 403  # nosec B101
+
+    # Platform operator performs the adoption into org_migrated
+    res = client.post("/tenancy/migrate-legacy", headers=_auth(), json={"tenant_id": "org_migrated"})
     assert res.status_code == 200, res.text  # nosec B101
     body = res.json()
     assert body["ok"] is True  # nosec B101
@@ -840,3 +844,97 @@ def test_workflow_package_exports_all_new_modules():
         "CIRepairAgent",
     ):
         assert hasattr(workflow, name), f"missing export {name}"  # nosec B101
+
+
+# ---------------------------------------------------------------------------
+# Security Audit Regression Tests (BLOCKER-1..4, MAJOR-3, MAJOR-6, MINOR-1)
+# ---------------------------------------------------------------------------
+
+def test_audit_security_regressions_tenancy_and_platform_guards(client, monkeypatch):
+    org_a_admin = _tenant("org_alpha", "admin", "alice")
+    org_b_admin = _tenant("org_beta", "admin", "mallory")
+    org_a_member = _tenant("org_alpha", "member", "bob")
+
+    # BLOCKER-1: Restricted tenants cannot invoke /sandboxes/smoke-test or local /workflow/verify
+    assert client.post("/sandboxes/smoke-test", headers=org_b_admin, json={"provider": "local"}).status_code == 403  # nosec B101
+    tenancy.bind_installation(910, "org_alpha", repos=["alpha/sec"])
+    assert client.post(
+        "/repos/alpha/sec/pulls/1/workflow/verify",
+        headers=org_a_member,
+        json={"provider": "local"},
+    ).status_code == 403  # nosec B101
+    assert client.post(
+        "/repos/alpha/sec/pulls/1/workflow/verify",
+        headers=org_a_admin,
+        json={"provider": "local"},
+    ).status_code == 403  # nosec B101
+
+    # BLOCKER-2: Restricted admin cannot hijack suspended installation or repos bound to another tenant
+    tenancy.set_installation_status(910, "suspended")
+    assert client.post(
+        "/tenancy/installations/bind",
+        headers=org_b_admin,
+        json={"installation_id": 910, "repos": ["alpha/sec"]},
+    ).status_code == 403  # nosec B101
+    tenancy.set_installation_status(910, "active")
+    assert client.post(
+        "/tenancy/installations/bind",
+        headers=org_b_admin,
+        json={"installation_id": 911, "repos": ["alpha/sec"]},
+    ).status_code == 403  # nosec B101
+
+    # BLOCKER-3: Restricted admin cannot mutate global settings or App webhook, and health filters installations
+    assert client.put("/config/settings", headers=org_b_admin, json={"values": {"LLM_MODEL": "evil/model"}}).status_code == 403  # nosec B101
+    assert client.post("/github-app/webhook", headers=org_b_admin, json={"base_url": "https://evil.example"}).status_code == 403  # nosec B101
+
+    async def fake_health():
+        return {
+            "configured": True,
+            "ok": True,
+            "webhook_url": "https://internal.example/webhooks/github",
+            "installations": [
+                {"id": 910, "account": "alpha"},
+                {"id": 920, "account": "beta"},
+            ],
+            "installation_count": 2,
+        }
+
+    monkeypatch.setattr(github_app, "health", fake_health)
+    monkeypatch.setattr(main.runtime_settings, "refresh", lambda: None)
+    r_h = client.get("/github-app/health", headers=org_a_admin)
+    assert r_h.status_code == 200  # nosec B101
+    h_body = r_h.json()
+    assert [i["id"] for i in h_body["installations"]] == [910]  # nosec B101
+    assert "webhook_url" not in h_body  # nosec B101
+
+    # MAJOR-6: Client policy_allows_auto cannot bypass evaluation gate and approver identity cannot be forged
+    eng = LearningEngine(store_mod=store)
+    uneval = eng.propose_from_outcome(
+        source_repo="alpha/sec",
+        rule_text="Check CSRF tokens on state-changing routes.",
+        evidence_refs=["ev:csrf"],
+        tenant_id="org_alpha",
+    )
+    r_bypass = client.post(
+        f"/workflow/learning/{uneval.proposal_id}/approve",
+        headers=org_a_admin,
+        json={"policy_allows_auto": True, "approver": "forged_admin"},
+    )
+    assert r_bypass.status_code in (403, 422)  # nosec B101
+    eng.evaluate_proposal(uneval.proposal_id, tenant_id="org_alpha", eval_passed=True)
+    r_ok = client.post(
+        f"/workflow/learning/{uneval.proposal_id}/approve",
+        headers=org_a_admin,
+        json={"approver": "forged_admin"},
+    )
+    assert r_ok.status_code == 200  # nosec B101
+    assert r_ok.json()["proposal"]["approved_by"] == "alice"  # nosec B101
+
+    # MINOR-1: /workflow/reputation is partitioned per restricted tenant
+    mem_global = ReviewerMemory()
+    mem_global.record("coderabbit", outcome="confirmed")
+    mem_global.save_to_store(store, key="wfrepmem:snapshot")
+    r_rep_b = client.get("/workflow/reputation", headers=org_b_admin)
+    assert r_rep_b.status_code == 200  # nosec B101
+    assert r_rep_b.json()["providers"] == {}  # nosec B101
+    assert r_rep_b.json()["reviewers"] == []  # nosec B101

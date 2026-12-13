@@ -356,7 +356,7 @@ def execution_gate_satisfied(
     if status is None or _coerce_execution_status(status) is not ExecutionStatus.SUCCEEDED:
         return False
     exit_code = _result_field(result, "exit_code")
-    if type(exit_code) is not int or exit_code != 0:  # rejects bool (False == 0)
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code != 0:  # rejects bool (False == 0)
         return False
     primary_sha = str(_result_field(result, "code_sha_or_candidate_hash", "") or "").strip()
     alt_commit_sha = str(_result_field(result, "commit_sha", "") or "").strip()
@@ -496,6 +496,22 @@ _CREDENTIAL_ARG_RE = re.compile(
     re.IGNORECASE,
 )
 _STRING_METACHAR_RE = re.compile(r"[;|&`<>]|\|\||&&|\$\(|>>?")
+_NODE_INLINE_EXEC_FLAGS = frozenset({
+    "-e", "--eval", "-p", "--print", "--check", "-r", "--require", "--import", "--loader",
+})
+_NODE_INLINE_EXEC_PREFIXES = (
+    "--eval=", "--print=", "--check=", "--require=", "--import=", "--loader=",
+)
+_PYTHON_CODE_DENY_RE = re.compile(
+    r"environ|getenv|\.env\b|credential|secret|password|passwd|\btoken\b"
+    r"|\bopen\s*\(|__import__|\bsubprocess\b|\bpathlib\b|\bsocket\b|\bctypes\b"
+    r"|\burllib\b|\bhttp\b|\bshutil\b|\bimportlib\b"
+    r"|\beval\s*\(|\bexec\s*\(|\bcompile\s*\("
+    r"|\bfrom\s+(?:os|sys)\b"
+    r"|\bos\.(?!getcwd\s*\(\s*\))"
+    r"|\bsys\.(?!exit\s*\(\s*\d*\s*\))",
+    re.IGNORECASE,
+)
 
 
 def _exe_basename(token: str) -> str:
@@ -511,29 +527,65 @@ def _validate_argv(argv: list[str]) -> list[str]:
         raise DisallowedCommandError(f"executable {exe!r} is denied by the local execution policy")
     if exe not in ALLOWED_EXECUTABLES:
         raise DisallowedCommandError(f"executable {exe!r} is not on the local allowlist")
-    is_python_code = exe in ("python", "python3", "py") and len(argv) >= 3 and argv[1] == "-c"
-    if exe == "git" and "-c" in argv[1:3]:
-        # `git -c core.sshCommand=...` / `pager=...` is arbitrary code exec.
-        raise DisallowedCommandError("`git -c` config overrides are rejected by the local execution policy")
-    if is_python_code and re.search(
-        r"environ|getenv|\.env\b|credential|secret|password|passwd|\btoken\b|open\s*\(|__import__",
-        argv[2],
-        re.IGNORECASE,
-    ):
-        # `python -c` is arbitrary code by construction; at minimum it must
-        # not be usable to reach credentials/env/files outside the workspace
-        # snippets it was handed. (Child env is also scrubbed in _exec_argv;
-        # untrusted code still belongs in the cloud backend, not local.)
-        raise DisallowedCommandError(
-            "python -c snippets touching env/credentials/files are rejected; "
-            "run a workspace script file instead"
-        )
+    if exe == "node":
+        for tok in argv[1:]:
+            lower = tok.lower()
+            if (
+                lower in _NODE_INLINE_EXEC_FLAGS
+                or lower.startswith(_NODE_INLINE_EXEC_PREFIXES)
+                or (
+                    tok.startswith("-")
+                    and not tok.startswith("--")
+                    and len(tok) > 1
+                    and any(ch in tok[1:] for ch in ("e", "p", "r"))
+                )
+            ):
+                raise DisallowedCommandError(
+                    f"`node {tok}` inline evaluation/preload flags are rejected by the local execution policy"
+                )
+    if exe == "git":
+        for tok in argv[1:]:
+            lower = tok.lower()
+            if (
+                tok == "-c"
+                or tok.startswith("-c=")
+                or (tok.startswith("-c") and "=" in tok)
+                or lower == "--config-env"
+                or lower.startswith("--config-env=")
+            ):
+                # `git -c core.sshCommand=...` / `pager=...` / `--config-env` is arbitrary code exec.
+                raise DisallowedCommandError("`git -c` / `--config-env` config overrides are rejected by the local execution policy")
+    python_code_indices: set[int] = set()
+    if exe in ("python", "python3", "py"):
+        for idx in range(1, len(argv)):
+            tok = argv[idx]
+            if tok == "--":
+                break
+            if tok == "-c":
+                if idx + 1 >= len(argv):
+                    raise DisallowedCommandError("`python -c` requires a snippet argument")
+                python_code_indices.add(idx + 1)
+                break
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                raise DisallowedCommandError(
+                    f"combined python short flag {tok!r} containing -c is rejected by the local execution policy"
+                )
+        for code_idx in python_code_indices:
+            if _PYTHON_CODE_DENY_RE.search(argv[code_idx]):
+                # `python -c` is arbitrary code by construction; at minimum it must
+                # not be usable to reach credentials/env/files/subprocesses outside
+                # benign workspace smoke snippets. (Child env is also scrubbed in
+                # _exec_argv; untrusted code still belongs in the cloud backend.)
+                raise DisallowedCommandError(
+                    "python -c snippets touching env/credentials/files/subprocesses are rejected; "
+                    "run a workspace script file instead"
+                )
     for idx, tok in enumerate(argv):
         if "$(" in tok or "`" in tok:
             raise DisallowedCommandError("command substitution ($(...) / backticks) is rejected")
         if tok in _CHAIN_TOKENS:
             raise DisallowedCommandError(f"shell chaining/redirection token {tok!r} is rejected; pass one argv command")
-        if not is_python_code and idx > 0 and any(ch in tok for ch in ";|&<>"):
+        if idx not in python_code_indices and idx > 0 and any(ch in tok for ch in ";|&<>"):
             # Inert inside `python -c` code (no shell); dangerous-looking
             # elsewhere, so reject rather than guess at the caller's intent.
             if not (exe == "git" and tok.startswith(("HEAD~", "HEAD^"))):
@@ -1855,6 +1907,7 @@ async def run_operator_smoke_test(
     if result is None:
         return {
             "ok": False,
+            "smoke_verified": False,
             "provider": selected,
             "status": error_status,
             "workspace_id": workspace_id,
@@ -1880,10 +1933,17 @@ async def run_operator_smoke_test(
         and has_artifact_hash
         and bool(cleaned_up)
     )
-    ok = (base_ok and gate_ok) if (repo_path or commit_sha) else base_ok
+    smoke_verified = base_ok
+    ok = (base_ok and gate_ok) if repo_path else base_ok
+    gate_note = (
+        "synthetic smoke probe without checked-out repository commit cannot satisfy commit-bound merge gate"
+        if (commit_sha and not repo_path and not gate_ok)
+        else ""
+    )
 
-    return {
+    payload: dict[str, Any] = {
         "ok": ok,
+        "smoke_verified": smoke_verified,
         "provider": selected,
         "status": "passed" if ok else (result.outcome or result.execution_status.value),
         "workspace_id": workspace_id,
@@ -1901,3 +1961,6 @@ async def run_operator_smoke_test(
         "result": result.to_dict(),
         "operator_action": "" if ok else "Inspect local sandbox smoke test output and exit code.",
     }
+    if gate_note:
+        payload["gate_note"] = gate_note
+    return payload

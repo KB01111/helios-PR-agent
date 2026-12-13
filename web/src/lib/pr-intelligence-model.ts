@@ -249,7 +249,8 @@ export function formatFindingProvenance(
   };
   if (Array.isArray(finding.provenance)) {
     for (const item of finding.provenance) {
-      if (item && typeof item === "object") add(item.provider, item.source_url);
+      if (typeof item === "string") add(item);
+      else if (item && typeof item === "object") add(item.provider, item.source_url);
     }
   }
   add(finding.source_provider);

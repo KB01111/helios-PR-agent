@@ -128,7 +128,9 @@ def test_bind_installation_validation_and_rebind_moves_index():
         tenancy.bind_installation(10, "../evil")
 
     first = tenancy.bind_installation(201, "org_a", repos=["a/r1"])
-    second = tenancy.bind_installation(201, "org_b", repos=["a/r1"])
+    with pytest.raises(PermissionError):
+        tenancy.bind_installation(201, "org_b", repos=["a/r1"])
+    second = tenancy.bind_installation(201, "org_b", repos=["a/r1"], allow_reassign=True)
     assert second.created_at == first.created_at
     assert tenancy.list_tenant_installations("org_a") == []
     assert [r.installation_id for r in tenancy.list_tenant_installations("org_b")] == [201]

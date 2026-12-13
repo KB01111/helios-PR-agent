@@ -18,7 +18,7 @@ import hashlib
 import inspect
 import re
 from enum import StrEnum
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from pydantic import BaseModel, Field
 

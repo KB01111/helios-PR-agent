@@ -580,6 +580,7 @@ def bind_installation(
     permissions: dict[str, Any] | None = None,
     repos: list[str] | None = None,
     repo_ids: dict[str, int] | None = None,
+    allow_reassign: bool = False,
 ) -> InstallationRecord:
     """Create or update the authoritative installation -> tenant binding."""
     iid = _valid_installation_id(installation_id)
@@ -595,6 +596,12 @@ def bind_installation(
     with store.key_lock(f"ghinst-lock:{iid}"):
         existing = get_installation(iid)
         old_tenant = existing.tenant_id if existing is not None else None
+        if (
+            not allow_reassign
+            and old_tenant is not None
+            and old_tenant not in (DEFAULT_TENANT, tid)
+        ):
+            raise PermissionError(f"installation {iid} is already owned by another tenant")
         old_repos = set(existing.repositories) if existing is not None else set()
         old_repo_ids = dict(existing.repo_ids) if existing is not None else {}
 
@@ -616,6 +623,14 @@ def bind_installation(
             repo_set.update(incoming_ids.keys())
             repo_set.discard("")
             next_repos = sorted(repo_set)
+
+        if not allow_reassign:
+            for r in next_repos:
+                existing_map = store.rget_json(_repo_tenant_key(r))
+                if isinstance(existing_map, dict) and not existing_map.get("orphaned"):
+                    owner_tid = str(existing_map.get("tenant_id") or "").strip()
+                    if owner_tid and owner_tid not in (DEFAULT_TENANT, tid):
+                        raise PermissionError(f"repository {r} is already bound to another tenant")
 
         next_perms = (
             _norm_permissions(permissions)

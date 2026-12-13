@@ -15,9 +15,9 @@ import json
 import logging
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Iterable, Literal
+from typing import Any, Awaitable, Callable, Iterable
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -556,6 +556,42 @@ class DeadLetterQueue:
 # ---------------------------------------------------------------------------
 
 
+class OutboxStatus(str, Enum):
+    PENDING = "pending"
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    SUPERSEDED_SKIPPED = "superseded_skipped"
+    FAILED = "failed"
+    DEAD_LETTER = "dead_letter"
+
+
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        raw = str(ts).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_claim_expired(entry: "OutboxEntry", *, now: datetime | None = None) -> bool:
+    if not entry.claim_expires_at:
+        return True
+    exp = _parse_iso_utc(entry.claim_expires_at)
+    if exp is None:
+        return True
+    cur = now if now is not None else datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+    return exp <= cur
+
+
 class OutboxEntry(BaseModel):
     idempotency_key: str
     task_id: str
@@ -565,12 +601,21 @@ class OutboxEntry(BaseModel):
     generation: int = 1
     kind: str = "publish"
     payload: dict[str, Any] = Field(default_factory=dict)
-    status: Literal["pending", "published", "superseded_skipped", "dead_letter"] = "pending"
+    status: OutboxStatus = OutboxStatus.PENDING
     attempts: int = 0
     max_attempts: int = Field(default=3, ge=1)
     last_error: str | None = None
+    claim_token: str | None = None
+    claim_expires_at: str | None = None
     created_at: str = Field(default_factory=_now_iso)
     published_at: str | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, value: Any) -> OutboxStatus:
+        if isinstance(value, OutboxStatus):
+            return value
+        return OutboxStatus(str(getattr(value, "value", value)).strip().lower())
 
 
 async def _invoke_maybe_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -627,10 +672,12 @@ class DurableOutbox:
         *,
         taskmaster: TaskMaster | None = None,
         dlq: DeadLetterQueue | None = None,
+        claim_ttl_s: float = 60.0,
     ) -> None:
         self.backend: TaskBackend = backend or InMemoryBackend()
         self.taskmaster = taskmaster
         self.dlq = dlq
+        self.claim_ttl_s = max(0.01, float(claim_ttl_s))
 
     def enqueue(self, entry: OutboxEntry | dict[str, Any]) -> tuple[OutboxEntry, bool]:
         """NX-enqueue an outbound entry; duplicate idempotency_key returns existing unchanged."""
@@ -651,7 +698,8 @@ class DurableOutbox:
         except Exception:
             return None
 
-    def list_entries(self, *, status: str | None = None) -> list[OutboxEntry]:
+    def list_entries(self, *, status: str | OutboxStatus | None = None) -> list[OutboxEntry]:
+        wanted = str(getattr(status, "value", status)).strip().lower() if status is not None else None
         out: list[OutboxEntry] = []
         for key in self.backend.keys("wfoutbox:*"):
             raw = self.backend.get(key)
@@ -661,7 +709,7 @@ class DurableOutbox:
                 item = OutboxEntry.model_validate_json(raw)
             except Exception:  # nosec B112 - skip malformed stored entry
                 continue
-            if status is None or item.status == status:
+            if wanted is None or item.status.value == wanted:
                 out.append(item)
         out.sort(key=lambda e: (e.created_at, e.idempotency_key))
         return out
@@ -694,70 +742,122 @@ class DurableOutbox:
         publisher: Callable[[OutboxEntry], Any],
         *,
         live_head_checker: Callable[..., Any] | None = None,
+        claim_ttl_s: float | None = None,
     ) -> list[OutboxEntry]:
-        """Publish all pending entries after verifying live head SHA and generation."""
+        """Publish all pending (or stale-claimed) entries after verifying live head SHA and generation.
+
+        Never holds backend locks across ``await``: uses a short locked CAS claim
+        (``OutboxStatus.PUBLISHING`` + ``claim_token`` + ``claim_expires_at``),
+        releases the lock for async checks/publishing, then re-acquires the lock
+        to verify ``claim_token`` and finalize the entry.
+        """
+        ttl = self.claim_ttl_s if claim_ttl_s is None else max(0.01, float(claim_ttl_s))
+        now_scan = datetime.now(timezone.utc)
+        candidates = [
+            item
+            for item in self.list_entries()
+            if item.status is OutboxStatus.PENDING
+            or (item.status is OutboxStatus.PUBLISHING and _is_claim_expired(item, now=now_scan))
+        ]
+
         processed: list[OutboxEntry] = []
-        for candidate in self.list_entries(status="pending"):
+        for candidate in candidates:
             key = outbox_key(candidate.idempotency_key)
+            claim_token = uuid.uuid4().hex
+            claimed_entry: OutboxEntry | None = None
+            superseded_entry: OutboxEntry | None = None
+
+            # Phase 1: short locked CAS claim (no await inside lock)
             with _optional_lock(self.backend, f"wflock:outbox:{candidate.idempotency_key}"):
                 entry = self.get(candidate.idempotency_key)
-                if entry is None or entry.status != "pending":
+                if entry is None:
+                    continue
+                now = datetime.now(timezone.utc)
+                if entry.status is OutboxStatus.PENDING:
+                    pass
+                elif entry.status is OutboxStatus.PUBLISHING and _is_claim_expired(entry, now=now):
+                    pass
+                else:
                     continue
 
                 stale_reason = self._is_superseded_in_taskmaster(entry)
-                if stale_reason is None and live_head_checker is not None:
-                    try:
-                        live_head, live_gen = await _check_live_head(live_head_checker, entry)
-                    except Exception as exc:
-                        entry.attempts += 1
-                        entry.last_error = f"live_head_check_failed:{type(exc).__name__}: {exc}"
-                        if entry.attempts >= entry.max_attempts:
-                            entry.status = "dead_letter"
-                            if self.dlq is not None:
-                                self.dlq.record_dead_letter(
-                                    entry.task_id,
-                                    f"outbox:{entry.idempotency_key}",
-                                    entry.last_error,
-                                    entry.model_dump(mode="json"),
-                                )
-                        self.backend.set(key, entry.model_dump_json())
-                        processed.append(entry)
-                        continue
-                    if live_head is not None and live_head.lower() != entry.head_sha.lower():
+                if stale_reason is not None:
+                    entry.status = OutboxStatus.SUPERSEDED_SKIPPED
+                    entry.last_error = stale_reason
+                    entry.claim_token = None
+                    entry.claim_expires_at = None
+                    self.backend.set(key, entry.model_dump_json())
+                    superseded_entry = entry
+                else:
+                    entry.status = OutboxStatus.PUBLISHING
+                    entry.claim_token = claim_token
+                    entry.claim_expires_at = (now + timedelta(seconds=ttl)).isoformat()
+                    self.backend.set(key, entry.model_dump_json())
+                    claimed_entry = entry.model_copy(deep=True)
+
+            if superseded_entry is not None:
+                processed.append(superseded_entry)
+                continue
+            if claimed_entry is None:
+                continue
+
+            # Phase 2: async live-head check & publish outside any backend lock
+            stale_reason = None
+            error_msg: str | None = None
+            if live_head_checker is not None:
+                try:
+                    live_head, live_gen = await _check_live_head(live_head_checker, claimed_entry)
+                except Exception as exc:
+                    error_msg = f"live_head_check_failed:{type(exc).__name__}: {exc}"
+                else:
+                    if live_head is not None and live_head.lower() != claimed_entry.head_sha.lower():
                         stale_reason = f"stale_live_head:{live_head}"
-                    elif live_gen is not None and live_gen != entry.generation:
+                    elif live_gen is not None and live_gen != claimed_entry.generation:
                         stale_reason = f"stale_live_generation:{live_gen}"
 
-                if stale_reason is not None:
-                    entry.status = "superseded_skipped"
-                    entry.last_error = stale_reason
-                    self.backend.set(key, entry.model_dump_json())
-                    processed.append(entry)
-                    continue
+            if stale_reason is None and error_msg is None:
+                stale_reason = self._is_superseded_in_taskmaster(claimed_entry)
 
-                entry.attempts += 1
+            if stale_reason is None and error_msg is None:
                 try:
-                    await _invoke_maybe_async(publisher, entry)
+                    await _invoke_maybe_async(publisher, claimed_entry)
                 except Exception as exc:
-                    entry.last_error = f"{type(exc).__name__}: {exc}"
-                    if entry.attempts >= entry.max_attempts:
-                        entry.status = "dead_letter"
+                    error_msg = f"{type(exc).__name__}: {exc}"
+
+            # Phase 3: short locked CAS finalize comparing claim_token
+            finalized: OutboxEntry | None = None
+            with _optional_lock(self.backend, f"wflock:outbox:{candidate.idempotency_key}"):
+                current = self.get(candidate.idempotency_key)
+                if current is None or current.claim_token != claim_token:
+                    continue
+                current.claim_token = None
+                current.claim_expires_at = None
+                if stale_reason is not None:
+                    current.status = OutboxStatus.SUPERSEDED_SKIPPED
+                    current.last_error = stale_reason
+                elif error_msg is not None:
+                    current.attempts += 1
+                    current.last_error = error_msg
+                    if current.attempts >= current.max_attempts:
+                        current.status = OutboxStatus.DEAD_LETTER
                         if self.dlq is not None:
                             self.dlq.record_dead_letter(
-                                entry.task_id,
-                                f"outbox:{entry.idempotency_key}",
-                                entry.last_error,
-                                entry.model_dump(mode="json"),
+                                current.task_id,
+                                f"outbox:{current.idempotency_key}",
+                                current.last_error,
+                                current.model_dump(mode="json"),
                             )
-                    self.backend.set(key, entry.model_dump_json())
-                    processed.append(entry)
-                    continue
-
-                entry.status = "published"
-                entry.published_at = _now_iso()
-                entry.last_error = None
-                self.backend.set(key, entry.model_dump_json())
-                processed.append(entry)
+                    else:
+                        current.status = OutboxStatus.PENDING
+                else:
+                    current.attempts += 1
+                    current.status = OutboxStatus.PUBLISHED
+                    current.published_at = _now_iso()
+                    current.last_error = None
+                self.backend.set(key, current.model_dump_json())
+                finalized = current
+            if finalized is not None:
+                processed.append(finalized)
         return processed
 
 
@@ -1015,7 +1115,21 @@ class WorkflowOrchestrator:
                     node.started_at = _now_iso()
                 await _checkpoint()
 
-                fn = _resolve_executor(executor, node)
+                try:
+                    fn = _resolve_executor(executor, node)
+                except Exception as exc:
+                    node.error = f"{type(exc).__name__}: {exc}"
+                    async with save_lock:
+                        graph.mark_failed(node.subtask_id, error=node.error, dead_letter=True)
+                        self.dlq.record_dead_letter(
+                            task_id,
+                            node.subtask_id,
+                            reason=node.error,
+                            payload=node.model_dump(mode="json"),
+                        )
+                        graph.save(self.backend)
+                    return
+
                 while node.attempt_count < node.max_attempts:
                     _, pre_err = self._check_fence(
                         task_id, expected_head_sha, expected_generation, lease_token
@@ -1264,6 +1378,7 @@ __all__ = [
     "DurableOutbox",
     "OrchestrationResult",
     "OutboxEntry",
+    "OutboxStatus",
     "SubTaskSpec",
     "SubTaskStatus",
     "TaskGraph",

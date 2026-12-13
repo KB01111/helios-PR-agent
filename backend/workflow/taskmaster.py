@@ -394,6 +394,15 @@ def _pointer_key(repo: str, pr_number: int) -> str:
     return f"wfhead:{str(repo).lower()}:{pr_number}"
 
 
+def _head_lock_key(repo: str, pr_number: int) -> str:
+    return f"wfheadlock:{str(repo).lower()}:{pr_number}"
+
+
+_UPDATABLE_METADATA_FIELDS = frozenset(
+    {"tenant_id", "installation_id", "repo_id", "base_sha", "budget_mode"}
+)
+
+
 def _conflict(code: str, task_id: str, detail: str, **extra: Any) -> dict[str, Any]:
     return {"conflict": code, "task_id": task_id, "detail": detail, **extra}
 
@@ -482,6 +491,32 @@ class TaskMaster:
     def get_task(self, task_id: str) -> TaskRecord | None:
         return self._load(task_id)
 
+    @contextlib.contextmanager
+    def _head_lock(self, repo: str, pr_number: int):
+        """Acquire the unified per-(repo, PR) head/pointer lock."""
+        lock_fn = getattr(self.backend, "lock", None)
+        if not callable(lock_fn):
+            yield None
+            return
+        entered = None
+        token = None
+        try:
+            entered = lock_fn(_head_lock_key(repo, pr_number))
+            token = entered.__enter__()
+        except Exception:
+            entered = None
+            token = None
+        if entered is None:
+            yield None
+            return
+        try:
+            yield token
+        finally:
+            try:
+                entered.__exit__(None, None, None)
+            except Exception as exc:
+                _log.debug("taskmaster head lock release failed: %s", exc)
+
     # -- lifecycle ----------------------------------------------------------
     def ensure_task(
         self,
@@ -505,48 +540,103 @@ class TaskMaster:
         evaluation in the store; otherwise it is derived deterministically
         (same algorithm as ``store.eval_id``).
         """
-        task_id = self.task_id_for(repo, pr_number, head_sha)
-        with self.backend.lock(f"wflock:pointer:{str(repo).lower()}:{pr_number}"):
-            existing = self._load(task_id)
-            if existing is not None:
-                self._repair_pointer(repo, pr_number, existing)
-                return existing, False
-            pointer = self._read_pointer(repo, pr_number)
-            if pointer is None:
-                generation = 1
-            elif str(pointer.get("head_sha")) == head_sha:
-                generation = int(pointer.get("generation") or 1)
-            else:
-                generation = int(pointer.get("generation") or 1) + 1
-            rec = TaskRecord(
-                task_id=task_id,
-                repo=repo,
-                pr_number=int(pr_number),
-                head_sha=head_sha,
-                eval_id=eval_id or _eval_id(repo, pr_number, head_sha),
-                manifest_hash=manifest_hash,
-                stage=Stage.NEW,
-                generation=generation,
-                version=1,
-                budget_mode=str(budget_mode) if budget_mode else None,
-                tenant_id=str(tenant_id or "default"),
+        with self._head_lock(repo, pr_number):
+            return self._ensure_task_locked(
+                repo,
+                pr_number,
+                head_sha,
+                manifest_hash,
+                eval_id=eval_id,
+                budget_mode=budget_mode,
+                tenant_id=tenant_id,
                 installation_id=installation_id,
                 repo_id=repo_id,
                 base_sha=base_sha,
-                budget_allocation=dict(budget_allocation or {}),
+                budget_allocation=budget_allocation,
                 deadline_at=deadline_at,
-                status="pending",
-                history=[{"from": None, "to": Stage.NEW.value, "reason": "created", "at": _now_iso(), "version": 1}],
             )
-            if not self.backend.nx_set(_task_key(task_id), rec.model_dump_json()):
-                # Lost an NX race outside the pointer lock (should not happen
-                # with a locking backend); idempotent replay wins.
-                raced = self._load(task_id)
-                if raced is not None:
-                    self._repair_pointer(repo, pr_number, raced)
-                return (raced, False) if raced is not None else (rec, False)
-            self._write_pointer(repo, pr_number, task_id, head_sha, generation, base_sha=base_sha)
-            return rec, True
+
+    def _ensure_task_locked(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        manifest_hash: str | None = None,
+        *,
+        eval_id: str | None = None,
+        budget_mode: str | None = None,
+        tenant_id: str = "default",
+        installation_id: int | None = None,
+        repo_id: int | None = None,
+        base_sha: str | None = None,
+        budget_allocation: dict[str, Any] | None = None,
+        deadline_at: str | None = None,
+    ) -> tuple[TaskRecord, bool]:
+        """Internal ensure_task body; caller MUST already hold ``_head_lock``."""
+        task_id = self.task_id_for(repo, pr_number, head_sha)
+        existing = self._load(task_id)
+        if existing is not None:
+            self._repair_pointer(repo, pr_number, existing)
+            return existing, False
+        pointer = self._read_pointer(repo, pr_number)
+        if pointer is None:
+            generation = 1
+        elif str(pointer.get("head_sha")) == head_sha:
+            generation = int(pointer.get("generation") or 1)
+        else:
+            generation = int(pointer.get("generation") or 1) + 1
+        rec = TaskRecord(
+            task_id=task_id,
+            repo=repo,
+            pr_number=int(pr_number),
+            head_sha=head_sha,
+            eval_id=eval_id or _eval_id(repo, pr_number, head_sha),
+            manifest_hash=manifest_hash,
+            stage=Stage.NEW,
+            generation=generation,
+            version=1,
+            budget_mode=str(budget_mode) if budget_mode else None,
+            tenant_id=str(tenant_id or "default"),
+            installation_id=installation_id,
+            repo_id=repo_id,
+            base_sha=base_sha,
+            budget_allocation=dict(budget_allocation or {}),
+            deadline_at=deadline_at,
+            status="pending",
+            history=[{"from": None, "to": Stage.NEW.value, "reason": "created", "at": _now_iso(), "version": 1}],
+        )
+        if not self.backend.nx_set(_task_key(task_id), rec.model_dump_json()):
+            # Lost an NX race outside the pointer lock (should not happen
+            # with a locking backend); idempotent replay wins.
+            raced = self._load(task_id)
+            if raced is not None:
+                self._repair_pointer(repo, pr_number, raced)
+            return (raced, False) if raced is not None else (rec, False)
+        self._write_pointer(repo, pr_number, task_id, head_sha, generation, base_sha=base_sha)
+        return rec, True
+
+    def update_metadata(self, task_id: str, **fields: Any) -> TaskRecord | None:
+        """Safely update non-None task metadata fields under ``wflock:{task_id}``."""
+        with self.backend.lock(f"wflock:{task_id}"):
+            rec = self._load(task_id)
+            if rec is None:
+                return None
+            changed = False
+            for name in _UPDATABLE_METADATA_FIELDS:
+                val = fields.get(name)
+                if val is None:
+                    continue
+                if name in ("tenant_id", "budget_mode"):
+                    val = str(val)
+                if getattr(rec, name) != val:
+                    setattr(rec, name, val)
+                    changed = True
+            if not changed:
+                return rec
+            rec.version += 1
+            if not self._save(rec):
+                return None
+            return rec
 
     def transition(
         self,
@@ -761,7 +851,17 @@ class TaskMaster:
             return self._save(rec)
 
     def supersede_on_new_head(
-        self, repo: str, pr_number: int, new_head: str, manifest_hash: str | None = None
+        self,
+        repo: str,
+        pr_number: int,
+        new_head: str,
+        manifest_hash: str | None = None,
+        *,
+        tenant_id: str | None = None,
+        installation_id: int | None = None,
+        repo_id: int | None = None,
+        base_sha: str | None = None,
+        budget_mode: str | None = None,
     ) -> TaskRecord | None:
         """Supersede the previous head's task when a new head is pushed.
 
@@ -780,29 +880,45 @@ class TaskMaster:
         Serialized per PR under ``wfheadlock:{repo}:{pr}`` when the backend
         provides a lock.
         """
-        entered = None
-        if hasattr(self.backend, "lock"):
-            try:
-                entered = self.backend.lock(f"wfheadlock:{str(repo).lower()}:{pr_number}")
-                entered.__enter__()
-            except Exception:
-                entered = None  # lock unavailable: run unlocked, best effort
-        if entered is None:
-            return self._supersede_on_new_head_inner(repo, pr_number, new_head, manifest_hash)
-        try:
-            return self._supersede_on_new_head_inner(repo, pr_number, new_head, manifest_hash)
-        finally:
-            try:
-                entered.__exit__(None, None, None)
-            except Exception as exc:
-                _log.debug("taskmaster supersede lock release failed: %s", exc)
+        with self._head_lock(repo, pr_number):
+            return self._supersede_on_new_head_inner(
+                repo,
+                pr_number,
+                new_head,
+                manifest_hash,
+                tenant_id=tenant_id,
+                installation_id=installation_id,
+                repo_id=repo_id,
+                base_sha=base_sha,
+                budget_mode=budget_mode,
+            )
 
     def _supersede_on_new_head_inner(
-        self, repo: str, pr_number: int, new_head: str, manifest_hash: str | None
+        self,
+        repo: str,
+        pr_number: int,
+        new_head: str,
+        manifest_hash: str | None,
+        *,
+        tenant_id: str | None = None,
+        installation_id: int | None = None,
+        repo_id: int | None = None,
+        base_sha: str | None = None,
+        budget_mode: str | None = None,
     ) -> TaskRecord | None:
         pointer = self._read_pointer(repo, pr_number)
         if pointer is None or str(pointer.get("head_sha")) == new_head:
-            self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
+            self._ensure_task_locked(
+                repo,
+                pr_number,
+                new_head,
+                manifest_hash=manifest_hash,
+                tenant_id=tenant_id or "default",
+                installation_id=installation_id,
+                repo_id=repo_id,
+                base_sha=base_sha,
+                budget_mode=budget_mode,
+            )
             return None
         old_id = str(pointer.get("task_id") or "")
         base_id = self.task_id_for(repo, pr_number, new_head)
@@ -823,9 +939,32 @@ class TaskMaster:
         old = self._load(old_id) if old_id else None
         if old is None:
             if existing_new is not None:
-                self._mint_replacement(repo, pr_number, new_head, existing_new, gen, new_id, manifest_hash)
+                self._mint_replacement(
+                    repo,
+                    pr_number,
+                    new_head,
+                    existing_new,
+                    gen,
+                    new_id,
+                    manifest_hash,
+                    tenant_id=tenant_id,
+                    installation_id=installation_id,
+                    repo_id=repo_id,
+                    base_sha=base_sha,
+                    budget_mode=budget_mode,
+                )
             else:
-                self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
+                self._ensure_task_locked(
+                    repo,
+                    pr_number,
+                    new_head,
+                    manifest_hash=manifest_hash,
+                    tenant_id=tenant_id or "default",
+                    installation_id=installation_id,
+                    repo_id=repo_id,
+                    base_sha=base_sha,
+                    budget_mode=budget_mode,
+                )
             return None
         if old.stage is not Stage.SUPERSEDED:
             with self.backend.lock(f"wflock:{old_id}"):
@@ -841,9 +980,32 @@ class TaskMaster:
                 )
                 self._save(old)
         if existing_new is not None:
-            self._mint_replacement(repo, pr_number, new_head, existing_new, gen, new_id, manifest_hash)
+            self._mint_replacement(
+                repo,
+                pr_number,
+                new_head,
+                existing_new,
+                gen,
+                new_id,
+                manifest_hash,
+                tenant_id=tenant_id,
+                installation_id=installation_id,
+                repo_id=repo_id,
+                base_sha=base_sha,
+                budget_mode=budget_mode,
+            )
         else:
-            self.ensure_task(repo, pr_number, new_head, manifest_hash=manifest_hash)
+            self._ensure_task_locked(
+                repo,
+                pr_number,
+                new_head,
+                manifest_hash=manifest_hash,
+                tenant_id=tenant_id if tenant_id is not None else old.tenant_id,
+                installation_id=installation_id if installation_id is not None else old.installation_id,
+                repo_id=repo_id if repo_id is not None else old.repo_id,
+                base_sha=base_sha if base_sha is not None else old.base_sha,
+                budget_mode=budget_mode if budget_mode is not None else old.budget_mode,
+            )
         return old
 
     def supersede_on_base_change(
@@ -856,34 +1018,20 @@ class TaskMaster:
         Returns the superseded predecessor record, or None when no active task
         needed superseding (e.g. first task or unchanged base_sha).
         """
-        entered = None
-        if hasattr(self.backend, "lock"):
-            try:
-                entered = self.backend.lock(f"wfheadlock:{str(repo).lower()}:{pr_number}")
-                entered.__enter__()
-            except Exception:
-                entered = None
-        if entered is None:
+        with self._head_lock(repo, pr_number):
             return self._supersede_on_base_change_inner(repo, pr_number, head_sha, new_base_sha)
-        try:
-            return self._supersede_on_base_change_inner(repo, pr_number, head_sha, new_base_sha)
-        finally:
-            try:
-                entered.__exit__(None, None, None)
-            except Exception as exc:
-                _log.debug("taskmaster base-change lock release failed: %s", exc)
 
     def _supersede_on_base_change_inner(
         self, repo: str, pr_number: int, head_sha: str, new_base_sha: str
     ) -> TaskRecord | None:
         pointer = self._read_pointer(repo, pr_number)
         if pointer is None:
-            self.ensure_task(repo, pr_number, head_sha, base_sha=new_base_sha)
+            self._ensure_task_locked(repo, pr_number, head_sha, base_sha=new_base_sha)
             return None
         old_id = str(pointer.get("task_id") or "")
         old = self._load(old_id) if old_id else None
         if old is None:
-            self.ensure_task(repo, pr_number, head_sha, base_sha=new_base_sha)
+            self._ensure_task_locked(repo, pr_number, head_sha, base_sha=new_base_sha)
             return None
         if (
             old.head_sha == head_sha
@@ -920,6 +1068,74 @@ class TaskMaster:
         )
         return old
 
+    def reopen_for_late_finding(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        *,
+        reason: str = "late_finding_reopen",
+    ) -> tuple[TaskRecord | None, TaskRecord | None]:
+        """Invalidate a ``MERGE_READY`` task on ``head_sha`` and mint a fresh
+        generation-suffixed replacement task at ``Stage.NEW`` so the PR head is
+        never wedged in terminal ``SUPERSEDED``.
+
+        Returns ``(old_superseded, new_replacement)`` or ``(None, None)`` when
+        no ``MERGE_READY`` task exists for the current head.
+        """
+        with self._head_lock(repo, pr_number):
+            pointer = self._read_pointer(repo, pr_number)
+            head_norm = str(head_sha or "").strip().lower()
+            old: TaskRecord | None = None
+            if pointer is not None:
+                if str(pointer.get("head_sha") or "").strip().lower() != head_norm:
+                    return None, None
+                old_id = str(pointer.get("task_id") or "")
+                old = self._load(old_id) if old_id else None
+            else:
+                old = self._load(self.task_id_for(repo, pr_number, head_sha))
+            if old is None or old.stage is not Stage.MERGE_READY:
+                return None, None
+
+            pointer_gen = int(pointer.get("generation") or 1) if pointer else 1
+            gen = max(pointer_gen, int(old.generation or 1)) + 1
+            base_id = self.task_id_for(repo, pr_number, old.head_sha)
+            new_id = f"{base_id}#gen{gen}"
+
+            with self.backend.lock(f"wflock:{old.task_id}"):
+                old = self._load(old.task_id) or old
+                if old.stage is not Stage.MERGE_READY:
+                    return None, None
+                previous = old.stage
+                old.stage = Stage.SUPERSEDED
+                old.status = "superseded"
+                old.superseded_by = new_id
+                old.version += 1
+                old.history.append(
+                    {
+                        "from": previous.value,
+                        "to": Stage.SUPERSEDED.value,
+                        "reason": str(reason or "late_finding_reopen"),
+                        "at": _now_iso(),
+                        "version": old.version,
+                    }
+                )
+                if not self._save(old):
+                    return None, None
+
+            replacement = self._mint_replacement(
+                repo,
+                pr_number,
+                old.head_sha,
+                old,
+                gen,
+                new_id,
+                old.manifest_hash,
+                base_sha=old.base_sha,
+                reason="reopened_for_late_finding",
+            )
+            return old, replacement
+
     def _mint_replacement(
         self,
         repo: str,
@@ -930,10 +1146,19 @@ class TaskMaster:
         replacement_id: str,
         manifest_hash: str | None,
         *,
+        tenant_id: str | None = None,
+        installation_id: int | None = None,
+        repo_id: int | None = None,
         base_sha: str | None = None,
+        budget_mode: str | None = None,
+        reason: str = "created",
     ) -> TaskRecord:
         replacement = self._load(replacement_id)
         effective_base = base_sha if base_sha is not None else base_rec.base_sha
+        effective_tenant = str(tenant_id) if tenant_id is not None else base_rec.tenant_id
+        effective_inst = installation_id if installation_id is not None else base_rec.installation_id
+        effective_repo_id = repo_id if repo_id is not None else base_rec.repo_id
+        effective_budget = str(budget_mode) if budget_mode is not None else base_rec.budget_mode
         if replacement is None:
             replacement = TaskRecord(
                 task_id=replacement_id,
@@ -945,15 +1170,15 @@ class TaskMaster:
                 stage=Stage.NEW,
                 generation=generation,
                 version=1,
-                budget_mode=base_rec.budget_mode,
-                tenant_id=base_rec.tenant_id,
-                installation_id=base_rec.installation_id,
-                repo_id=base_rec.repo_id,
+                budget_mode=effective_budget,
+                tenant_id=effective_tenant,
+                installation_id=effective_inst,
+                repo_id=effective_repo_id,
                 base_sha=effective_base,
                 budget_allocation=dict(base_rec.budget_allocation),
                 deadline_at=base_rec.deadline_at,
                 status="pending",
-                history=[{"from": None, "to": Stage.NEW.value, "reason": "created",
+                history=[{"from": None, "to": Stage.NEW.value, "reason": reason,
                           "at": _now_iso(), "version": 1}],
             )
             if not self.backend.nx_set(_task_key(replacement_id), replacement.model_dump_json()):

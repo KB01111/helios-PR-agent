@@ -1663,7 +1663,7 @@ def _resolve_workflow_gate_context(
     pr_num: int,
     head_sha: str,
     cfg: dict[str, Any],
-) -> tuple[str, bool | None, bool]:
+) -> tuple[str, bool | None, bool, bool]:
     """Best-effort resolution of ``(risk_band, external_collection_complete, required_threads_resolved)``."""
     risk_band = str(cfg.get("risk_band") or "").strip().lower()
     if not risk_band:
@@ -1688,14 +1688,28 @@ def _resolve_workflow_gate_context(
         coll = wf_scheduler.load_result(repo, pr_num, head_sha)
         if isinstance(coll, dict):
             external_collection_complete = bool(coll.get("complete"))
+        elif wf_scheduler.enabled():
+            pending = store.rget_json(wf_scheduler.pending_key(repo, pr_num))
+            if isinstance(pending, dict) and str(pending.get("head_sha") or "").lower() == head_sha.lower():
+                external_collection_complete = False
     except Exception:
         external_collection_complete = None
+
+    sandbox_verification_passed = False
+    try:
+        raw_sb = store.rget_json(f"wfsandbox:{repo.lower()}:{pr_num}:{head_sha.lower()}")
+        if isinstance(raw_sb, dict):
+            sandbox_verification_passed = bool(
+                raw_sb.get("ok") and raw_sb.get("execution_gate_satisfied") is True
+            )
+    except Exception:
+        sandbox_verification_passed = False
 
     required_threads_resolved = bool(
         cfg.get("required_threads_resolved")
         or cfg.get("require_conversation_resolution")
     )
-    return risk_band, external_collection_complete, required_threads_resolved
+    return risk_band, external_collection_complete, required_threads_resolved, sandbox_verification_passed
 
 
 def _enforced_workflow_gate(
@@ -1719,9 +1733,12 @@ def _enforced_workflow_gate(
         return None
     try:
         review_complete = _reviewed_head_matches(repo, pr_num, head_sha)
-        risk_band, external_collection_complete, required_threads_resolved = (
-            _resolve_workflow_gate_context(repo, pr_num, head_sha, cfg)
-        )
+        (
+            risk_band,
+            external_collection_complete,
+            required_threads_resolved,
+            sandbox_verification_passed,
+        ) = _resolve_workflow_gate_context(repo, pr_num, head_sha, cfg)
         decision = gate_from_merge_signals(
             signals,
             head_sha=head_sha,
@@ -1731,6 +1748,7 @@ def _enforced_workflow_gate(
             required_threads_resolved=required_threads_resolved,
             risk_band=risk_band,
             external_collection_complete=external_collection_complete,
+            sandbox_verification_passed=sandbox_verification_passed,
         )
         return {
             "mode": "enforce",
