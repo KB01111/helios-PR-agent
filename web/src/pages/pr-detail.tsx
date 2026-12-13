@@ -12,9 +12,9 @@ import {
   Warning,
   Wrench,
 } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
-import { PrIntelligence } from "@/components/pr-intelligence";
+import { PrIntelligence, createStaleResponseGuard } from "@/components/pr-intelligence";
 import {
   Badge,
   Button,
@@ -36,7 +36,7 @@ import {
   useAction,
   useToast,
 } from "@/components/ui";
-import { useApi, useQuery, type Finding, type FixRun, type PrDetail as PrDetailData, type Walkthrough } from "@/lib/api";
+import { useApi, useQuery, type Finding, type FixRun, type PrDetail as PrDetailData, type Walkthrough, type WorkflowIntelligence } from "@/lib/api";
 import { navigate, useLocation, useSearchParam } from "@/lib/router";
 import { trackReviewRun, useReviewSettled } from "@/lib/review-tracker";
 import { AiFixDialog, BAND, FixVerificationList } from "./inbox";
@@ -131,16 +131,46 @@ export default function PrDetailPage() {
     async () => (parsed ? api.pullFixes(parsed.repo, parsed.prNumber) : { items: [] as FixRun[] }),
     [parsed?.repo, parsed?.prNumber],
   );
-  // Helios workflow intelligence: api.workflow resolves to null on 404/error, so this
-  // query can never break (or error-out) the rest of the page.
-  const workflowQ = useQuery(
-    async () => (parsed ? api.workflow(parsed.owner, parsed.repoName, parsed.prNumber) : null),
-    [parsed?.owner, parsed?.repoName, parsed?.prNumber],
-  );
+  // Helios workflow intelligence with stale-response race protection: switching PRs
+  // or triggering overlapping refreshes aborts superseded fetches and discards out-of-order
+  // responses so stale PR data can never overwrite the active PR view.
+  const workflowGuardRef = useRef<ReturnType<typeof createStaleResponseGuard> | null>(null);
+  if (!workflowGuardRef.current) {
+    workflowGuardRef.current = createStaleResponseGuard();
+  }
+  const [workflowData, setWorkflowData] = useState<WorkflowIntelligence | null>(null);
+  const [workflowLoading, setWorkflowLoading] = useState(true);
+  const parsedKey = parsed ? `${parsed.owner}/${parsed.repoName}#${parsed.prNumber}` : null;
+
+  const reloadWorkflow = useCallback(async () => {
+    const guard = workflowGuardRef.current!;
+    if (!parsed || !parsedKey) {
+      guard.invalidate();
+      setWorkflowData(null);
+      setWorkflowLoading(false);
+      return;
+    }
+    const { token, signal } = guard.begin(parsedKey);
+    setWorkflowLoading(true);
+    const next = await api.workflow(parsed.owner, parsed.repoName, parsed.prNumber, { signal });
+    if (!guard.isCurrent(token)) return;
+    setWorkflowData(next);
+    setWorkflowLoading(false);
+  }, [api, parsed, parsedKey]);
+
+  useEffect(() => {
+    // Immediately clear prior PR's workflow intelligence when navigating between PRs.
+    setWorkflowData(null);
+    void reloadWorkflow();
+    return () => {
+      workflowGuardRef.current?.invalidate();
+    };
+  }, [reloadWorkflow]);
+
   useReviewSettled(() => {
     void q.reload();
     void fixesQ.reload();
-    void workflowQ.reload();
+    void reloadWorkflow();
   });
 
   if (!parsed) {
@@ -150,7 +180,8 @@ export default function PrDetailPage() {
       </Empty>
     );
   }
-  if (q.loading && !q.data) return <PageSkeleton cards={3} />;
+  const isStaleDetail = !!q.data && (q.data.repo !== parsed.repo || q.data.pr_number !== parsed.prNumber);
+  if ((q.loading && !q.data) || isStaleDetail) return <PageSkeleton cards={3} />;
   if (q.error || !q.data) {
     return (
       <div className="grid gap-4">
@@ -190,7 +221,7 @@ export default function PrDetailPage() {
   const reloadDetail = async () => {
     await q.reload();
     void fixesQ.reload();
-    void workflowQ.reload();
+    void reloadWorkflow();
   };
 
   const startReview = async (forceFull: boolean) => {
@@ -331,7 +362,15 @@ export default function PrDetailPage() {
       </Card>
 
       {/* Workflow intelligence */}
-      <PrIntelligence data={workflowQ.data} loading={workflowQ.loading} specialists={specialists} />
+      <PrIntelligence
+        data={workflowData}
+        loading={workflowLoading}
+        specialists={specialists}
+        owner={parsed.owner}
+        repo={parsed.repoName}
+        prNumber={parsed.prNumber}
+        onActionComplete={reloadDetail}
+      />
 
       {/* Walkthrough */}
       <Card className="p-5">

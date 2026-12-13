@@ -1,9 +1,34 @@
-"""Additive workflow package: context ledger, finding unification, impact.
+"""Helios workflow package: context ledger, finding unification, impact,
+taskmaster state machine, orchestrator DAG, validator, gate, budgets,
+CI repair, specialists, reviewer memory, and governed learning.
 
-Importable without store/redis. Shadow integration: wired into the webhook
-and workflow endpoint in main.py for observation only -- it does not
-enforce merges or replace the published readiness decision.
+Importable without store/redis.
 """
+from . import (
+    budgets,
+    ci_repair,
+    collector,
+    gate,
+    learning,
+    orchestrator,
+    repair,
+    reviewer_memory,
+    scheduler,
+    specialists,
+    taskmaster,
+    validator,
+)
+from .budgets import BudgetLedger, BudgetSnapshot, UsageEvent
+from .ci_repair import (
+    CIFailureClass,
+    CIFailureContext,
+    CIFailureDiagnosis,
+    CIRepairAgent,
+    CIRepairResult,
+    classify_ci_failure,
+    parse_ci_logs,
+    validate_repair_patch,
+)
 from .context import (
     AgentTaskResult,
     AgentTaskSpec,
@@ -31,9 +56,74 @@ from .findings import (
     transition_remediation,
     unify,
 )
+from .gate import (
+    BranchProtectionAudit,
+    GateBlocker,
+    GateDecision,
+    GateStatus,
+    apply_branch_protection_requirement,
+    evaluate_gate,
+    gate_from_merge_signals,
+    gate_mode,
+    inspect_branch_protection_enforcement,
+)
 from .impact import FileImpact, ImpactReport, analyze_impact
+from .learning import LearningEngine, LearningProposal, LearningStatus
+from .orchestrator import (
+    DeadLetterEntry,
+    DeadLetterQueue,
+    DurableOutbox,
+    OrchestrationResult,
+    OutboxEntry,
+    SubTaskSpec,
+    SubTaskStatus,
+    TaskGraph,
+    WorkflowOrchestrator,
+)
+from .reviewer_memory import ReviewerMemory, ReviewerStats
+from .specialists import (
+    ALL_ROLE_DESCRIPTIONS,
+    ALL_ROLES,
+    ROLE_DESCRIPTIONS,
+    ROLES,
+    classify_paths,
+    focus_roles,
+    plan_specialist_passes,
+    select_roles,
+)
+from .taskmaster import (
+    BudgetConfig,
+    BudgetMode,
+    Stage,
+    StoreTaskBackend,
+    TaskMaster,
+    TaskRecord,
+    budget_for,
+    remaining_budget,
+)
+from .validator import (
+    FindingValidator,
+    ValidationVerdict,
+    detect_prompt_injection,
+    load_verdicts,
+    save_verdicts,
+)
 
 __all__ = [
+    # Submodules
+    "budgets",
+    "ci_repair",
+    "collector",
+    "gate",
+    "learning",
+    "orchestrator",
+    "repair",
+    "reviewer_memory",
+    "scheduler",
+    "specialists",
+    "taskmaster",
+    "validator",
+    # Context & ledger
     "IndexCoverage",
     "ContextManifest",
     "build_manifest",
@@ -47,6 +137,7 @@ __all__ = [
     "load_manifest",
     "AgentTaskSpec",
     "AgentTaskResult",
+    # Findings
     "Evidence",
     "ValidationState",
     "RemediationState",
@@ -57,7 +148,69 @@ __all__ = [
     "unify",
     "can_mark_resolved",
     "transition_remediation",
+    # Impact
     "FileImpact",
     "ImpactReport",
     "analyze_impact",
+    # Taskmaster & budgets
+    "Stage",
+    "TaskRecord",
+    "StoreTaskBackend",
+    "TaskMaster",
+    "BudgetMode",
+    "BudgetConfig",
+    "budget_for",
+    "remaining_budget",
+    "UsageEvent",
+    "BudgetSnapshot",
+    "BudgetLedger",
+    # Orchestrator
+    "SubTaskStatus",
+    "SubTaskSpec",
+    "TaskGraph",
+    "DeadLetterEntry",
+    "DeadLetterQueue",
+    "OutboxEntry",
+    "DurableOutbox",
+    "OrchestrationResult",
+    "WorkflowOrchestrator",
+    # Validator
+    "ValidationVerdict",
+    "FindingValidator",
+    "detect_prompt_injection",
+    "save_verdicts",
+    "load_verdicts",
+    # Gate
+    "GateStatus",
+    "GateBlocker",
+    "GateDecision",
+    "BranchProtectionAudit",
+    "evaluate_gate",
+    "gate_mode",
+    "gate_from_merge_signals",
+    "inspect_branch_protection_enforcement",
+    "apply_branch_protection_requirement",
+    # CI repair
+    "CIFailureClass",
+    "CIFailureContext",
+    "CIFailureDiagnosis",
+    "CIRepairResult",
+    "CIRepairAgent",
+    "parse_ci_logs",
+    "classify_ci_failure",
+    "validate_repair_patch",
+    # Specialists, reputation, learning
+    "ROLES",
+    "ALL_ROLES",
+    "ROLE_DESCRIPTIONS",
+    "ALL_ROLE_DESCRIPTIONS",
+    "select_roles",
+    "classify_paths",
+    "focus_roles",
+    "plan_specialist_passes",
+    "ReviewerMemory",
+    "ReviewerStats",
+    "LearningStatus",
+    "LearningProposal",
+    "LearningEngine",
 ]

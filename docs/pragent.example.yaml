@@ -1,0 +1,259 @@
+# =============================================================================
+# Helios / PR Agent Repository Configuration (`.pragent.yaml`)
+# =============================================================================
+# Security rule: Helios ALWAYS loads `.pragent.yaml` / `.pragent.yml` from the
+# pull request's BASE branch (never the head branch), so untrusted PRs cannot
+# weaken merge gates, disable verification, or inject review instructions.
+#
+# Every key in this example matches `backend/review/config.py` (`RepoConfig`)
+# with zero `config_warnings`. Unknown or misspelled keys are surfaced under
+# "Repository config notes" with did-you-mean suggestions rather than dropped
+# silently.
+# =============================================================================
+
+# Review strictness profile: "chill" (default, higher confidence floor, fewer nits)
+# or "assertive" (stricter, surfaces more minor issues).
+profile: chill
+
+# -----------------------------------------------------------------------------
+# File scope & path-specific review instructions
+# -----------------------------------------------------------------------------
+path_filters:
+  include:
+    - "backend/**"
+    - "web/src/**"
+    - "src/**"
+    - "durable/src/**"
+  exclude:
+    - "**/dist/**"
+    - "**/node_modules/**"
+    - "**/*.lock"
+    - "**/*.snap"
+
+path_instructions:
+  - path: "backend/workflow/**"
+    instructions: >-
+      Verify fail-closed invariants, head-SHA and generation fencing, bounded
+      TTLs on Redis keys, and ensure reviewer agreement alone never confirms a
+      finding without deterministic evidence.
+  - path: "backend/tenancy.py"
+    instructions: >-
+      Verify strict tenant isolation, fail-closed checks on revoked tenants or
+      orphaned repositories, and immutable GitHub repository ID tracking.
+
+# -----------------------------------------------------------------------------
+# Automatic review triggers
+# -----------------------------------------------------------------------------
+auto_review:
+  enabled: true
+  drafts: false
+  base_branches:
+    - main
+  ignore_title_keywords:
+    - "[wip]"
+    - "[skip-review]"
+    - "chore(deps-dev)"
+
+# -----------------------------------------------------------------------------
+# Helios Workflow Engine (Section 21)
+# -----------------------------------------------------------------------------
+workflow:
+  enabled: true
+  # Execution posture: "observe" (read-only telemetry), "assist" (default),
+  # or "auto" (full orchestrated workflow within policy & repair guardrails).
+  mode: assist
+  # Budget & rigor profile: "budget" | "balanced" | "precise" | "ultra"
+  # Mandatory safety & merge gates are NEVER weakened by budget profile.
+  profile: balanced
+
+# Helios deterministic workflow gate enforcement mode:
+#   "shadow"  - advisory only (default; legacy score gate still governs Check Run)
+#   "enforce" - published readiness Check Run additionally requires MERGE_READY
+workflow_gate: shadow
+
+# -----------------------------------------------------------------------------
+# External Review Aggregator
+# -----------------------------------------------------------------------------
+external_reviews:
+  enabled: true
+  adaptive_collection: true
+  providers:
+    - coderabbit
+    - codeant
+    - github_copilot
+    - sourcery
+    - qodo
+  # Adaptive wait windows (seconds). Hard absolute ceiling is 1200s.
+  initial_wait_s: 90
+  max_wait_s: 300
+  quiet_period_s: 45
+
+# -----------------------------------------------------------------------------
+# Verification & Sandbox Execution
+# -----------------------------------------------------------------------------
+verification:
+  enabled: true
+  # "auto" (escalates to full on high/critical risk), "targeted", or "full"
+  level: auto
+  require_ci_green: true
+  flake_retries: 2
+  benchmark_perf: false
+  required_categories:
+    - unit_tests
+    - typecheck
+    - lint
+    - security_scan
+  sandbox:
+    enabled: true
+    # "auto" | "local" | "vercel_sandbox" | "upstash_box" | "codesandbox"
+    provider: auto
+    timeout_s: 600
+    allow_network: false
+    commands:
+      - "pytest -q"
+      - "npm run typecheck"
+    # Optional custom container/sandbox image reference (leave null for default)
+    image: null
+
+# -----------------------------------------------------------------------------
+# Bounded Autonomous Repair (Disabled by default; anti-cheat guardrails always on)
+# -----------------------------------------------------------------------------
+repair:
+  enabled: false
+  # "off" | "suggest" | "auto_commit" | "pr_branch"
+  mode: suggest
+  max_attempts: 2
+  require_verification: true
+  allowed_paths:
+    - "backend/**"
+    - "web/src/**"
+    - "src/**"
+  forbidden_paths:
+    - ".github/workflows/**"
+    - "deploy/**"
+    - "**/.env*"
+
+# -----------------------------------------------------------------------------
+# Deterministic Merge Gate Policy (auto_merge defaults to false)
+# -----------------------------------------------------------------------------
+merge_gate:
+  # "off" | "advisory" | "shadow" | "required" | "enforce"
+  mode: advisory
+  # NEVER enabled by default; keep false unless repository branch protection
+  # and full verification are enforced.
+  auto_merge: false
+  require_approvals: 1
+  require_ci_green: true
+  require_threads_resolved: true
+  require_verification: true
+  require_external_reviews: false
+  require_independent_review: false
+  block_on_severities:
+    - critical
+    - high
+  allow_human_override: true
+
+# Legacy numeric merge-readiness threshold (0-100; Ready band default is 85).
+score_threshold: 85
+
+# Optional penalty weights for the deterministic 0-100 readiness scorer
+# (`backend/merge/score.py` DEFAULT_WEIGHTS).
+weights:
+  conflict: 50
+  failing_check: 30
+  critical_finding: 40
+  major_finding: 12
+  minor_finding: 3
+  nit_finding: 0
+  changes_requested: 25
+  unresolved_thread: 6
+  safety_flagged: 35
+  blocking_memory: 40
+  custom_error: 35
+  custom_warning: 8
+  untested_source: 8
+  behind_base: 5
+  weak_description: 4
+  pending_check: 5
+  missing_approval: 20
+
+# -----------------------------------------------------------------------------
+# Deterministic Dependency & Supply-Chain Intelligence
+# -----------------------------------------------------------------------------
+dependencies:
+  enabled: true
+  track_transitives: true
+  max_depth: 3
+  check_vulnerabilities: true
+  allowed_registries:
+    - "https://pypi.org"
+    - "https://registry.npmjs.org"
+    - "https://crates.io"
+  blocked_packages: []
+
+# -----------------------------------------------------------------------------
+# Specialist Review Passes & Independent Finding Validation
+# -----------------------------------------------------------------------------
+specialists:
+  # Off by default because each focused pass is an additional LLM call.
+  enabled: false
+  # Maximum focused specialist passes per PR (0..3; capped at 1 on partial runs).
+  max_passes: 2
+  # Empty list = automatically activate roles justified by the diff.
+  roles:
+    - security_reviewer
+    - architecture_reviewer
+    - performance_reviewer
+    - test_and_regression_agent
+  dynamic_selection: true
+  independent_validation: true
+
+# -----------------------------------------------------------------------------
+# Repository Memory & Opt-In Cross-Repository Knowledge
+# -----------------------------------------------------------------------------
+memory:
+  enabled: true
+  auto_approve: false
+  learning_enabled: true
+  cross_repo:
+    # Opt-in cross-repo memory sharing (disabled by default; tenant-isolated & redacted).
+    enabled: false
+    # "repo" | "org" | "tenant"
+    scope: repo
+    max_entries: 100
+    share_patterns: false
+
+# -----------------------------------------------------------------------------
+# PR Chat, Labels, GitHub Review Decisions, Pre-Merge Checks & Static Tools
+# -----------------------------------------------------------------------------
+chat:
+  enabled: true
+
+labels:
+  enabled: false
+  auto_apply: false
+
+# COMMENT-only reviews by default; opt in to approve or request changes.
+review_decision:
+  approve_when_clean: false
+  request_changes_on_blocking: false
+
+# Custom pre-merge checks. Checks with `mode: error` fail closed if not evaluated.
+pre_merge_checks:
+  - name: "No unredacted secrets or tokens"
+    instructions: >-
+      Verify that no hardcoded API keys, private keys, GitHub tokens, or
+      unredacted credentials appear in added or modified lines.
+    mode: error
+  - name: "Migration & rollback notes included"
+    instructions: >-
+      When Redis key formats, API contracts, or workflow schemas change, confirm
+      the PR description documents backward compatibility or migration steps.
+    mode: warning
+
+# Deterministic external scanners run over changed lines (when installed in PATH
+# or configured via HELIOS_GITLEAKS_BIN / HELIOS_SEMGREP_BIN). Built-in secret
+# rules always run even when this list is empty.
+tools:
+  - gitleaks
+  - semgrep

@@ -238,6 +238,13 @@ def parse_provider_metadata(provider: Any, body: Any) -> dict[str, Any]:
         severity_raw = _clean_metadata_value(severity_match.group(1))
         if severity_raw:
             out["severity_raw"] = severity_raw
+    else:
+        lead_sev = re.search(
+            r"(?im)^[\s>*#\-_\[\(]*(critical|blocker|blocking|high|major)\b(?:\s+(?:security|bug|defect|issue|vulnerability)){0,2}\s*[:\]\)\-]",
+            text,
+        )
+        if lead_sev:
+            out["severity_raw"] = lead_sev.group(1).lower()
 
     category_match = _CATEGORY_LINE_RE.search(text)
     if category_match:

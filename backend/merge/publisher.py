@@ -1658,6 +1658,46 @@ def _manifest_complete(repo: str, pr_num: int, head_sha: str) -> bool:
     return True
 
 
+def _resolve_workflow_gate_context(
+    repo: str,
+    pr_num: int,
+    head_sha: str,
+    cfg: dict[str, Any],
+) -> tuple[str, bool | None, bool]:
+    """Best-effort resolution of ``(risk_band, external_collection_complete, required_threads_resolved)``."""
+    risk_band = str(cfg.get("risk_band") or "").strip().lower()
+    if not risk_band:
+        try:
+            try:
+                from workflow.context import Ledger, StoreAdapter
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow.context import Ledger, StoreAdapter  # type: ignore[no-redef]
+            manifest = Ledger(StoreAdapter(store)).load_manifest(repo, pr_num, head_sha)
+            risk_band = str(getattr(manifest, "risk_band", "") or "").strip().lower()
+        except Exception:
+            risk_band = ""
+    if not risk_band:
+        risk_band = "normal"
+
+    external_collection_complete: bool | None = None
+    try:
+        try:
+            from workflow import scheduler as wf_scheduler
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        coll = wf_scheduler.load_result(repo, pr_num, head_sha)
+        if isinstance(coll, dict):
+            external_collection_complete = bool(coll.get("complete"))
+    except Exception:
+        external_collection_complete = None
+
+    required_threads_resolved = bool(
+        cfg.get("required_threads_resolved")
+        or cfg.get("require_conversation_resolution")
+    )
+    return risk_band, external_collection_complete, required_threads_resolved
+
+
 def _enforced_workflow_gate(
     repo: str,
     pr_num: int,
@@ -1668,8 +1708,8 @@ def _enforced_workflow_gate(
 ) -> dict[str, Any] | None:
     """Evaluate the Helios gate when enforcement is opted in; ``None`` in shadow mode.
 
-    Any evaluation error fails closed (status ``ERROR`` never equals
-    ``MERGE_READY``), so enforcement cannot be bypassed by a crash.
+    Any evaluation error fails closed with canonical ``BLOCKED`` status (never
+    inventing an unlisted status), so enforcement cannot be bypassed by a crash.
     """
     try:
         from workflow.gate import gate_from_merge_signals, gate_mode
@@ -1679,12 +1719,18 @@ def _enforced_workflow_gate(
         return None
     try:
         review_complete = _reviewed_head_matches(repo, pr_num, head_sha)
+        risk_band, external_collection_complete, required_threads_resolved = (
+            _resolve_workflow_gate_context(repo, pr_num, head_sha, cfg)
+        )
         decision = gate_from_merge_signals(
             signals,
             head_sha=head_sha,
             manifest_complete=_manifest_complete(repo, pr_num, head_sha),
             review_complete=review_complete,
             require_approval=require_approval,
+            required_threads_resolved=required_threads_resolved,
+            risk_band=risk_band,
+            external_collection_complete=external_collection_complete,
         )
         return {
             "mode": "enforce",
@@ -1695,7 +1741,17 @@ def _enforced_workflow_gate(
         }
     except Exception as exc:
         log.warning("merge.publisher: enforced workflow gate failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
-        return {"mode": "enforce", "status": "ERROR", "blockers": [], "incomplete": ["workflow_gate_error"]}
+        return {
+            "mode": "enforce",
+            "status": "BLOCKED",
+            "blockers": [
+                {
+                    "code": "gate_evaluation_error",
+                    "text": f"Workflow gate evaluation failed ({type(exc).__name__})",
+                }
+            ],
+            "incomplete": ["gate_evaluation_error"],
+        }
 
 
 def _reviewed_head_matches(repo: str, pr_num: int, head_sha: str) -> bool:

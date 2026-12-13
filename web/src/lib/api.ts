@@ -35,7 +35,13 @@ export function selectBackend(id: BackendId): void {
   window.location.reload();
 }
 
-async function request<T>(getToken: TokenGetter, method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  getToken: TokenGetter,
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const token = await getToken();
   if (!token) throw new ApiError("Not signed in", 401);
   const res = await fetch(`/api${path}`, {
@@ -46,6 +52,7 @@ async function request<T>(getToken: TokenGetter, method: string, path: string, b
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await res.text();
   let data: unknown = null;
@@ -80,8 +87,8 @@ export function isValidRepo(repo: string): boolean {
 }
 
 function makeApi(getToken: TokenGetter) {
-  const get = <T>(p: string) => request<T>(getToken, "GET", p);
-  const send = <T>(m: string, p: string, b?: unknown) => request<T>(getToken, m, p, b ?? {});
+  const get = <T>(p: string, signal?: AbortSignal) => request<T>(getToken, "GET", p, undefined, signal);
+  const send = <T>(m: string, p: string, b?: unknown, signal?: AbortSignal) => request<T>(getToken, m, p, b ?? {}, signal);
   const del = <T>(p: string) => request<T>(getToken, "DELETE", p);
   return {
     me: () => get<Me>("/me"),
@@ -121,19 +128,47 @@ function makeApi(getToken: TokenGetter) {
     // Helios workflow intelligence is still rolling out: never throw into the page —
     // a 404 / any error (or a non-object payload) resolves to null so callers render
     // an explicit "not available" state instead of breaking the rest of the PR page.
-    // Accepts workflow(owner, repo, n); workflow("owner/repo", n) also works.
-    workflow: async (owner: string, repoOrPr: string | number, pr?: number): Promise<WorkflowIntelligence | null> => {
+    // Accepts workflow(owner, repo, n, opts); workflow("owner/repo", n, opts) also works.
+    workflow: async (
+      owner: string,
+      repoOrPr: string | number,
+      prOrOpts?: number | { signal?: AbortSignal },
+      opts?: { signal?: AbortSignal },
+    ): Promise<WorkflowIntelligence | null> => {
       try {
+        const signal = typeof prOrOpts === "object" && prOrOpts !== null ? prOrOpts.signal : opts?.signal;
         const path =
           typeof repoOrPr === "number"
             ? `${repoPath(owner)}/pulls/${repoOrPr}/workflow`
-            : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoOrPr)}/pulls/${pr}/workflow`;
-        const data = await get<WorkflowIntelligence>(path);
+            : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoOrPr)}/pulls/${prOrOpts as number}/workflow`;
+        const data = await get<WorkflowIntelligence>(path, signal);
         return data && typeof data === "object" ? data : null;
       } catch {
         return null;
       }
     },
+    workflowReconcile: (repo: string, pr: number, body?: { force?: boolean; reason?: string }) =>
+      send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/reconcile`, body ?? {}),
+    workflowRetry: (repo: string, pr: number, body?: { stage?: string; subtask_id?: string }) =>
+      send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/retry`, body ?? {}),
+    workflowCancel: (repo: string, pr: number, body?: { reason?: string }) =>
+      send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/cancel`, body ?? {}),
+    workflowVerify: (repo: string, pr: number, body?: { deeper?: boolean; commands?: string[] }) =>
+      send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/verify`, body ?? {}),
+    workflowSetBudget: (repo: string, pr: number, mode: WorkflowBudgetMode) =>
+      send<WorkflowOperatorResponse>("POST", `${repoPath(repo)}/pulls/${pr}/workflow/budget`, { mode }),
+    mergeGateEnforcement: (repo: string) =>
+      get<WorkflowEnforcement>(`${repoPath(repo)}/merge-gate/enforcement`),
+    sandboxSmokeTest: (body?: { provider?: string; repo?: string }) =>
+      send<SandboxSmokeTestResult>("POST", "/sandboxes/smoke-test", body ?? {}),
+    workflowReputation: (repo?: string) =>
+      get<WorkflowReputationResponse>(`/workflow/reputation${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
+    workflowLearning: (repo?: string) =>
+      get<WorkflowLearningResponse>(`/workflow/learning${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
+    approveLearning: (id: string, body?: { reason?: string }) =>
+      send<WorkflowOperatorResponse>("POST", `/workflow/learning/${encodeURIComponent(id)}/approve`, body ?? {}),
+    rollbackLearning: (id: string, body?: { reason?: string }) =>
+      send<WorkflowOperatorResponse>("POST", `/workflow/learning/${encodeURIComponent(id)}/rollback`, body ?? {}),
     review: (repo: string, pr: number, force_full = false) =>
       send<ManualReview>("POST", `${repoPath(repo)}/pulls/${pr}/review`, { force_full, queued: true }),
     setFinding: (repo: string, pr: number, fp: string, state: "dismissed" | "resolved" | "open", reason?: string) =>
@@ -810,13 +845,132 @@ export interface WorkflowExternalProvider {
   [k: string]: unknown;
 }
 
+export type WorkflowBudgetMode = "BUDGET" | "BALANCED" | "PRECISE" | "ULTRA";
+
+export interface WorkflowFindingProvenance {
+  provider: string;
+  source_url?: string | null;
+  [k: string]: unknown;
+}
+
 export interface WorkflowUnifiedFinding {
+  id?: string;
+  fingerprint?: string;
   title?: string;
   file?: string;
+  line?: number | null;
   severity?: string;
   validation_state?: string;
   remediation_state?: string;
   evidence_count?: number;
+  source_provider?: string | null;
+  provenance?: WorkflowFindingProvenance[];
+  suggested_repair?: string | null;
+  fix_commit_sha?: string | null;
+  evidence_summary?: string | null;
+  [k: string]: unknown;
+}
+
+export interface WorkflowActiveSpecialist {
+  role: string;
+  description?: string;
+  status?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkflowTaskNode {
+  subtask_id: string;
+  stage?: string;
+  assigned_agent: string;
+  mission?: string;
+  status: string;
+  dependencies: string[];
+  attempt_count?: number;
+  error?: string | null;
+  evidence_refs?: string[];
+  [k: string]: unknown;
+}
+
+export interface WorkflowTaskGraph {
+  task_id: string;
+  nodes: WorkflowTaskNode[];
+  [k: string]: unknown;
+}
+
+export interface WorkflowExternalFinding {
+  id?: string;
+  provider: string;
+  file_path?: string | null;
+  line?: number | null;
+  severity?: string | null;
+  summary?: string;
+  validation_state?: string;
+  provenance?: WorkflowFindingProvenance[];
+  [k: string]: unknown;
+}
+
+export interface WorkflowValidationVerdict {
+  finding_id: string;
+  state: string;
+  validator_model?: string | null;
+  reasoning_summary?: string;
+  needs_execution_reason?: string | null;
+  [k: string]: unknown;
+}
+
+export interface WorkflowFix {
+  id: string;
+  status: string;
+  branch?: string | null;
+  commit_sha?: string | null;
+  pr_url?: string | null;
+  verification_verdict?: string | null;
+  verification_objections?: string[];
+  [k: string]: unknown;
+}
+
+export interface WorkflowSandboxLastResult {
+  provider?: string;
+  commit_sha?: string | null;
+  exit_code?: number | null;
+  outcome?: string;
+  duration_s?: number | null;
+  cleaned_up?: boolean;
+  [k: string]: unknown;
+}
+
+export interface WorkflowSandboxProviderStatus {
+  available: boolean;
+  operator_action?: string | null;
+  [k: string]: unknown;
+}
+
+export interface WorkflowSandboxVerification {
+  available?: boolean;
+  last_result?: WorkflowSandboxLastResult | null;
+  providers?: Record<string, WorkflowSandboxProviderStatus>;
+  [k: string]: unknown;
+}
+
+export interface WorkflowCiRepair {
+  failure_class?: string;
+  attributable_to_pr?: boolean;
+  root_cause_summary?: string;
+  iteration?: number;
+  max_iterations?: number;
+  action?: string;
+  reason?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkflowEnforcement {
+  checked?: boolean;
+  enforcement_active?: boolean;
+  check_required?: boolean;
+  allows_admin_bypass?: boolean;
+  missing_requirements?: string[];
+  recommended_actions?: string[];
+  error?: string | null;
   [k: string]: unknown;
 }
 
@@ -843,6 +997,15 @@ export interface WorkflowEvent {
 export interface WorkflowBudget {
   mode?: string;
   remaining?: unknown;
+  llm_calls?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  known_cost_usd?: number;
+  unknown_cost_calls?: number;
+  cost_complete?: boolean;
+  github_api_requests?: number;
+  sandbox_seconds?: number;
+  spent?: unknown;
   [k: string]: unknown;
 }
 
@@ -861,12 +1024,24 @@ export interface WorkflowSpecialists {
 export interface WorkflowIntelligence {
   stage?: string;
   head_sha?: string;
+  base_sha?: string | null;
+  tenant_id?: string | null;
+  status?: string | null;
+  cancelled?: boolean;
   generation?: number;
   risk_band?: string;
   coverage_complete?: boolean;
   coverage_gaps?: string[];
+  active_specialists?: WorkflowActiveSpecialist[];
+  task_graph?: WorkflowTaskGraph | null;
   external_providers?: WorkflowExternalProvider[];
+  external_findings?: WorkflowExternalFinding[];
   unified_findings?: WorkflowUnifiedFinding[];
+  validation_verdicts?: WorkflowValidationVerdict[];
+  fixes?: WorkflowFix[];
+  sandbox_verification?: WorkflowSandboxVerification | null;
+  ci_repair?: WorkflowCiRepair | null;
+  enforcement?: WorkflowEnforcement | null;
   gate?: WorkflowGate | null;
   /** Effective gate mode (repo `.pragent.yaml`/agent `workflow_gate` > backend default). */
   gate_mode?: "shadow" | "enforce" | string;
@@ -875,6 +1050,56 @@ export interface WorkflowIntelligence {
   collection?: WorkflowCollection | null;
   events?: WorkflowEvent[];
   budget?: WorkflowBudget | null;
+  [k: string]: unknown;
+}
+
+export interface WorkflowOperatorResponse {
+  ok?: boolean;
+  status?: string;
+  message?: string;
+  detail?: string;
+  workflow?: WorkflowIntelligence | null;
+  [k: string]: unknown;
+}
+
+export interface SandboxSmokeTestResult {
+  ok?: boolean;
+  available?: boolean;
+  provider?: string | null;
+  exit_code?: number | null;
+  outcome?: string;
+  duration_s?: number | null;
+  cleaned_up?: boolean;
+  error?: string | null;
+  providers?: Record<string, WorkflowSandboxProviderStatus>;
+  [k: string]: unknown;
+}
+
+export interface WorkflowReputationResponse {
+  repo?: string | null;
+  reviewers?: Array<{
+    provider?: string;
+    role?: string;
+    precision?: number | null;
+    total?: number;
+    confirmed?: number;
+    dismissed?: number;
+    [k: string]: unknown;
+  }>;
+  [k: string]: unknown;
+}
+
+export interface WorkflowLearningResponse {
+  repo?: string | null;
+  items?: Array<{
+    id: string;
+    status?: string;
+    summary?: string;
+    rule?: string;
+    confidence?: number;
+    created_at?: string;
+    [k: string]: unknown;
+  }>;
   [k: string]: unknown;
 }
 
