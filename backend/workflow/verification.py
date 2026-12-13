@@ -415,10 +415,15 @@ def _select_ecosystem_dirs(
     if level == "full":
         return list(eco_dirs)
     selected: list[str] = []
+    has_unowned_change = False
     for path in (*changed, *tests):
         owner = _owning_project_dir(path, all_project_dirs)
-        if owner in eco_dirs and owner not in selected:
+        if owner is None:
+            has_unowned_change = True
+        elif owner in eco_dirs and owner not in selected:
             selected.append(owner)
+    if has_unowned_change:
+        return list(eco_dirs)
     return selected
 
 
@@ -730,6 +735,20 @@ def build_repo_verification_plan(
                 "UI smoke tests (playwright)",
                 ["npx", "playwright", "test"],
                 timeout_s=300,
+                working_dir=node_dir,
+            )
+
+        if VerificationCategory.SECURITY_SCAN in categories:
+            audit_argv = (
+                ["yarn", "audit", "--level", "moderate"]
+                if pm == "yarn"
+                else [pm, "audit", "--audit-level=moderate"]
+            )
+            _add_cmd(
+                VerificationCategory.SECURITY_SCAN,
+                f"Node security audit ({pm})",
+                audit_argv,
+                timeout_s=180,
                 working_dir=node_dir,
             )
 

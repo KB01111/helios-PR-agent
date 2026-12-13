@@ -1389,6 +1389,7 @@ async def publish_readiness(
         comment_result: dict[str, Any] | None = None
         resolved_kind = auth_kind or "none"
         token = ""
+        effective_publish_gate = gate
 
         # 2. Publish to GitHub when enabled, head SHA is verified, and credentials exist.
         if gate != "off" and report.head_sha:
@@ -1472,10 +1473,10 @@ async def publish_readiness(
             "updated",
         )
 
-        if gate == "off":
+        if effective_publish_gate == "off":
             published = False
             retry_needed = False
-        elif gate == "required":
+        elif effective_publish_gate == "required":
             # A required gate is only considered published when the Check Run / Commit Status succeeded.
             published = gate_published
             retry_needed = bool(token and (not gate_published or bool(incomplete)))

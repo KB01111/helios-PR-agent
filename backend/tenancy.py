@@ -1104,58 +1104,59 @@ def migrate_legacy_to_tenant(tenant_id: str) -> dict[str, Any]:
 
     ensure_tenant(tid)
 
-    # 1. Adopt default/unstamped agents without touching other tenants' agents
-    migrated_agents: list[str] = []
-    agent_keys = sorted(store.rkeys("agent:*"))
-    if agent_keys:
-        agent_recs = store.rget_json_many(agent_keys)
-        for key, ag in zip(agent_keys, agent_recs):
-            if not isinstance(ag, dict):
-                continue
-            if agent_tenant(ag) == DEFAULT_TENANT:
-                updated = dict(ag, tenant_id=tid)
-                store.rset_json(key, updated)
-                aid = str(updated.get("id") or key.split("agent:", 1)[-1])
-                migrated_agents.append(aid)
+    with store.key_lock("legacy-migrate-lock"):
+        # 1. Adopt default/unstamped agents without touching other tenants' agents
+        migrated_agents: list[str] = []
+        agent_keys = sorted(store.rkeys("agent:*"))
+        if agent_keys:
+            agent_recs = store.rget_json_many(agent_keys)
+            for key, ag in zip(agent_keys, agent_recs):
+                if not isinstance(ag, dict):
+                    continue
+                if agent_tenant(ag) == DEFAULT_TENANT:
+                    updated = dict(ag, tenant_id=tid)
+                    store.rset_json(key, updated)
+                    aid = str(updated.get("id") or key.split("agent:", 1)[-1])
+                    migrated_agents.append(aid)
 
-    # 2. Adopt default-bound InstallationRecords
-    migrated_installations: set[int] = set()
-    migrated_repos: set[str] = set()
-    for inst in list_tenant_installations(DEFAULT_TENANT):
-        rec = bind_installation(
-            inst.installation_id,
-            tid,
-            account_login=inst.account_login,
-            account_type=inst.account_type,
-            permissions=inst.permissions,
-            repos=list(inst.repositories),
-            repo_ids=dict(inst.repo_ids),
-        )
-        migrated_installations.add(rec.installation_id)
-        migrated_repos.update(rec.repositories)
+        # 2. Adopt default-bound InstallationRecords
+        migrated_installations: set[int] = set()
+        migrated_repos: set[str] = set()
+        for inst in list_tenant_installations(DEFAULT_TENANT):
+            rec = bind_installation(
+                inst.installation_id,
+                tid,
+                account_login=inst.account_login,
+                account_type=inst.account_type,
+                permissions=inst.permissions,
+                repos=list(inst.repositories),
+                repo_ids=dict(inst.repo_ids),
+            )
+            migrated_installations.add(rec.installation_id)
+            migrated_repos.update(rec.repositories)
 
-    # 3. Adopt unbound legacy ghinst:{owner/repo} cache entries
-    cached_keys = sorted(store.rkeys("ghinst:*"))
-    if cached_keys:
-        raw_vals = store.rget_many(cached_keys)
-        by_inst: dict[int, list[str]] = {}
-        for key, raw_val in zip(cached_keys, raw_vals):
-            repo_name = _norm_repo(key.split("ghinst:", 1)[-1])
-            iid = _valid_installation_id(raw_val)
-            if repo_name and iid is not None:
-                by_inst.setdefault(iid, []).append(repo_name)
-        for iid, repo_list in sorted(by_inst.items()):
-            existing = get_installation(iid)
-            if existing is None:
-                rec = bind_installation(iid, tid, repos=repo_list)
-                migrated_installations.add(rec.installation_id)
-                migrated_repos.update(rec.repositories)
-            elif existing.tenant_id == tid:
-                rec = add_installation_repos(iid, repo_list)
-                if rec is not None:
+        # 3. Adopt unbound legacy ghinst:{owner/repo} cache entries
+        cached_keys = sorted(store.rkeys("ghinst:*"))
+        if cached_keys:
+            raw_vals = store.rget_many(cached_keys)
+            by_inst: dict[int, list[str]] = {}
+            for key, raw_val in zip(cached_keys, raw_vals):
+                repo_name = _norm_repo(key.split("ghinst:", 1)[-1])
+                iid = _valid_installation_id(raw_val)
+                if repo_name and iid is not None:
+                    by_inst.setdefault(iid, []).append(repo_name)
+            for iid, repo_list in sorted(by_inst.items()):
+                existing = get_installation(iid)
+                if existing is None:
+                    rec = bind_installation(iid, tid, repos=repo_list)
                     migrated_installations.add(rec.installation_id)
-                    migrated_repos.update(repo_list)
-            # Never steal an installation already bound to a different non-default tenant
+                    migrated_repos.update(rec.repositories)
+                elif existing.tenant_id == tid:
+                    rec = add_installation_repos(iid, repo_list)
+                    if rec is not None:
+                        migrated_installations.add(rec.installation_id)
+                        migrated_repos.update(repo_list)
+                # Never steal an installation already bound to a different non-default tenant
 
     return {
         "tenant_id": tid,

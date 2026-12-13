@@ -2763,8 +2763,11 @@ def add_scoped_memory(
     scope_val = _norm_memory_scope(scope)
     if scope_val == dm.MemoryScope.TENANT.value and not scope_id:
         scope_id = tenant_id
-    if scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value and not scope_id:
-        scope_id = "global"
+    if scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value:
+        if not (approved_by and str(approved_by).strip()):
+            raise ValueError("approved_general_knowledge requires a non-empty approved_by")
+        if not scope_id:
+            scope_id = "global"
 
     prefix = dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
     sanitized_text = sanitize_knowledge_text(text, target_scope=scope_val)
@@ -2774,7 +2777,7 @@ def add_scoped_memory(
     prov = dict(provenance or {})
     if category:
         prov.setdefault("category", str(category).strip())
-    if approved_by:
+    if approved_by and str(approved_by).strip():
         prov["approved_by"] = str(approved_by).strip()
         prov.setdefault("approved_at", _now_iso())
 

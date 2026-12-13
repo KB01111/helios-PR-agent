@@ -4190,9 +4190,10 @@ def _durable_workflow_tick_sync(task_id: str) -> str:
     if rec.stage in (Stage.AWAITING_CI, Stage.HUMAN_REQUIRED, Stage.BLOCKED, Stage.REPAIR_REQUIRED):
         return "waiting"
 
-    # Once at BUILDING_CONTEXT (or later) with no live lease or attached graph executor,
-    # stop polling instead of spinning until the durable deadline expires into the DLQ.
-    return "stopped"
+    # Active non-terminal stage (e.g. BUILDING_CONTEXT or later) with no live lease yet:
+    # keep polling in waiting state so orphan reconciliation and downstream progress are tracked
+    # until a terminal state or durable deadline.
+    return "waiting"
 
 
 @app.post("/internal/durable/workflows/{task_id:path}/tick")

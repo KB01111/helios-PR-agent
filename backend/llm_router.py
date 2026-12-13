@@ -558,8 +558,9 @@ async def _try_route(
             and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not content))
         ):
             used = OPENROUTER_FALLBACK_MODEL
-            async with asyncio.timeout(deadline_s):
-                resp = await http.post(url, headers=headers, json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages})
+            resp = await _post(OPENROUTER_FALLBACK_MODEL, json_mode)
+            if json_mode and resp.status_code in (400, 422):
+                resp = await _post(OPENROUTER_FALLBACK_MODEL, False)
             body = resp.json() if resp.status_code == 200 else None
             content = _extract_choice_content(body) if resp.status_code == 200 else ""
     except (TimeoutError, httpx.TimeoutException):

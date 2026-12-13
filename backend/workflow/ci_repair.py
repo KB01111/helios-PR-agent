@@ -783,9 +783,13 @@ def validate_repair_patch(
                         f"protected_config_edit: modifying '{candidate_path}' requires explicit authorization"
                     )
 
-        # 1a. Deleted test file (check both path and old_path for deletions/renames)
+        # 1a. Deleted test file, or test file renamed outside test discovery
         if sec["deleted"] and any(_is_test_path(p) for p in (path, old_path) if p):
             violations.append(f"test_deletion: deleting test file '{label}' is forbidden")
+        elif sec.get("renamed") and old_path and _is_test_path(old_path) and not (path and _is_test_path(path)):
+            violations.append(
+                f"test_deletion: renaming test file '{old_path}' to non-test path '{path}' is forbidden"
+            )
 
         # 1b. Added test-skip markers
         for line in added:

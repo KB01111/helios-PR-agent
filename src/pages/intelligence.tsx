@@ -616,7 +616,15 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 onClick={() =>
                   runOperator("Reconcile", async () => {
                     const res = await reconcileWorkflow(repo.trim(), prNum);
-                    return clean(res?.message) ?? clean(res?.status) ?? "Reconcile requested.";
+                    const ok = res?.ok !== false;
+                    return {
+                      ok,
+                      text:
+                        clean(res?.message) ??
+                        clean(res?.detail) ??
+                        clean(res?.status) ??
+                        (ok ? "Reconcile requested." : "Reconcile failed."),
+                    };
                   })
                 }
               >
@@ -628,7 +636,15 @@ export function IntelligencePage({ active }: { active: boolean }) {
                 onClick={() =>
                   runOperator("Retry failed stage", async () => {
                     const res = await retryWorkflow(repo.trim(), prNum);
-                    return clean(res?.message) ?? clean(res?.status) ?? "Retry requested for failed stage.";
+                    const ok = res?.ok !== false;
+                    return {
+                      ok,
+                      text:
+                        clean(res?.message) ??
+                        clean(res?.detail) ??
+                        clean(res?.status) ??
+                        (ok ? "Retry requested for failed stage." : "Retry failed."),
+                    };
                   })
                 }
               >
@@ -688,7 +704,14 @@ export function IntelligencePage({ active }: { active: boolean }) {
                     if (!selectedMode) return;
                     return runOperator("Budget profile", async () => {
                       const res = await setWorkflowBudget(repo.trim(), prNum, selectedMode);
-                      return clean(res?.message) ?? `Budget profile set to ${selectedMode}.`;
+                      const ok = res?.ok !== false;
+                      return {
+                        ok,
+                        text:
+                          clean(res?.message) ??
+                          clean(res?.detail) ??
+                          (ok ? `Budget profile set to ${selectedMode}.` : "Failed to update budget profile."),
+                      };
                     });
                   }}
                 >
@@ -762,7 +785,14 @@ export function IntelligencePage({ active }: { active: boolean }) {
                         "Cancel workflow",
                         async () => {
                           const res = await cancelWorkflow(repo.trim(), prNum);
-                          return clean(res?.message) ?? "Workflow cancellation requested.";
+                          const ok = res?.ok !== false;
+                          return {
+                            ok,
+                            text:
+                              clean(res?.message) ??
+                              clean(res?.detail) ??
+                              (ok ? "Workflow cancellation requested." : "Workflow cancellation failed."),
+                          };
                         },
                         { closesCancelConfirm: true },
                       )

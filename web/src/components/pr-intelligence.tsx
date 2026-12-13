@@ -344,7 +344,15 @@ function OperatorControls({
             onClick={() =>
               void runAction("reconcile", async () => {
                 const res = await api.workflowReconcile(fullRepo, prNumber);
-                return clean(res?.message) ?? clean(res?.status) ?? "Reconcile requested.";
+                const ok = res?.ok !== false;
+                return {
+                  ok,
+                  text:
+                    clean(res?.message) ??
+                    clean(res?.detail) ??
+                    clean(res?.status) ??
+                    (ok ? "Reconcile requested." : "Reconcile failed."),
+                };
               })
             }
           >
@@ -358,7 +366,15 @@ function OperatorControls({
             onClick={() =>
               void runAction("retry", async () => {
                 const res = await api.workflowRetry(fullRepo, prNumber);
-                return clean(res?.message) ?? clean(res?.status) ?? "Retry requested for failed stage.";
+                const ok = res?.ok !== false;
+                return {
+                  ok,
+                  text:
+                    clean(res?.message) ??
+                    clean(res?.detail) ??
+                    clean(res?.status) ??
+                    (ok ? "Retry requested for failed stage." : "Retry failed."),
+                };
               })
             }
           >
@@ -426,7 +442,14 @@ function OperatorControls({
               onClick={() =>
                 void runAction("budget", async () => {
                   const res = await api.workflowSetBudget(fullRepo, prNumber, budgetMode);
-                  return clean(res?.message) ?? `Budget profile set to ${budgetMode}.`;
+                  const ok = res?.ok !== false;
+                  return {
+                    ok,
+                    text:
+                      clean(res?.message) ??
+                      clean(res?.detail) ??
+                      (ok ? `Budget profile set to ${budgetMode}.` : "Failed to update budget profile."),
+                  };
                 })
               }
             >
@@ -492,7 +515,14 @@ function OperatorControls({
                 onClick={() =>
                   void runAction("cancel", async () => {
                     const res = await api.workflowCancel(fullRepo, prNumber);
-                    return clean(res?.message) ?? "Workflow cancellation requested.";
+                    const ok = res?.ok !== false;
+                    return {
+                      ok,
+                      text:
+                        clean(res?.message) ??
+                        clean(res?.detail) ??
+                        (ok ? "Workflow cancellation requested." : "Workflow cancellation failed."),
+                    };
                   })
                 }
               >
