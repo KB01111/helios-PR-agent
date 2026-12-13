@@ -95,16 +95,18 @@ export function buildRepoOptions(agents: Agent[], appRepos: AppRepo[] | null | u
 
 /**
  * Enable repos on the named agent (or the first agent, creating a default
- * agent when there is none), exactly as the Repos page did inline.
+ * agent with those repos when no target agent exists).
  * Returns the updated agents array.
  */
 export async function enableRepos(api: Api, agents: Agent[], repos: string[], agentId?: string): Promise<Agent[]> {
-  let target = agents.find((a) => a.id === agentId) ?? (agentId ? undefined : agents[0]) ?? undefined;
-  const created = !target;
-  if (!target) target = await api.createAgent({ ...DEFAULT_AGENT, target_repos: [] });
+  const target = agents.find((a) => a.id === agentId) ?? (agentId ? undefined : agents[0]);
+  if (!target) {
+    const created = await api.createAgent({ ...DEFAULT_AGENT, target_repos: [...new Set(repos)] });
+    return [...agents, created];
+  }
   const updated = await api.updateAgent({
     ...target,
     target_repos: [...new Set([...target.target_repos, ...repos])],
   });
-  return created ? [...agents, updated] : agents.map((a) => (a.id === target.id ? updated : a));
+  return agents.map((a) => (a.id === target.id ? updated : a));
 }

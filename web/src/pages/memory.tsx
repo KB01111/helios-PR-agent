@@ -128,6 +128,7 @@ export default function MemoryPage() {
   const [repo, setRepo] = useSearchParam("repo");
   const [scope, setScope] = useState<MemoryScope>("repo");
   const [addUrl, setAddUrl] = useState<{ open: boolean; initial?: string }>({ open: false });
+  const addQueue = useRef(Promise.resolve());
 
   const agents = q.data?.agents ?? [];
   const appRepos = q.data?.appRepos ?? null;
@@ -143,13 +144,17 @@ export default function MemoryPage() {
     options.find((o) => validRepoParam && o.name.toLowerCase() === validRepoParam.toLowerCase())?.name ??
     (validRepoParam || repos[0] || "");
 
-  const handleAdd = async (repoName: string) => {
-    // Refetch agents so enableRepos PUTs a fresh snapshot (and a retry after a
-    // partial failure doesn't create a second default agent).
-    const freshAgents = await api.agents();
-    await enableRepos(api, freshAgents, [repoName]);
-    await q.reload();
-    setRepo(repoName);
+  const handleAdd = (repoName: string) => {
+    const addition = addQueue.current.then(async () => {
+      // Fetch after the previous write so the merged repo list includes it.
+      const freshAgents = await api.agents();
+      await enableRepos(api, freshAgents, [repoName]);
+      await q.reload();
+      setRepo(repoName);
+    });
+    // Keep the queue usable while still returning failures to the caller.
+    addQueue.current = addition.catch(() => {});
+    return addition;
   };
   const openAddUrl = (initial?: string) => setAddUrl({ open: true, initial });
   const handleAddViaUrl = async (repoName: string) => {

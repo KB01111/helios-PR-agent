@@ -156,13 +156,17 @@ export function RepoPicker({ value, options, loading, disabled, installUrl, onSe
       e.preventDefault();
       closePanel();
       triggerRef.current?.focus();
-    } else if (e.key === "ArrowDown") {
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const fromInput = e.target instanceof HTMLInputElement;
+      const fromRow = rowRefs.current.some((row) => row === e.target);
+      if ((!fromInput && !fromRow) || loading || busyName || !flat.length) return;
       e.preventDefault();
-      setActiveIndex((i) => (flat.length ? (i + 1) % flat.length : 0));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActiveIndex((i) => (flat.length ? (i - 1 + flat.length) % flat.length : 0));
-    } else if (e.key === "Enter" && flat[activeIndex] && e.target instanceof HTMLInputElement) {
+      const current = activeIndex < flat.length ? activeIndex : 0;
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      const next = (current + step + flat.length) % flat.length;
+      setActiveIndex(next);
+      if (fromRow) rowRefs.current[next]?.focus();
+    } else if (e.key === "Enter" && !loading && flat[activeIndex] && e.target instanceof HTMLInputElement) {
       // Enter on a focused row/footer button already fires its click; only the
       // search input needs the active-row shortcut (avoids double activation).
       e.preventDefault();
@@ -263,7 +267,13 @@ export function RepoPicker({ value, options, loading, disabled, installUrl, onSe
                             aria-selected={selected}
                             disabled={!!busyName}
                             title={option.name}
-                            onMouseEnter={() => setActiveIndex(flatIndex)}
+                            onFocus={() => setActiveIndex(flatIndex)}
+                            onMouseEnter={() => {
+                              // A focused row owns native Enter/Space activation.
+                              if (!rowRefs.current.some((row) => row && row === document.activeElement)) {
+                                setActiveIndex(flatIndex);
+                              }
+                            }}
                             onClick={() => void activate(option)}
                             className={cn(
                               "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors disabled:cursor-wait disabled:opacity-60",
@@ -339,7 +349,7 @@ export function RepoPicker({ value, options, loading, disabled, installUrl, onSe
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => openViaUrl(parsedQuery ?? (query.trim() ? query : undefined))}
+                onClick={() => openViaUrl(query.trim() ? query : undefined)}
               >
                 <LinkSimple /> Add via URL
               </Button>

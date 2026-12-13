@@ -125,13 +125,13 @@ describe("enableRepos", () => {
     expect(out[1]).toBe(a2);
   });
 
-  it("creates a Default agent when there are no agents, then enables on it", async () => {
+  it("creates a Default agent with explicit targets in a single request", async () => {
     const { api, createAgent, updateAgent } = fakeApi();
-    const out = await enableRepos(api, [], ["o/repo"]);
-    expect(createAgent).toHaveBeenCalledWith({ ...DEFAULT_AGENT, target_repos: [] });
-    const created = agent({ ...DEFAULT_AGENT, id: "created-1" });
-    expect(updateAgent).toHaveBeenCalledWith({ ...created, target_repos: ["o/repo"] });
-    expect(out).toEqual([{ ...created, target_repos: ["o/repo"] }]);
+    const out = await enableRepos(api, [], ["o/repo", "o/other", "o/repo"]);
+    const config = { ...DEFAULT_AGENT, target_repos: ["o/repo", "o/other"] };
+    expect(createAgent).toHaveBeenCalledWith(config);
+    expect(updateAgent).not.toHaveBeenCalled();
+    expect(out).toEqual([agent({ ...config, id: "created-1" })]);
   });
 
   it("respects an explicit agentId", async () => {
@@ -148,7 +148,7 @@ describe("enableRepos", () => {
   it("creates a new agent when an explicit agentId is not found", async () => {
     const { api, createAgent } = fakeApi();
     const out = await enableRepos(api, [agent({ id: "a1" })], ["o/repo"], "missing");
-    expect(createAgent).toHaveBeenCalledWith({ ...DEFAULT_AGENT, target_repos: [] });
+    expect(createAgent).toHaveBeenCalledWith({ ...DEFAULT_AGENT, target_repos: ["o/repo"] });
     expect(out).toHaveLength(2);
     expect(out[1].id).toBe("created-1");
   });
