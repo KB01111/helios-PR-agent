@@ -223,11 +223,23 @@ class RepoConfig(BaseModel):
 # Keys accepted at the top level besides RepoConfig fields (CodeRabbit-style
 # nesting hoisted by `_hoist_nested_reviews`, plus harmless metadata).
 _EXTRA_TOP_LEVEL_KEYS = frozenset({"reviews", "version", "language", "$schema", "yaml-language-server"})
+_NESTED_REVIEW_KEYS = ("profile", "path_filters", "path_instructions", "auto_review")
 
 
 def _suggest(key: str, candidates: list[str]) -> str:
     close = difflib.get_close_matches(key, candidates, n=1, cutoff=0.75)
     return f" (did you mean `{close[0]}`?)" if close else ""
+
+
+def _warn_model_subkeys(prefix: str, value: dict[str, Any], annotation: Any, out: list[str]) -> None:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        sub_known = sorted(annotation.model_fields)
+        for sub_key in value:
+            sub_s = str(sub_key)
+            if sub_s not in annotation.model_fields:
+                out.append(
+                    f"Unknown key `{prefix}.{sub_s}` was ignored{_suggest(sub_s, sub_known)}."
+                )
 
 
 def config_warnings(data: Any) -> list[str]:
@@ -241,22 +253,25 @@ def config_warnings(data: Any) -> list[str]:
     out: list[str] = []
     fields = RepoConfig.model_fields
     top_known = sorted(set(fields) | _EXTRA_TOP_LEVEL_KEYS)
+    reviews_known = sorted(_NESTED_REVIEW_KEYS)
     for key, value in data.items():
         key_s = str(key)
         if key_s not in fields and key_s not in _EXTRA_TOP_LEVEL_KEYS:
             out.append(f"Unknown config key `{key_s}` was ignored{_suggest(key_s, top_known)}.")
             continue
+        if key_s == "reviews" and isinstance(value, dict):
+            for sub_key, sub_val in value.items():
+                sub_s = str(sub_key)
+                if sub_s not in _NESTED_REVIEW_KEYS:
+                    out.append(
+                        f"Unknown key `reviews.{sub_s}` was ignored{_suggest(sub_s, reviews_known)}."
+                    )
+                elif isinstance(sub_val, dict):
+                    _warn_model_subkeys(f"reviews.{sub_s}", sub_val, fields[sub_s].annotation, out)
+            continue
         if key_s not in fields or not isinstance(value, dict):
             continue
-        annotation = fields[key_s].annotation
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            sub_known = sorted(annotation.model_fields)
-            for sub_key in value:
-                sub_s = str(sub_key)
-                if sub_s not in annotation.model_fields:
-                    out.append(
-                        f"Unknown key `{key_s}.{sub_s}` was ignored{_suggest(sub_s, sub_known)}."
-                    )
+        _warn_model_subkeys(key_s, value, fields[key_s].annotation, out)
     checks = data.get("pre_merge_checks")
     if isinstance(checks, list):
         known = sorted(set(PreMergeCheck.model_fields) | {"title", "description"})
@@ -294,9 +309,14 @@ def translate_coderabbit(data: Any) -> tuple[dict[str, Any], list[str]]:
         out["path_instructions"] = reviews["path_instructions"]
     auto = reviews.get("auto_review")
     if isinstance(auto, dict):
-        out["auto_review"] = {
-            k: auto[k] for k in ("enabled", "drafts", "base_branches", "ignore_title_keywords") if k in auto
-        }
+        auto_handled = ("enabled", "drafts", "base_branches", "ignore_title_keywords")
+        out["auto_review"] = {k: auto[k] for k in auto_handled if k in auto}
+        auto_ignored = sorted(str(k) for k in auto if str(k) not in auto_handled)
+        if auto_ignored:
+            notes.append(
+                "CodeRabbit `reviews.auto_review` keys with no PR Agent equivalent were ignored: "
+                + ", ".join(f"`{k}`" for k in auto_ignored[:15]) + "."
+            )
     pmc = reviews.get("pre_merge_checks")
     if isinstance(pmc, dict) and isinstance(pmc.get("custom_checks"), list):
         checks: list[dict[str, Any]] = []
@@ -324,8 +344,22 @@ def translate_coderabbit(data: Any) -> tuple[dict[str, Any], list[str]]:
     if reviews.get("request_changes_workflow") is True:
         out["review_decision"] = {"approve_when_clean": True, "request_changes_on_blocking": True}
     chat = data.get("chat")
-    if isinstance(chat, dict) and isinstance(chat.get("auto_reply"), bool):
-        out["chat"] = {"enabled": chat["auto_reply"]}
+    if isinstance(chat, dict):
+        if isinstance(chat.get("auto_reply"), bool):
+            out["chat"] = {"enabled": chat["auto_reply"]}
+        chat_ignored = sorted(str(k) for k in chat if str(k) != "auto_reply")
+        if chat_ignored:
+            notes.append(
+                "CodeRabbit `chat` keys with no PR Agent equivalent were ignored: "
+                + ", ".join(f"`{k}`" for k in chat_ignored[:15]) + "."
+            )
+    top_handled = {"reviews", "chat", "$schema", "yaml-language-server"}
+    top_ignored = sorted(str(k) for k in data if str(k) not in top_handled)
+    if top_ignored:
+        notes.append(
+            "CodeRabbit top-level keys with no PR Agent equivalent were ignored: "
+            + ", ".join(f"`{k}`" for k in top_ignored[:15]) + "."
+        )
     handled = {
         "profile", "path_filters", "path_instructions", "auto_review", "pre_merge_checks",
         "auto_apply_labels", "request_changes_workflow",
@@ -1006,6 +1040,7 @@ async def load_repo_config_with_source(
             if (
                 blob_sha
                 and cached_dict.get("sha") == blob_sha
+                and cached_dict.get("path") == filename
                 and isinstance(cached_dict.get("config"), dict)
             ):
                 try:

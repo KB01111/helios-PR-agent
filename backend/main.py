@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -3939,6 +3939,13 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 incomplete_signals = [str(x) for x in exposed_incomplete if str(x).strip()]
             else:
                 incomplete_signals = ["readiness_signals_unknown"]
+            external_complete = bool(external_providers) and all(
+                p.get("state") == "COMPLETED" for p in external_providers
+            )
+            stored_complete = bool(
+                isinstance(_stored_collection, dict) and _stored_collection.get("complete")
+            )
+            any_in_progress = any(p.get("state") == "IN_PROGRESS" for p in external_providers)
             decision = evaluate_gate(
                 head_sha=report_head or head_sha or "",
                 current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
@@ -3947,9 +3954,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 safety_approved=report.get("safety_approved") is True,
                 incomplete_signals=incomplete_signals,
                 manifest_complete=bool(coverage_complete) if coverage_complete is not None else False,
-                collection_complete=bool(external_providers) or bool(
-                    isinstance(_stored_collection, dict) and _stored_collection.get("complete")
-                ),
+                collection_complete=(external_complete or stored_complete) and not any_in_progress,
                 verification_level=None,
             )
             gate_out = {
@@ -3997,12 +4002,36 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         except Exception as exc:
             log.debug("workflow: collection state read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
+    gate_mode_source = "default"
     try:
         try:
             from workflow.gate import gate_mode
         except ImportError:  # pragma: no cover - repo-root import layout
             from backend.workflow.gate import gate_mode  # type: ignore[no-redef]
-        gate_mode_value = gate_mode()
+        repo_workflow_gate: Any = None
+        cached_rc = store.rget_json(dm.repo_config_key(repo))
+        if isinstance(cached_rc, dict) and isinstance(cached_rc.get("config"), dict):
+            inbox_rec = store.rget_json(merge_mod.inbox_key(repo, pr_num))
+            pr_base_ref = (
+                str(inbox_rec.get("base_ref") or "").strip()
+                if isinstance(inbox_rec, dict)
+                else ""
+            )
+            cached_ref = str(cached_rc.get("ref") or "").strip()
+            if not pr_base_ref or not cached_ref or cached_ref == pr_base_ref:
+                repo_workflow_gate = cached_rc["config"].get("workflow_gate")
+        if repo_workflow_gate is None:
+            repo_low = repo.lower()
+            for agent_cfg in _visible_agents_sync(_tenant_ctx(request)):
+                if agent_cfg.get("enabled") is False or dm.is_addon_kind(agent_cfg.get("agent_kind")):
+                    continue
+                targets = [str(r).strip().lower() for r in (agent_cfg.get("target_repos") or [])]
+                if (not targets or repo_low in targets or "*" in targets) and agent_cfg.get("workflow_gate") is not None:
+                    repo_workflow_gate = agent_cfg.get("workflow_gate")
+                    break
+        if str(repo_workflow_gate or "").strip().lower() in ("shadow", "enforce"):
+            gate_mode_source = "repo"
+        gate_mode_value = gate_mode(repo_workflow_gate)
     except Exception:
         gate_mode_value = "shadow"
 
@@ -4031,8 +4060,9 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         "external_providers": external_providers,
         "unified_findings": unified_findings,
         "gate": gate_out,
-        # Global mode only: repo `.pragent.yaml` `workflow_gate` may override per repo.
+        # Effective mode: cached repo `.pragent.yaml` / agent `workflow_gate` > HELIOS_GATE_MODE > shadow.
         "gate_mode": gate_mode_value,
+        "gate_mode_source": gate_mode_source,
         "collection": collection,
         "events": events_out,
         "budget": (
@@ -4475,14 +4505,16 @@ def _compact_analytics(payload: dict[str, Any], day: str) -> dict[str, Any]:
     }
 
 
-def _record_analytics_snapshot(scope: str, payload: dict[str, Any]) -> None:
+def _record_analytics_snapshot(scope: str, payload: dict[str, Any]) -> bool:
     """Upsert today's compact snapshot for ``scope`` (last write of the day wins)."""
     day = datetime.now(timezone.utc).date().isoformat()
     try:
         store.rset_json(_analytics_snapshot_key(scope, day), _compact_analytics(payload, day),
                         ex=ANALYTICS_HISTORY_TTL_S)
+        return True
     except Exception as exc:
         log.debug("analytics snapshot write failed for %s (%s)", scope, type(exc).__name__)
+        return False
 
 
 def _analytics_history(scope: str, days: int) -> list[dict[str, Any]]:
@@ -4501,9 +4533,17 @@ def _analytics_history(scope: str, days: int) -> list[dict[str, Any]]:
 def _record_daily_global_analytics() -> None:
     """Reaper hook: capture one global snapshot per day even if nobody opens the page."""
     day = datetime.now(timezone.utc).date().isoformat()
-    if not store.rset(f"analytics:daily-lock:{day}", "1", ex=26 * 3600, nx=True):
+    lock_key = f"analytics:daily-lock:{day}"
+    token = uuid.uuid4().hex
+    if not store.rset(lock_key, token, ex=26 * 3600, nx=True):
         return
-    _record_analytics_snapshot("all", _compute_analytics(None, None))
+    wrote = False
+    try:
+        wrote = _record_analytics_snapshot("all", _compute_analytics(None, None))
+    finally:
+        if not wrote:
+            with suppress(Exception):
+                store.rdelete_if_equal(lock_key, token)
 
 
 @app.get("/analytics")

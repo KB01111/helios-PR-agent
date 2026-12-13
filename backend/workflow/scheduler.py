@@ -21,11 +21,12 @@ review text is carried as sanitized data only (see ``collector``).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
-from .collector import ABSOLUTE_MAX_WAIT_S, collect
+from .collector import ABSOLUTE_MAX_WAIT_S, ProviderState, collect, detect_provider
 
 log = logging.getLogger("pr-agent.workflow.scheduler")
 
@@ -99,27 +100,77 @@ def _own_logins() -> list[str]:
     return logins
 
 
+def _derive_provider_states(
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    *,
+    head_sha: str | None = None,
+    own_logins: Iterable[str] | None = None,
+) -> dict[str, ProviderState]:
+    """Derive external bot provider states from raw GitHub reviews and review comments."""
+    own = {str(x).strip().lower() for x in (own_logins if own_logins is not None else _own_logins()) if str(x).strip()}
+    target_head = (head_sha or "").strip().lower()
+    states: dict[str, ProviderState] = {}
+
+    def _record(row: dict[str, Any], *, is_review: bool) -> None:
+        user = row.get("user") if isinstance(row.get("user"), dict) else {}
+        login = str(user.get("login") or "").strip()
+        if not login or login.lower() in own:
+            return
+        if str(user.get("type") or "") == "User":
+            return
+        provider = detect_provider(login)
+        if provider == "human":
+            return
+        commit_id = str(row.get("commit_id") or row.get("original_commit_id") or "").strip().lower()
+        if target_head and commit_id and commit_id != target_head:
+            return
+        if is_review:
+            review_state = str(row.get("state") or "").strip().upper()
+            st = ProviderState.IN_PROGRESS if review_state == "PENDING" else ProviderState.COMPLETED
+        else:
+            st = ProviderState.IN_PROGRESS
+        if provider not in states or st == ProviderState.COMPLETED:
+            states[provider] = st
+
+    for row in reviews:
+        _record(row, is_review=True)
+    for row in comments:
+        _record(row, is_review=False)
+    return states
+
+
 def github_fetcher(
-    http: Any, repo: str, pr_number: int, token: str
-) -> Callable[[], Awaitable[list[dict[str, Any]]]]:
-    """Fetcher returning raw reviews + review comments (first page each, newest 100)."""
+    http: Any,
+    repo: str,
+    pr_number: int,
+    token: str,
+    *,
+    head_sha: str | None = None,
+    own_logins: Iterable[str] | None = None,
+) -> Callable[[], Awaitable[tuple[list[dict[str, Any]], dict[str, ProviderState]]]]:
+    """Fetcher returning ``(rows, provider_states)`` for reviews + review comments (newest 100 each)."""
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
-    async def _fetch() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for path in ("reviews", "comments"):
+    async def _fetch() -> tuple[list[dict[str, Any]], dict[str, ProviderState]]:
+        reviews: list[dict[str, Any]] = []
+        comments: list[dict[str, Any]] = []
+        for path, bucket in (("reviews", reviews), ("comments", comments)):
             resp = await http.get(
                 f"{_GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/{path}",
                 headers=headers,
                 params={"per_page": 100},
             )
             if resp.status_code == 200 and isinstance(resp.json(), list):
-                rows.extend(r for r in resp.json() if isinstance(r, dict))
-        return rows
+                bucket.extend(r for r in resp.json() if isinstance(r, dict))
+        states = _derive_provider_states(
+            reviews, comments, head_sha=head_sha, own_logins=own_logins,
+        )
+        return reviews + comments, states
 
     return _fetch
 
@@ -151,6 +202,7 @@ async def run_collection(
     fetcher: Callable[[], Awaitable[Any]],
     risk: str = "normal",
     poll_interval_s: float | None = None,
+    expected_providers: Iterable[str] | None = None,
     collect_fn: Callable[..., Awaitable[Any]] = collect,
 ) -> dict[str, Any]:
     """Run one collection for ``head_sha`` and persist its summary + ledger event."""
@@ -158,13 +210,15 @@ async def run_collection(
     interval = poll_interval_s if poll_interval_s is not None else float(
         os.getenv("HELIOS_COLLECTOR_POLL_S", "30") or 30
     )
-    result = await collect_fn(
-        fetcher,
-        risk=risk,
-        poll_interval_s=max(1.0, interval),
-        own_logins=_own_logins(),
-        current_head=head_sha.lower(),
-    )
+    collect_kwargs: dict[str, Any] = {
+        "risk": risk,
+        "poll_interval_s": max(1.0, interval),
+        "own_logins": _own_logins(),
+        "current_head": head_sha.lower(),
+    }
+    if expected_providers is not None:
+        collect_kwargs["expected_providers"] = list(expected_providers)
+    result = await collect_fn(fetcher, **collect_kwargs)
     summary = _summarize(result, head_sha)
     st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     try:
@@ -189,9 +243,15 @@ async def run_collection(
         )
     except Exception as exc:
         log.debug("collector ledger append failed for %s#%s (%s)", repo, pr_number, type(exc).__name__)
-    current = st.rget_json(pending_key(repo, pr_number))
-    if isinstance(current, dict) and str(current.get("head_sha") or "") == head_sha.lower():
-        st.rdelete(pending_key(repo, pr_number))
+    pkey = pending_key(repo, pr_number)
+    raw_current = st.rget(pkey)
+    if raw_current is not None:
+        try:
+            current = json.loads(raw_current)
+        except (TypeError, ValueError):
+            current = None
+        if isinstance(current, dict) and str(current.get("head_sha") or "") == head_sha.lower():
+            st.rdelete_if_equal(pkey, raw_current)
     return summary
 
 
@@ -247,7 +307,8 @@ async def sweep(
                 async with factory() as http:
                     await run_collection(
                         repo, pr_number, head_sha,
-                        fetcher=github_fetcher(http, repo, pr_number, token), risk=risk,
+                        fetcher=github_fetcher(http, repo, pr_number, token, head_sha=head_sha),
+                        risk=risk,
                     )
             except Exception as exc:
                 log.warning("collector: collection failed for %s#%s (%s)", repo, pr_number, type(exc).__name__)

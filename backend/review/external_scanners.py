@@ -59,8 +59,12 @@ def tool_binary(tool: str) -> str | None:
     """Resolve the executable for ``tool`` (env override first, then PATH)."""
     override = os.environ.get(f"HELIOS_{tool.upper()}_BIN", "").strip()
     if override:
-        return override if Path(override).is_file() else None
-    return shutil.which(tool)
+        p = Path(override)
+        return str(p.resolve()) if p.is_file() else None
+    found = shutil.which(tool)
+    if found and not Path(found).is_absolute():
+        return str(Path(found).resolve())
+    return found
 
 
 def tool_availability(tools: Iterable[str]) -> dict[str, bool]:

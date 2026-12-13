@@ -835,8 +835,10 @@ export interface WorkflowIntelligence {
   external_providers?: WorkflowExternalProvider[];
   unified_findings?: WorkflowUnifiedFinding[];
   gate?: WorkflowGate | null;
-  /** Backend-wide gate mode; a repo's `.pragent.yaml` `workflow_gate` may override it. */
+  /** Effective gate mode (repo `.pragent.yaml`/agent `workflow_gate` > backend default). */
   gate_mode?: "shadow" | "enforce" | string;
+  /** Whether `gate_mode` came from a repo/agent override ("repo") or backend default ("default"). */
+  gate_mode_source?: "repo" | "default" | string;
   collection?: WorkflowCollection | null;
   events?: WorkflowEvent[];
   budget?: WorkflowBudget | null;

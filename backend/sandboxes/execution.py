@@ -749,7 +749,9 @@ class LocalExecutionBackend:
         if self._workspace_path is None:
             return None
         home = self._workspace_path.parent / f"{self._workspace_path.name}-home"
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(home, 0o700)
         return home
 
     def _child_env(self) -> dict[str, str]:

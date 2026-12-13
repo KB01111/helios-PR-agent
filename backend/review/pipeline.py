@@ -357,16 +357,18 @@ async def call_llm(
     ]
     if llm_call is not None:
         return await llm_call(messages, json_mode)
+    chain = llm_router.route_chain(provider=provider, model=model)
+    first = chain[0]
     try:
         return await _call_primary_route(
             messages, repo=repo, pr_number=pr_number, json_mode=json_mode,
-            provider=provider, model=model, client=client, logs=logs,
+            provider=first.provider, model=first.model, client=client, logs=logs,
         )
     except LLMCallError as primary_exc:
         # Ordered fallback (LLM_FALLBACK_CHAIN / LLM_ROUTING) shared with
-        # chat, wiki and autofix. The primary keeps its review-specific
-        # retries above; only routes after it are tried here.
-        fallbacks = llm_router.route_chain(provider=provider, model=model)[1:]
+        # chat, wiki and autofix. The first route keeps its review-specific
+        # retries above; only remaining routes after it are tried here.
+        fallbacks = chain[1:]
         if not fallbacks:
             raise
         try:
@@ -434,6 +436,16 @@ async def _call_primary_route(
                     )
                 if attempt == len(deadlines):
                     raise LLMCallError(f"review model {target_model} exceeded the request deadline") from exc
+            except httpx.HTTPError as exc:
+                if logs is not None:
+                    logs.append(
+                        f"review_metrics: provider={llm_provider} model={target_model} "
+                        f"outcome=transport_error error={type(exc).__name__} attempt={attempt} "
+                        f"latency_ms={int(1000 * (time.monotonic() - started))}"
+                    )
+                raise LLMCallError(
+                    f"review model {target_model} transport error ({type(exc).__name__})"
+                ) from exc
         if logs is not None:
             usage = {}
             if response.status_code == 200:

@@ -353,7 +353,7 @@ async def _generate_llm_edits(
         redact_text(f"File: {file_path}"),
     ]
     if finding_lines:
-        parts.append("Findings to fix:\n" + "\n".join(finding_lines))
+        parts.append("Findings to fix:\n" + llm_router.untrusted_block("findings", "\n".join(finding_lines)))
     if instruction.strip():
         parts.append(f"Additional fix instruction:\n{redact_text(instruction.strip())}")
     if mem_lines:

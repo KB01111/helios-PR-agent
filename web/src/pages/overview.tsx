@@ -503,18 +503,27 @@ export default function OverviewPage() {
                 </div>
               </div>
 
-              {(analytics.history?.length ?? 0) >= 2 && (
-                <div className="grid gap-2 border-t border-border/70 pt-4">
-                  <p className="text-xs font-medium text-foreground/90">
-                    Trend · last {analytics.history!.length} days
-                  </p>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <TrendStat label="Avg readiness" values={analytics.history!.map((d) => d.avg_score)} />
-                    <TrendStat label="Open PRs" values={analytics.history!.map((d) => d.prs_open)} />
-                    <TrendStat label="Signal rate" suffix="%" values={analytics.history!.map((d) => d.signal_rate)} />
+              {(analytics.history?.length ?? 0) >= 2 && (() => {
+                const history = analytics.history!;
+                const firstDate = history[0]?.date;
+                const lastDate = history[history.length - 1]?.date;
+                const spanLabel =
+                  firstDate && lastDate && firstDate !== lastDate
+                    ? `${history.length} snapshots (${firstDate} – ${lastDate})`
+                    : `${history.length} snapshots`;
+                return (
+                  <div className="grid gap-2 border-t border-border/70 pt-4">
+                    <p className="text-xs font-medium text-foreground/90">
+                      Trend · {spanLabel}
+                    </p>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <TrendStat label="Avg readiness" values={history.map((d) => d.avg_score)} />
+                      <TrendStat label="Open PRs" values={history.map((d) => d.prs_open)} />
+                      <TrendStat label="Signal rate" suffix="%" values={history.map((d) => d.signal_rate)} />
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {topCategories.length > 0 && (
                 <div className="grid gap-2 border-t border-border/70 pt-4">

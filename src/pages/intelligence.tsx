@@ -31,6 +31,7 @@ interface WorkflowState {
   unified_findings: { title: string; file: string; severity: string }[];
   gate: WorkflowGate | null;
   gate_mode?: string;
+  gate_mode_source?: "repo" | "default" | string;
   collection?: { state: string; complete?: boolean; finding_count?: number; providers?: Record<string, string> } | null;
   events: { kind: string; summary?: string; at?: number | string }[];
 }
@@ -62,10 +63,32 @@ export function IntelligencePage({ active }: { active: boolean }) {
   const [wfMsg, setWfMsg] = React.useState("Enter a repository and PR number to load its workflow state.");
   const [question, setQuestion] = React.useState("");
   const [answer, setAnswer] = React.useState<WikiAnswer | null>(null);
+  const [asking, setAsking] = React.useState(false);
+  const wfReqRef = React.useRef(0);
+  const askReqRef = React.useRef(0);
+  const askingRef = React.useRef(false);
 
   React.useEffect(() => {
     setRepo((cur) => (!cur.trim() && picked.length ? picked[0] : cur));
   }, [picked]);
+
+  React.useEffect(() => {
+    wfReqRef.current += 1;
+  }, [repo, pr]);
+
+  React.useEffect(() => {
+    askReqRef.current += 1;
+    askingRef.current = false;
+    setAsking(false);
+  }, [repo]);
+
+  React.useEffect(
+    () => () => {
+      wfReqRef.current += 1;
+      askReqRef.current += 1;
+    },
+    [],
+  );
 
   const repoOk = REPO_RE.test(repo.trim());
   const prNum = Number.parseInt(pr, 10);
@@ -75,12 +98,17 @@ export function IntelligencePage({ active }: { active: boolean }) {
       setWfMsg("Enter owner/name and a positive PR number.");
       return;
     }
+    const reqId = ++wfReqRef.current;
+    const targetRepo = repo.trim();
+    const targetPr = prNum;
     setWfMsg("Loading…");
     try {
-      const data = await apiGet<WorkflowState>(`${repoPath(repo.trim())}/pulls/${prNum}/workflow`);
+      const data = await apiGet<WorkflowState>(`${repoPath(targetRepo)}/pulls/${targetPr}/workflow`);
+      if (reqId !== wfReqRef.current) return;
       setWf(data);
       setWfMsg("");
     } catch (e) {
+      if (reqId !== wfReqRef.current) return;
       setWf(null);
       const text = errText(e, 200);
       setWfMsg(/404/.test(text) ? "No workflow state recorded for this PR yet." : `Could not load workflow: ${text}`);
@@ -88,12 +116,32 @@ export function IntelligencePage({ active }: { active: boolean }) {
   };
 
   const ask = async () => {
-    if (!repoOk || !question.trim()) return;
+    if (askingRef.current || !repoOk || !question.trim()) return;
+    askingRef.current = true;
+    setAsking(true);
+    const reqId = ++askReqRef.current;
+    const targetRepo = repo.trim();
+    const trimmedQuestion = question.trim();
     try {
-      setAnswer(await apiMut<WikiAnswer>("POST", `${repoPath(repo.trim())}/wiki/ask`, { question: question.trim() }, undefined, undefined, 60000));
+      const res = await apiMut<WikiAnswer>(
+        "POST",
+        `${repoPath(targetRepo)}/wiki/ask`,
+        { question: trimmedQuestion },
+        undefined,
+        undefined,
+        60000,
+      );
+      if (reqId !== askReqRef.current) return;
+      setAnswer(res);
     } catch (e) {
+      if (reqId !== askReqRef.current) return;
       setAnswer(null);
       toastErr("Wiki ask failed", errText(e, 200));
+    } finally {
+      if (reqId === askReqRef.current) {
+        askingRef.current = false;
+        setAsking(false);
+      }
     }
   };
 
@@ -102,7 +150,14 @@ export function IntelligencePage({ active }: { active: boolean }) {
       <Section
         title="Workflow intelligence"
         description="Helios workflow state for one pull request: stage, coverage, external review collection, and the merge gate."
-        action={wf?.gate_mode ? <Badge variant="outline">gate: {wf.gate_mode}</Badge> : undefined}
+        action={
+          wf?.gate_mode ? (
+            <Badge variant="outline">
+              gate: {wf.gate_mode}
+              {wf.gate_mode === "enforce" && wf.gate_mode_source !== "repo" ? " (default)" : ""}
+            </Badge>
+          ) : undefined
+        }
         footer={
           <ButtonRow className="w-full">
             <AsyncButton onClick={loadWorkflow} disabled={!repoOk || !(prNum > 0)}>
@@ -163,7 +218,7 @@ export function IntelligencePage({ active }: { active: boolean }) {
         description="Answers from the backend's indexed module map, overview, and active repo memories (LLM-written when a provider is configured; keyword matches otherwise). Full file contents are not searched."
         footer={
           <ButtonRow className="w-full">
-            <AsyncButton onClick={ask} disabled={!repoOk || !question.trim()}>
+            <AsyncButton onClick={ask} disabled={asking || !repoOk || !question.trim()}>
               <MessageSquareText /> Ask
             </AsyncButton>
           </ButtonRow>
@@ -175,7 +230,10 @@ export function IntelligencePage({ active }: { active: boolean }) {
             onChange={(e) => setQuestion(e.target.value)}
             placeholder="Where is merge readiness computed?"
             onKeyDown={(e) => {
-              if (e.key === "Enter") void ask();
+              if (e.key === "Enter" && !e.repeat) {
+                e.preventDefault();
+                void ask();
+              }
             }}
           />
         </Field>

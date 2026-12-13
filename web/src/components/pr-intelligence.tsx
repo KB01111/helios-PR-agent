@@ -296,7 +296,11 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
             Merge gate
             {data.gate_mode ? (
               <span className="rounded border border-border/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                {data.gate_mode === "enforce" ? "enforced" : "shadow (advisory)"}
+                {data.gate_mode === "enforce"
+                  ? data.gate_mode_source === "repo"
+                    ? "enforced"
+                    : "enforced (default)"
+                  : "shadow (advisory)"}
               </span>
             ) : null}
           </h3>
