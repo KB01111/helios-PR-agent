@@ -32,9 +32,21 @@ __all__ = [
     "SEVERITY_ORDER",
 ]
 
-EvidenceKind = Literal[
-    "llm", "tool", "external_review", "check", "test_run", "perf", "human", "scanner"
-]
+class EvidenceKind(StrEnum):
+    LLM = "llm"
+    TOOL = "tool"
+    EXTERNAL_REVIEW = "external_review"
+    CHECK = "check"
+    TEST_RUN = "test_run"
+    PERF = "perf"
+    HUMAN = "human"
+    SCANNER = "scanner"
+    # Canonical Helios validator evidence kinds
+    STATIC_ANALYSIS = "static_analysis"
+    EXECUTION = "execution"
+    CI = "ci"
+    TEST = "test"
+    LLM_REVIEW = "llm_review"
 
 
 class Evidence(BaseModel):
@@ -56,6 +68,9 @@ class ValidationState(StrEnum):
     CORROBORATED = "CORROBORATED"
     CONFIRMED = "CONFIRMED"
     REJECTED = "REJECTED"
+    FALSE_POSITIVE = "FALSE_POSITIVE"
+    NEEDS_EXECUTION = "NEEDS_EXECUTION"
+    NEEDS_HUMAN_REVIEW = "NEEDS_HUMAN_REVIEW"
     UNCERTAIN = "UNCERTAIN"
     DUPLICATE = "DUPLICATE"
     STALE = "STALE"
@@ -207,7 +222,7 @@ class UnifiedFinding(BaseModel):
     stale_evidence_ids: list[str] = Field(default_factory=list)
 
 
-_EVIDENCE_KINDS = {"llm", "tool", "external_review", "check", "test_run", "perf", "human", "scanner"}
+_EVIDENCE_KINDS = {k.value for k in EvidenceKind}
 
 
 def _to_dict(item: Any) -> dict:
@@ -385,8 +400,11 @@ def unify(
         ]
         if conflict:
             state = ValidationState.UNCERTAIN
-        elif any(ev.kind in ("test_run", "check") and _evidence_confirms(ev)
-                 for ev in fresh_exact):
+        elif any(
+            ev.kind in ("test_run", "check", "static_analysis", "execution", "ci", "test")
+            and _evidence_confirms(ev)
+            for ev in fresh_exact
+        ):
             state = ValidationState.CONFIRMED
         elif len(kinds) >= 2:
             state = ValidationState.CORROBORATED

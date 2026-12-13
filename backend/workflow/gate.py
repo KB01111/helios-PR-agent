@@ -28,6 +28,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
@@ -318,6 +319,12 @@ def gate_from_merge_signals(
     manifest_complete: bool,
     review_complete: bool,
     require_approval: bool = False,
+    required_threads_resolved: bool = False,
+    unknown_confidence_blockers: int = 0,
+    verification_evidence_ok: bool | None = None,
+    risk_band: str = "normal",
+    external_collection_complete: bool | None = None,
+    sandbox_verification_passed: bool = False,
 ) -> GateDecision:
     """Evaluate the gate from live ``MergeSignals`` (dict or model).
 
@@ -326,18 +333,28 @@ def gate_from_merge_signals(
     * critical open findings and failing ``mode: error`` custom checks are
       critical blockers; other open major findings are soft blockers.
     * ``collection_complete`` = PR Agent's own review is recorded for this
-      head (``review_complete``); external reviewers are not required.
-    * verification = ``targeted`` only when at least one external check
-      succeeded on head and none are failing or pending; otherwise ``none``.
+      head (``review_complete``) and, when supplied, external review
+      collection is complete (``external_collection_complete``).
+    * verification = ``full`` when sandbox verification passed (or signals
+      explicitly record ``full``) with no failing/pending checks; ``targeted``
+      when at least one external check succeeded on head and none are failing
+      or pending; otherwise ``none``.
+    * High/critical risk bands require ``full`` verification — targeted-only
+      verification fails closed to ``VERIFICATION_INCOMPLETE``.
     """
     open_blockers: list[dict[str, str]] = []
+    inferred_unknown_conf = 0
     for f in _get(signals, "open_findings", []) or []:
         sev = str(_get(f, "severity", "") or "").lower()
-        if sev in ("critical", "major"):
+        if sev in ("critical", "major", "high", "blocker"):
             open_blockers.append({
                 "name": str(_get(f, "title", "") or _get(f, "fingerprint", "") or "finding"),
-                "severity": "critical" if sev == "critical" else "major",
+                "severity": "critical" if sev in ("critical", "blocker") else "major",
             })
+            if bool(_get(f, "confidence_unknown", False)) or (
+                isinstance(f, dict) and "confidence" in f and f["confidence"] is None
+            ):
+                inferred_unknown_conf += 1
     for c in _get(signals, "custom_check_failures", []) or []:
         open_blockers.append({
             "name": f"custom check: {_get(c, 'name', 'check')}",
@@ -345,10 +362,32 @@ def gate_from_merge_signals(
         })
     for m in _get(signals, "blocking_memory_violations", []) or []:
         open_blockers.append({"name": str(_get(m, "text", "") or "memory rule"), "severity": "critical"})
+
     failing = list(_get(signals, "failing_checks", []) or [])
     pending = list(_get(signals, "pending_checks", []) or [])
     passed = int(_get(signals, "passed_checks", 0) or 0)
-    verification = "targeted" if passed > 0 and not failing and not pending else "none"
+    incomplete = list(_get(signals, "incomplete_signals", []) or [])
+
+    explicit_level = str(_get(signals, "verification_level", "") or "").strip().lower()
+    if not failing and not pending and (sandbox_verification_passed or explicit_level == "full"):
+        verification = "full"
+    elif passed > 0 and not failing and not pending:
+        verification = "targeted"
+    else:
+        verification = "none"
+
+    band = str(risk_band or "normal").strip().lower()
+    evidence_ok = True if verification_evidence_ok is None else bool(verification_evidence_ok)
+    if band in ("high", "critical") and verification != "full":
+        evidence_ok = False
+        if "full_verification_required_for_high_risk" not in incomplete:
+            incomplete.append("full_verification_required_for_high_risk")
+
+    collection_ok = bool(review_complete) and (
+        True if external_collection_complete is None else bool(external_collection_complete)
+    )
+    total_unknown_conf = max(int(unknown_confidence_blockers or 0), inferred_unknown_conf)
+
     return evaluate_gate(
         head_sha=head_sha,
         current_head_sha=current_head_sha,
@@ -359,11 +398,308 @@ def gate_from_merge_signals(
         required_approvals=1 if require_approval else 0,
         changes_requested=int(_get(signals, "changes_requested", 0) or 0),
         unresolved_threads=int(_get(signals, "unresolved_threads", 0) or 0),
+        required_threads_resolved=bool(required_threads_resolved),
         safety_flagged=bool(_get(signals, "safety_flagged", False)),
         safety_approved=bool(_get(signals, "safety_human_approved", False)),
-        incomplete_signals=list(_get(signals, "incomplete_signals", []) or []),
+        incomplete_signals=incomplete,
         manifest_complete=manifest_complete,
-        collection_complete=review_complete,
+        collection_complete=collection_ok,
         verification_level=verification,
+        verification_evidence_ok=evidence_ok,
         has_conflicts=bool(_get(signals, "has_conflicts", False)),
+        unknown_confidence_blockers=total_unknown_conf,
     )
+
+
+# ---------------------------------------------------------------------------
+# Branch Protection & Ruleset Enforcement Assistant
+# ---------------------------------------------------------------------------
+
+_GITHUB_API = "https://api.github.com"
+
+
+class BranchProtectionAudit(BaseModel):
+    repo: str
+    branch: str
+    required_check_name: str = "PR Agent / Merge Readiness"
+    checked: bool = False
+    branch_protection_enabled: bool = False
+    ruleset_enforced: bool = False
+    check_required: bool = False
+    allows_admin_bypass: bool = True
+    required_approvals: int = 0
+    require_conversation_resolution: bool = False
+    enforcement_active: bool = False
+    missing_requirements: list[str] = Field(default_factory=list)
+    recommended_actions: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+def _gh_headers(token: str | None) -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _extract_protection_contexts(rsc: dict[str, Any]) -> set[str]:
+    contexts: set[str] = set()
+    for c in rsc.get("contexts") or []:
+        if isinstance(c, str) and c.strip():
+            contexts.add(c.strip())
+    for item in rsc.get("checks") or []:
+        if isinstance(item, dict) and item.get("context"):
+            contexts.add(str(item["context"]).strip())
+    return contexts
+
+
+async def inspect_branch_protection_enforcement(
+    http: Any,
+    repo: str,
+    branch: str,
+    *,
+    required_check_name: str = "PR Agent / Merge Readiness",
+    token: str | None = None,
+) -> BranchProtectionAudit:
+    """Audit whether GitHub actually enforces ``required_check_name`` on ``branch``.
+
+    Queries both classic branch protection (``/branches/{branch}/protection``)
+    and repository rulesets (``/rules/branches/{branch}``). Handles 404/403
+    and transport errors honestly: ``enforcement_active`` is NEVER True unless
+    GitHub confirms branch protection or an active ruleset requires the check.
+    """
+    headers = _gh_headers(token)
+    branch_enc = quote(str(branch), safe="")
+    prot_url = f"{_GITHUB_API}/repos/{repo}/branches/{branch_enc}/protection"
+    rules_url = f"{_GITHUB_API}/repos/{repo}/rules/branches/{branch_enc}"
+
+    prot_checked = False
+    rules_checked = False
+    branch_protection_enabled = False
+    ruleset_enforced = False
+    check_required = False
+    allows_admin_bypass = True
+    required_approvals = 0
+    require_conversation_resolution = False
+    errors: list[str] = []
+
+    # 1. Classic branch protection
+    try:
+        prot_resp = await http.get(prot_url, headers=headers)
+        code = getattr(prot_resp, "status_code", 0)
+        if code == 200:
+            prot_checked = True
+            branch_protection_enabled = True
+            data = prot_resp.json()
+            if isinstance(data, dict):
+                rsc = data.get("required_status_checks")
+                if isinstance(rsc, dict):
+                    if required_check_name in _extract_protection_contexts(rsc):
+                        check_required = True
+                enforce_admins = data.get("enforce_admins")
+                if isinstance(enforce_admins, dict) and enforce_admins.get("enabled") is True:
+                    allows_admin_bypass = False
+                reviews = data.get("required_pull_request_reviews")
+                if isinstance(reviews, dict):
+                    cnt = reviews.get("required_approving_review_count")
+                    if isinstance(cnt, int) and not isinstance(cnt, bool):
+                        required_approvals = max(required_approvals, cnt)
+                conv = data.get("required_conversation_resolution")
+                if isinstance(conv, dict) and conv.get("enabled") is True:
+                    require_conversation_resolution = True
+        elif code == 404:
+            prot_checked = True
+            branch_protection_enabled = False
+        elif code in (401, 403):
+            errors.append(
+                f"branch protection inspection forbidden (HTTP {code}); cannot verify enforcement"
+            )
+        else:
+            errors.append(f"branch protection inspection failed (HTTP {code})")
+    except Exception as exc:
+        errors.append(f"branch protection request error ({type(exc).__name__})")
+
+    # 2. Repository rulesets targeting this branch
+    try:
+        rules_resp = await http.get(rules_url, headers=headers)
+        code = getattr(rules_resp, "status_code", 0)
+        if code == 200:
+            rules_checked = True
+            rules_data = rules_resp.json()
+            if isinstance(rules_data, list) and rules_data:
+                ruleset_enforced = True
+                for rule in rules_data:
+                    if not isinstance(rule, dict):
+                        continue
+                    rtype = str(rule.get("type") or "").strip().lower()
+                    params = rule.get("parameters") if isinstance(rule.get("parameters"), dict) else {}
+                    if rtype == "required_status_checks":
+                        for item in params.get("required_status_checks") or []:
+                            if isinstance(item, dict) and str(item.get("context") or "").strip() == required_check_name:
+                                check_required = True
+                    elif rtype == "pull_request":
+                        cnt = params.get("required_approving_review_count")
+                        if isinstance(cnt, int) and not isinstance(cnt, bool):
+                            required_approvals = max(required_approvals, cnt)
+                        if params.get("required_review_thread_resolution") is True:
+                            require_conversation_resolution = True
+        elif code == 404:
+            rules_checked = True
+        elif code in (401, 403):
+            errors.append(
+                f"branch rulesets inspection forbidden (HTTP {code}); cannot verify ruleset enforcement"
+            )
+        else:
+            errors.append(f"branch rulesets inspection failed (HTTP {code})")
+    except Exception as exc:
+        errors.append(f"branch rulesets request error ({type(exc).__name__})")
+
+    checked = prot_checked or rules_checked
+    enforcement_active = bool(
+        checked and (branch_protection_enabled or ruleset_enforced) and check_required
+    )
+
+    missing_requirements: list[str] = []
+    recommended_actions: list[str] = []
+
+    if not checked:
+        missing_requirements.append("unable_to_inspect_branch_protection")
+        recommended_actions.append(
+            "Grant repository administration:read permissions so Helios can audit branch protection and rulesets."
+        )
+    else:
+        if not (branch_protection_enabled or ruleset_enforced):
+            missing_requirements.append("branch_protection_disabled")
+            recommended_actions.append(
+                f"Enable branch protection or a repository ruleset targeting '{branch}'."
+            )
+        if not check_required:
+            missing_requirements.append(f"required_check_missing:{required_check_name}")
+            recommended_actions.append(
+                f"Require status check '{required_check_name}' before merging into '{branch}'."
+            )
+        if allows_admin_bypass:
+            missing_requirements.append("admin_bypass_allowed")
+            recommended_actions.append(
+                "Enable 'Do not allow bypassing the above settings' (enforce_admins) to block admin bypass."
+            )
+        if required_approvals < 1:
+            missing_requirements.append("required_approvals_missing")
+            recommended_actions.append(
+                "Require at least 1 approving pull request review on the target branch."
+            )
+        if not require_conversation_resolution:
+            missing_requirements.append("conversation_resolution_not_required")
+            recommended_actions.append(
+                "Enable 'Require conversation resolution before merging'."
+            )
+
+    return BranchProtectionAudit(
+        repo=repo,
+        branch=branch,
+        required_check_name=required_check_name,
+        checked=checked,
+        branch_protection_enabled=branch_protection_enabled,
+        ruleset_enforced=ruleset_enforced,
+        check_required=check_required,
+        allows_admin_bypass=allows_admin_bypass,
+        required_approvals=required_approvals,
+        require_conversation_resolution=require_conversation_resolution,
+        enforcement_active=enforcement_active,
+        missing_requirements=missing_requirements,
+        recommended_actions=recommended_actions,
+        error="; ".join(errors) if errors else None,
+    )
+
+
+async def apply_branch_protection_requirement(
+    http: Any,
+    repo: str,
+    branch: str,
+    *,
+    required_check_name: str = "PR Agent / Merge Readiness",
+    token: str,
+    admin_authorized: bool = False,
+) -> dict[str, Any]:
+    """Add ``required_check_name`` to classic branch protection required status checks.
+
+    Fail-closed: refuses with ``PermissionError`` unless ``admin_authorized is True``
+    (strict boolean check). Preserves existing required status check contexts.
+    """
+    if admin_authorized is not True:
+        raise PermissionError(
+            "Refusing to modify GitHub branch protection without explicit admin_authorized=True."
+        )
+    if not token or not str(token).strip():
+        raise PermissionError(
+            "Refusing to modify GitHub branch protection without a non-empty admin token."
+        )
+
+    headers = _gh_headers(token)
+    branch_enc = quote(str(branch), safe="")
+    rsc_url = f"{_GITHUB_API}/repos/{repo}/branches/{branch_enc}/protection/required_status_checks"
+
+    existing_contexts: list[str] = []
+    strict = True
+    get_resp = await http.get(rsc_url, headers=headers)
+    get_code = getattr(get_resp, "status_code", 0)
+    if get_code == 200:
+        data = get_resp.json()
+        if isinstance(data, dict):
+            strict = bool(data.get("strict", True))
+            for ctx in sorted(_extract_protection_contexts(data)):
+                if ctx not in existing_contexts:
+                    existing_contexts.append(ctx)
+    elif get_code in (401, 403):
+        return {
+            "applied": False,
+            "repo": repo,
+            "branch": branch,
+            "required_check_name": required_check_name,
+            "status_code": get_code,
+            "error": f"Insufficient permissions to read required status checks (HTTP {get_code}).",
+        }
+    elif get_code == 404:
+        return {
+            "applied": False,
+            "repo": repo,
+            "branch": branch,
+            "required_check_name": required_check_name,
+            "status_code": 404,
+            "error": (
+                f"Branch protection / required status checks not enabled on '{branch}'; "
+                "enable base branch protection first."
+            ),
+        }
+
+    contexts = list(existing_contexts)
+    if required_check_name not in contexts:
+        contexts.append(required_check_name)
+
+    patch_resp = await http.patch(
+        rsc_url,
+        headers=headers,
+        json={"strict": strict, "contexts": contexts},
+    )
+    patch_code = getattr(patch_resp, "status_code", 0)
+    if patch_code in (200, 201):
+        return {
+            "applied": True,
+            "repo": repo,
+            "branch": branch,
+            "required_check_name": required_check_name,
+            "contexts": contexts,
+            "strict": strict,
+            "status_code": patch_code,
+        }
+    return {
+        "applied": False,
+        "repo": repo,
+        "branch": branch,
+        "required_check_name": required_check_name,
+        "status_code": patch_code,
+        "error": f"GitHub refused required status check update (HTTP {patch_code}).",
+    }

@@ -48,13 +48,40 @@ class UpstashBoxProvider:
         """Execute agent steps inside an ephemeral box via the Python SDK."""
         from upstash_box import AsyncEphemeralBox
 
+        # Validate/build first so bad webhook input never leaves a box behind.
+        script = _build_script(agent_config, pr_context)
+        github_token = str(pr_context.get("github_token") or "").strip()
+
+        def _scrub(text: object) -> str:
+            out = str(text or "")
+            for secret in (api_key, github_token):
+                if secret:
+                    out = out.replace(secret, "[redacted]")
+            return out
+
+        try:
+            exec_timeout = max(0.01, float(pr_context.get("test_timeout_s") or 120.0))
+        except (TypeError, ValueError):
+            exec_timeout = 120.0
+
+        create_kwargs: dict[str, object] = {"api_key": api_key, "runtime": "node", "ttl": 600}
+        if github_token:
+            # Pass GitHub token strictly via box env (never interpolated into command/URLs).
+            create_kwargs["env"] = {"GH_TOKEN": github_token}
+
         started = time.monotonic()
-        box = await AsyncEphemeralBox.create(api_key=api_key, runtime="node", ttl=600)
+        box = await AsyncEphemeralBox.create(**create_kwargs)
         async with box:
             try:
-                script = _build_script(agent_config, pr_context)
-                result = await box.exec.command("bash -c " + shell_quote(script))
-                text = str(result.result or "")
+                try:
+                    result = await asyncio.wait_for(
+                        box.exec.command("bash -c " + shell_quote(script)),
+                        timeout=exec_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logs.append("upstash_box: exec timed out.")
+                    raise RuntimeError("upstash_box exec timed out")
+                text = _scrub(result.result or "")
                 if result.status != "completed" or result.exit_code != 0:
                     logs.append(f"upstash_box: exec {result.status} (exit code {result.exit_code}).")
                     raise RuntimeError("upstash_box exec did not succeed")
@@ -64,16 +91,20 @@ class UpstashBoxProvider:
                 return {
                     "provider": "upstash_box",
                     "status": "completed",
-                    "logs": logs,
+                    "logs": [_scrub(line) for line in logs],
                     "diff": text[:DIFF_TRUNCATE],
                     "executed_sha": pr_context.get("sha"),
                     "cpu_seconds": round(elapsed, 2),
                     "pr_comment_posted": False,
                 }
             finally:
+                delete_task = asyncio.ensure_future(box.delete())
                 try:
                     async with asyncio.timeout(10):
-                        await box.delete()
+                        await asyncio.shield(delete_task)
+                except asyncio.CancelledError:
+                    await asyncio.wait({delete_task}, timeout=10)
+                    raise
                 except Exception:
                     logs.append("upstash_box: Box cleanup deferred to the sandbox TTL.")
 
@@ -93,6 +124,23 @@ class UpstashBoxProvider:
         return result
 
 
+_GIT_ASKPASS_SETUP = """
+git_askpass_file=$(mktemp) || exit $?
+chmod 700 "$git_askpass_file"
+cat <<'__HELIOS_ASKPASS__' >"$git_askpass_file"
+#!/bin/sh
+case "$1" in
+    *Username*) printf '%s\\n' "x-access-token" ;;
+    *Password*) printf '%s\\n' "${GH_TOKEN:-}" ;;
+esac
+__HELIOS_ASKPASS__
+trap 'rm -f "$capture_status_file" "$git_askpass_file"' 0
+export GIT_ASKPASS="$git_askpass_file" GIT_TERMINAL_PROMPT=0
+"""
+
+_GIT_ASKPASS_CLEANUP = 'unset GH_TOKEN GIT_ASKPASS; rm -f "$git_askpass_file"; '
+
+
 def _build_script(agent_config: dict, pr_context: dict) -> str:
     repo = safe_repo(pr_context.get("repo", ""))
     try:
@@ -105,6 +153,7 @@ def _build_script(agent_config: dict, pr_context: dict) -> str:
     agent_id = safe_label(agent_config.get("id") or agent_config.get("name"))
     echo_line = f"agent={agent_id} prompt={prompt[:200]}"
     clone_url = f"https://github.com/{repo}.git"
+    has_token = bool(str(pr_context.get("github_token") or "").strip())
     # test_command is server-derived from the repo profile (see
     # main._repo_test_command), never webhook input; only a stripped
     # single-line value is interpolated.
@@ -113,9 +162,12 @@ def _build_script(agent_config: dict, pr_context: dict) -> str:
         tail = f"capture 40 bash -c {shell_quote(test_command)}"
     else:
         tail = f"capture 5 echo {shell_quote(echo_line)}"
+    prefix = CAPTURE_OUTPUT + (_GIT_ASKPASS_SETUP if has_token else "")
+    post_checkout = _GIT_ASKPASS_CLEANUP if has_token else ""
     return (
-        CAPTURE_OUTPUT
+        prefix
         + f"capture 20 git clone --depth 50 {shell_quote(clone_url)} work && "
         f"cd work && capture 20 git fetch origin {shell_quote(ref)} && capture 5 git checkout FETCH_HEAD && "
+        f"{post_checkout}"
         f"{tail}"
     )

@@ -145,15 +145,18 @@ class CodeSandboxProvider:
 
         from .execution import ExecutionStatus, execution_gate_satisfied
 
+        github_token = str(pr_context.get("github_token") or "").strip() or None
+
         def _scrub(text: object, limit: int | None = 200) -> str:
             out = str(text or "")
-            if token:
-                out = out.replace(token, "[redacted]")
+            for secret in (token, github_token):
+                if secret:
+                    out = out.replace(secret, "[redacted]")
             return out[:limit] if limit is not None else out
 
         repo = str(pr_context.get("repo", ""))
         sha = str(pr_context.get("sha", ""))
-        backend = CodeSandboxCloudBackend(repo=repo)
+        backend = CodeSandboxCloudBackend(repo=repo, git_access_token=github_token)
         started = time.monotonic()
         # Tracked so the finally block can append the deletion-unconfirmed
         # log line to the exact dict being returned (fallback dicts copy the
@@ -265,7 +268,15 @@ class CodeSandboxProvider:
             destroyed = False
             had_workspace = bool(getattr(backend, "workspace_id", "") or "")
             try:
-                destroyed = await backend.destroy_workspace()
+                import asyncio as _asyncio
+
+                destroy_task = _asyncio.ensure_future(backend.destroy_workspace())
+                try:
+                    destroyed = bool(await _asyncio.shield(destroy_task))
+                except _asyncio.CancelledError:
+                    await _asyncio.wait({destroy_task}, timeout=15)
+                    destroyed = bool(destroy_task.done() and not destroy_task.cancelled() and destroy_task.exception() is None and destroy_task.result())
+                    raise
             except Exception:  # noqa: BLE001 - teardown must never mask the result
                 destroyed = False
             if not destroyed and had_workspace:

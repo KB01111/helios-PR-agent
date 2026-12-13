@@ -39,7 +39,9 @@ Local-backend honesty notes (what it is *not*):
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -77,6 +79,8 @@ __all__ = [
     "UnavailableExecutionBackend",
     "environment_fingerprint",
     "execution_gate_satisfied",
+    "provider_health_check",
+    "run_operator_smoke_test",
 ]
 
 
@@ -171,6 +175,22 @@ class PathTraversalError(ValueError, PermissionError):
 # Result
 # ---------------------------------------------------------------------------
 
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _derive_outcome(provider: str, status: ExecutionStatus) -> str:
+    if str(provider or "").strip().lower() == "review_only":
+        return "review_only"
+    if status is ExecutionStatus.SUCCEEDED:
+        return "passed"
+    if status is ExecutionStatus.TIMED_OUT:
+        return "timed_out"
+    if status is ExecutionStatus.UNAVAILABLE:
+        return "unavailable"
+    return "failed"
+
+
 @dataclass(init=False)
 class ExecutionResult:
     """One execution, attributable to a provider/workspace/code revision."""
@@ -188,6 +208,11 @@ class ExecutionResult:
     environment_fingerprint: str
     artifact_references: list[str]
     execution_status: ExecutionStatus
+    started_at: str | None
+    completed_at: str | None
+    artifact_hashes: dict[str, str]
+    cleaned_up: bool
+    outcome: str
 
     def __init__(
         self,
@@ -205,15 +230,21 @@ class ExecutionResult:
         environment_fingerprint: str = "",
         artifact_references: list[str] | None = None,
         execution_status: ExecutionStatus | str = ExecutionStatus.FAILED,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+        artifact_hashes: dict[str, str] | None = None,
+        cleaned_up: bool = False,
+        outcome: str = "",
         # Tolerated aliases (callers historically use `status` / `cwd` / `sha`).
         status: ExecutionStatus | str | None = None,
         cwd: str | None = None,
         sha: str | None = None,
+        commit_sha: str | None = None,
     ) -> None:
         self.provider = str(provider or "")
         self.workspace_id = str(workspace_id or "")
         self.code_sha_or_candidate_hash = str(
-            code_sha_or_candidate_hash or sha or ""
+            code_sha_or_candidate_hash or commit_sha or sha or ""
         )
         if command is None:
             self.command = []
@@ -231,6 +262,11 @@ class ExecutionResult:
         self.artifact_references = [str(ref) for ref in (artifact_references or [])]
         raw_status = status if status is not None else execution_status
         self.execution_status = _coerce_execution_status(raw_status)
+        self.started_at = str(started_at) if started_at is not None else None
+        self.completed_at = str(completed_at) if completed_at is not None else None
+        self.artifact_hashes = {str(k): str(v) for k, v in (artifact_hashes or {}).items()}
+        self.cleaned_up = bool(cleaned_up)
+        self.outcome = str(outcome or "")
 
     @property
     def status(self) -> ExecutionStatus:  # alias for `execution_status`
@@ -256,6 +292,11 @@ class ExecutionResult:
             "artifact_references": list(self.artifact_references),
             "execution_status": self.execution_status.value,
             "status": self.execution_status.value,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "artifact_hashes": dict(self.artifact_hashes),
+            "cleaned_up": self.cleaned_up,
+            "outcome": self.outcome,
         }
 
 
@@ -285,20 +326,29 @@ def _result_field(result: Any, name: str, default: Any = None) -> Any:
     return getattr(result, name, default)
 
 
-def execution_gate_satisfied(result: Any) -> bool:
+def execution_gate_satisfied(
+    result: Any,
+    *,
+    expected_sha: str | None = None,
+    commit_sha: str | None = None,
+) -> bool:
     """True only for a *real* successful execution.
 
-    False for ``provider == "review_only"``, for ``UNAVAILABLE`` / ``TIMED_OUT``
-    (and any other non-SUCCEEDED status), and for any non-zero/missing exit
-    code (a ``bool`` exit code never passes). Evidence must also bind to a
-    materialised revision: a missing/empty ``code_sha_or_candidate_hash``
-    never passes. Accepts an ``ExecutionResult``, a plain dict, or any object
-    with the same attributes.
+    False for ``provider == "review_only"`` (or ``"unavailable"`` / empty),
+    for ``UNAVAILABLE`` / ``TIMED_OUT`` (and any other non-SUCCEEDED status or
+    non-passing ``outcome``), and for any non-zero/missing exit code (a
+    ``bool`` exit code never passes). Evidence must also bind to a
+    materialised revision: a missing/empty or mismatched
+    ``code_sha_or_candidate_hash`` / ``commit_sha`` never passes. Accepts an
+    ``ExecutionResult``, a plain dict, or any object with the same attributes.
     """
     if result is None:
         return False
-    provider = str(_result_field(result, "provider", "") or "")
-    if provider == "review_only":
+    provider = str(_result_field(result, "provider", "") or "").strip().lower()
+    if provider in ("", "review_only", "unavailable"):
+        return False
+    outcome = str(_result_field(result, "outcome", "") or "").strip().lower()
+    if outcome in ("review_only", "unavailable", "timed_out", "failed", "rejected"):
         return False
     status = _result_field(result, "execution_status")
     if status is None:
@@ -308,10 +358,16 @@ def execution_gate_satisfied(result: Any) -> bool:
     exit_code = _result_field(result, "exit_code")
     if type(exit_code) is not int or exit_code != 0:  # rejects bool (False == 0)
         return False
-    sha = _result_field(result, "code_sha_or_candidate_hash")
-    if sha is None:
-        sha = _result_field(result, "sha")
-    if not str(sha or "").strip():
+    primary_sha = str(_result_field(result, "code_sha_or_candidate_hash", "") or "").strip()
+    alt_commit_sha = str(_result_field(result, "commit_sha", "") or "").strip()
+    alt_sha = str(_result_field(result, "sha", "") or "").strip()
+    if primary_sha and alt_commit_sha and primary_sha.lower() != alt_commit_sha.lower():
+        return False
+    resolved_sha = primary_sha or alt_commit_sha or alt_sha
+    if not resolved_sha:
+        return False
+    required_sha = str(expected_sha or commit_sha or "").strip()
+    if required_sha and resolved_sha.lower() != required_sha.lower():
         return False
     return True
 
@@ -617,8 +673,12 @@ class LocalExecutionBackend:
         self._snapshot_path: Path | None = None
         self._snapshot_ref: str = ""
         self._run_counter = 0
+        self._cleaned_up: bool = False
 
     # -- identity / paths ------------------------------------------------
+    @property
+    def cleaned_up(self) -> bool:
+        return self._cleaned_up
     @property
     def provider_name(self) -> str:
         return self.provider
@@ -718,6 +778,9 @@ class LocalExecutionBackend:
         stderr_ref: str | None = None,
         extra_artifacts: list[str] | None = None,
         resource_usage: dict[str, Any] | None = None,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+        artifact_hashes: dict[str, str] | None = None,
     ) -> ExecutionResult:
         artifacts = list(self._artifacts)
         for ref in (stdout_ref, stderr_ref, *(extra_artifacts or [])):
@@ -727,6 +790,12 @@ class LocalExecutionBackend:
         usage.setdefault("duration_s", round(duration_s, 6))
         if self._snapshot_ref:
             usage.setdefault("snapshot_ref", self._snapshot_ref)
+        hashes = dict(artifact_hashes or {})
+        if not hashes:
+            if "stdout_sha256" in usage:
+                hashes["stdout"] = str(usage["stdout_sha256"])
+            if "stderr_sha256" in usage:
+                hashes["stderr"] = str(usage["stderr_sha256"])
         return ExecutionResult(
             provider=self.provider,
             workspace_id=self._workspace_id,
@@ -741,6 +810,11 @@ class LocalExecutionBackend:
             environment_fingerprint=environment_fingerprint(),
             artifact_references=artifacts,
             execution_status=status,
+            started_at=started_at,
+            completed_at=completed_at,
+            artifact_hashes=hashes,
+            cleaned_up=self._cleaned_up,
+            outcome=_derive_outcome(self.provider, status),
         )
 
     def _private_home(self) -> Path | None:
@@ -847,6 +921,7 @@ class LocalExecutionBackend:
         self._code_sha_or_candidate_hash = ""
         self._requested_ref = ""
         self._checkout_root = None
+        self._cleaned_up = False
         return self._workspace_id
 
     async def checkout_snapshot(
@@ -1026,12 +1101,14 @@ class LocalExecutionBackend:
             if found:
                 exec_argv[0] = found
 
+        started_at = _utc_now_iso()
         try:
             exit_code, out, err, duration, timed_out = await self._exec_argv(
                 exec_argv, cwd=workdir, timeout_s=timeout_s
             )
         except FileNotFoundError:
             # Executable vanished between allowlist check and exec: honest failure.
+            completed_at = _utc_now_iso()
             duration = 0.0
             exit_code, out, err, timed_out = None, b"", b"", False
             status = ExecutionStatus.UNAVAILABLE
@@ -1039,16 +1116,23 @@ class LocalExecutionBackend:
             stderr_path.write_bytes(err)
             refs = [str(stdout_path), str(stderr_path)]
             self._artifacts.extend(r for r in refs if r not in self._artifacts)
+            out_hash = hashlib.sha256(out).hexdigest()
+            err_hash = hashlib.sha256(err).hexdigest()
             return self._result(
                 command=argv, working_directory=str(workdir), exit_code=exit_code,
                 status=status, duration_s=duration, stdout_ref=str(stdout_path),
                 stderr_ref=str(stderr_path),
+                started_at=started_at, completed_at=completed_at,
+                artifact_hashes={"stdout": out_hash, "stderr": err_hash},
             )
 
+        completed_at = _utc_now_iso()
         stdout_path.write_bytes(out)
         stderr_path.write_bytes(err)
         refs = [str(stdout_path), str(stderr_path)]
         self._artifacts.extend(r for r in refs if r not in self._artifacts)
+        out_hash = hashlib.sha256(out).hexdigest()
+        err_hash = hashlib.sha256(err).hexdigest()
         if timed_out:
             status = ExecutionStatus.TIMED_OUT
         elif exit_code == 0:
@@ -1059,15 +1143,28 @@ class LocalExecutionBackend:
             command=argv, working_directory=str(workdir), exit_code=exit_code,
             status=status, duration_s=duration, stdout_ref=str(stdout_path),
             stderr_ref=str(stderr_path),
+            started_at=started_at,
+            completed_at=completed_at,
+            artifact_hashes={"stdout": out_hash, "stderr": err_hash},
             resource_usage={
                 "isolation": "bwrap" if local_sandbox_mode() == "bwrap" else "process",
-                "stdout_sha256": hashlib.sha256(out).hexdigest(),
-                "stderr_sha256": hashlib.sha256(err).hexdigest(),
+                "stdout_sha256": out_hash,
+                "stderr_sha256": err_hash,
                 "stdout_bytes": len(out),
                 "stderr_bytes": len(err),
                 "timed_out": timed_out,
             },
         )
+
+    async def run(
+        self,
+        cmd: Sequence[str] | str,
+        cwd: str | None = None,
+        timeout_s: float = 60.0,
+        **kwargs: Any,
+    ) -> ExecutionResult:
+        """Alias for ``run_command``."""
+        return await self.run_command(cmd, cwd=cwd, timeout_s=timeout_s, **kwargs)
 
     async def read_file(self, path: str) -> str:
         """Read a workspace file as text; traversal outside the workspace raises."""
@@ -1213,24 +1310,51 @@ class LocalExecutionBackend:
         return False
 
     async def destroy_workspace(self, *_args: Any, **_kwargs: Any) -> bool:
-        """Remove the workspace (and any local snapshot copy). Idempotent."""
+        """Remove the workspace (and any local snapshot copy). Idempotent.
+
+        Always cleans up temp directories and marks cleanup state even on
+        exception, timeout, or task cancellation.
+        """
         removed = False
-        if self._workspace_path is not None:
-            await asyncio.to_thread(self._rmtree_writable, self._workspace_path)
-            removed = not self._workspace_path.exists()
-            home = self._workspace_path.parent / f"{self._workspace_path.name}-home"
-            if home.exists():
-                await asyncio.to_thread(self._rmtree_writable, home)
-            if self._snapshot_path is not None:
-                await asyncio.to_thread(self._rmtree_writable, self._snapshot_path)
-        self._workspace_path = None
-        self._workspace_id = ""
-        self._artifacts = []
-        self._snapshot_path = None
-        self._snapshot_ref = ""
-        self._checkout_root = None
-        self._requested_ref = ""
+        workspace = self._workspace_path
+        snapshot = self._snapshot_path
+        home = (
+            workspace.parent / f"{workspace.name}-home"
+            if workspace is not None
+            else None
+        )
+        try:
+            if workspace is not None:
+                await asyncio.to_thread(self._rmtree_writable, workspace)
+                removed = not workspace.exists()
+                if home is not None and home.exists():
+                    await asyncio.to_thread(self._rmtree_writable, home)
+                if snapshot is not None and snapshot.exists():
+                    await asyncio.to_thread(self._rmtree_writable, snapshot)
+        except BaseException:
+            # Best-effort synchronous cleanup so cancellation/timeout never leaks temp dirs.
+            if workspace is not None and workspace.exists():
+                self._rmtree_writable(workspace)
+                removed = not workspace.exists()
+            if home is not None and home.exists():
+                self._rmtree_writable(home)
+            if snapshot is not None and snapshot.exists():
+                self._rmtree_writable(snapshot)
+            raise
+        finally:
+            self._workspace_path = None
+            self._workspace_id = ""
+            self._artifacts = []
+            self._snapshot_path = None
+            self._snapshot_ref = ""
+            self._checkout_root = None
+            self._requested_ref = ""
+            self._cleaned_up = True if (workspace is None or not workspace.exists()) else False
         return removed
+
+    async def destroy(self, *args: Any, **kwargs: Any) -> bool:
+        """Alias for ``destroy_workspace``."""
+        return await self.destroy_workspace(*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -1269,6 +1393,7 @@ class UnavailableExecutionBackend:
     def _unavailable_result(
         self, cmd: Sequence[str] | str | None, cwd: str | None, started: float
     ) -> ExecutionResult:
+        now_iso = _utc_now_iso()
         if cmd is None:
             command: list[str] = []
         elif isinstance(cmd, str):
@@ -1287,6 +1412,11 @@ class UnavailableExecutionBackend:
             environment_fingerprint=environment_fingerprint(),
             artifact_references=[],
             execution_status=ExecutionStatus.UNAVAILABLE,
+            started_at=now_iso,
+            completed_at=now_iso,
+            artifact_hashes={},
+            cleaned_up=True,
+            outcome=_derive_outcome(self.provider, ExecutionStatus.UNAVAILABLE),
         )
 
     async def create_workspace(self, *_args: Any, **_kwargs: Any) -> str:
@@ -1329,3 +1459,445 @@ class UnavailableExecutionBackend:
 
     async def destroy_workspace(self, *_args: Any, **_kwargs: Any) -> bool:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Provider health check & operator smoke test (Section 9)
+# ---------------------------------------------------------------------------
+
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _codesandbox_sdk_installed(helper_path: str) -> bool:
+    """True when @codesandbox/sdk is installed or a custom helper override is set."""
+    if (os.environ.get("HELIOS_CODESANDBOX_HELPER") or "").strip():
+        return bool(helper_path and Path(helper_path).is_file())
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[1] / "node_modules" / "@codesandbox" / "sdk",
+        here.parents[2] / "node_modules" / "@codesandbox" / "sdk",
+    ]
+    return any(p.exists() for p in candidates)
+
+
+def provider_health_check() -> dict[str, Any]:
+    """Report honest availability & remaining operator actions for all providers.
+
+    Inspects credentials, binaries, and installed SDKs without making network
+    calls or fabricating healthy status when prerequisites are missing.
+    Never includes secret values in its output.
+    """
+    providers: dict[str, dict[str, Any]] = {}
+
+    # 1. local (process isolation)
+    python_ok = bool(sys.executable and os.path.exists(sys.executable))
+    temp_ok = os.path.isdir(tempfile.gettempdir())
+    local_available = python_ok and temp_ok
+    local_actions: list[str] = []
+    if not local_available:
+        local_actions.append("Ensure Python runtime and a writable system temp directory are available.")
+    elif local_sandbox_mode() != "bwrap":
+        local_actions.append(
+            "Local backend provides workspace/argv process isolation only; set HELIOS_LOCAL_SANDBOX=bwrap on Linux or configure a cloud sandbox provider for OS-level isolation."
+        )
+    providers["local"] = {
+        "available": local_available,
+        "configured": local_available,
+        "status": "available" if local_available else "unavailable",
+        "isolation": "bwrap" if local_sandbox_mode() == "bwrap" and shutil.which("bwrap") else "process",
+        "details": {
+            "python_available": python_ok,
+            "temp_dir_available": temp_ok,
+            "git_available": bool(shutil.which("git")),
+        },
+        "operator_actions": local_actions,
+    }
+
+    # 2. local_bwrap (Linux bubblewrap OS isolation)
+    is_linux = platform.system().lower() == "linux"
+    bwrap_bin = shutil.which("bwrap")
+    bwrap_enabled = local_sandbox_mode() == "bwrap"
+    bwrap_available = bool(is_linux and bwrap_bin)
+    bwrap_actions: list[str] = []
+    if not is_linux:
+        bwrap_actions.append("bubblewrap (bwrap) requires Linux; use a cloud sandbox provider on non-Linux hosts.")
+    elif not bwrap_bin:
+        bwrap_actions.append("Install bubblewrap (bwrap) and set HELIOS_LOCAL_SANDBOX=bwrap.")
+    elif not bwrap_enabled:
+        bwrap_actions.append("Set HELIOS_LOCAL_SANDBOX=bwrap to enforce bubblewrap namespace isolation.")
+    providers["local_bwrap"] = {
+        "available": bwrap_available,
+        "configured": bool(bwrap_available and bwrap_enabled),
+        "status": "available" if bwrap_available else "unavailable",
+        "isolation": "bwrap" if bwrap_available else "unavailable",
+        "details": {
+            "is_linux": is_linux,
+            "bwrap_binary_found": bool(bwrap_bin),
+            "enabled_via_env": bwrap_enabled,
+        },
+        "operator_actions": bwrap_actions,
+    }
+
+    # 3. vercel_sandbox
+    vercel_token_present = bool(
+        (os.environ.get("VERCEL_TOKEN") or os.environ.get("VERCEL_API_TOKEN") or "").strip()
+    )
+    httpx_installed = _module_available("httpx")
+    vercel_available = bool(vercel_token_present and httpx_installed)
+    vercel_actions: list[str] = []
+    if not vercel_token_present:
+        vercel_actions.append(
+            "Set VERCEL_TOKEN (or VERCEL_API_TOKEN) and optionally VERCEL_TEAM_ID / VERCEL_PROJECT_ID."
+        )
+    if not httpx_installed:
+        vercel_actions.append("Install httpx (pip install httpx).")
+    providers["vercel_sandbox"] = {
+        "available": vercel_available,
+        "configured": vercel_token_present,
+        "status": "available" if vercel_available else "unavailable",
+        "isolation": "cloud_vm",
+        "details": {
+            "token_present": vercel_token_present,
+            "team_id_set": bool((os.environ.get("VERCEL_TEAM_ID") or "").strip()),
+            "project_id_set": bool((os.environ.get("VERCEL_PROJECT_ID") or "").strip()),
+            "httpx_installed": httpx_installed,
+        },
+        "operator_actions": vercel_actions,
+    }
+
+    # 4. upstash_box
+    box_key_present = bool((os.environ.get("UPSTASH_BOX_API_KEY") or "").strip())
+    box_sdk_installed = _module_available("upstash_box")
+    box_available = bool(box_key_present and box_sdk_installed)
+    box_actions: list[str] = []
+    if not box_key_present:
+        box_actions.append("Set UPSTASH_BOX_API_KEY.")
+    if not box_sdk_installed:
+        box_actions.append("Install the upstash-box Python SDK (pip install upstash-box).")
+    providers["upstash_box"] = {
+        "available": box_available,
+        "configured": box_key_present,
+        "status": "available" if box_available else "unavailable",
+        "isolation": "cloud_vm",
+        "details": {
+            "api_key_present": box_key_present,
+            "sdk_installed": box_sdk_installed,
+        },
+        "operator_actions": box_actions,
+    }
+
+    # 5. codesandbox
+    csb_token_present = bool(
+        (
+            os.environ.get("CODESANDBOX_API_TOKEN")
+            or os.environ.get("CODESANDBOX_TOKEN")
+            or os.environ.get("CSB_API_KEY")
+            or ""
+        ).strip()
+    )
+    node_bin = (os.environ.get("HELIOS_NODE_BIN") or "").strip() or (shutil.which("node") or "")
+    helper_override = (os.environ.get("HELIOS_CODESANDBOX_HELPER") or "").strip()
+    helper_path = helper_override or str(Path(__file__).resolve().parent / "codesandbox_exec.mjs")
+    helper_present = bool(helper_path and Path(helper_path).is_file())
+    csb_sdk_present = _codesandbox_sdk_installed(helper_path)
+    csb_exec_enabled = (os.environ.get("HELIOS_CODESANDBOX_EXEC") or "").strip() == "1"
+    csb_available = bool(
+        csb_token_present and node_bin and helper_present and csb_sdk_present and csb_exec_enabled
+    )
+    csb_actions: list[str] = []
+    if not csb_token_present:
+        csb_actions.append("Set CODESANDBOX_API_TOKEN (or CSB_API_KEY).")
+    if not node_bin:
+        csb_actions.append("Install Node.js (or set HELIOS_NODE_BIN).")
+    if not helper_present:
+        csb_actions.append("Ensure backend/sandboxes/codesandbox_exec.mjs exists (or set HELIOS_CODESANDBOX_HELPER).")
+    if not csb_sdk_present:
+        csb_actions.append("Install @codesandbox/sdk via npm ci in backend/.")
+    if not csb_exec_enabled:
+        csb_actions.append("Set HELIOS_CODESANDBOX_EXEC=1 to enable live CodeSandbox cloud execution.")
+    providers["codesandbox"] = {
+        "available": csb_available,
+        "configured": csb_token_present,
+        "status": "available" if csb_available else "unavailable",
+        "isolation": "cloud_vm",
+        "details": {
+            "token_present": csb_token_present,
+            "node_found": bool(node_bin),
+            "helper_present": helper_present,
+            "sdk_installed": csb_sdk_present,
+            "exec_enabled": csb_exec_enabled,
+        },
+        "operator_actions": csb_actions,
+    }
+
+    # 6. github_actions
+    gh_token_present = bool(
+        (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    )
+    gh_actions: list[str] = []
+    if not gh_token_present:
+        gh_actions.append(
+            "Set GITHUB_TOKEN (or GH_TOKEN) with repo/actions permissions to inspect or dispatch GitHub Actions verification."
+        )
+    providers["github_actions"] = {
+        "available": gh_token_present,
+        "configured": gh_token_present,
+        "status": "available" if gh_token_present else "unavailable",
+        "isolation": "ci_runner",
+        "details": {
+            "token_present": gh_token_present,
+            "running_in_actions": bool(os.environ.get("GITHUB_ACTIONS")),
+        },
+        "operator_actions": gh_actions,
+    }
+
+    available_providers = [name for name, info in providers.items() if info["available"]]
+    cloud_available = [
+        name for name in ("vercel_sandbox", "upstash_box", "codesandbox")
+        if providers[name]["available"]
+    ]
+    all_actions: list[str] = []
+    for name, info in providers.items():
+        for action in info["operator_actions"]:
+            entry = f"{name}: {action}"
+            if entry not in all_actions:
+                all_actions.append(entry)
+
+    return {
+        "checked_at": _utc_now_iso(),
+        "providers": providers,
+        "available_providers": available_providers,
+        "cloud_providers_available": cloud_available,
+        "operator_actions": all_actions,
+    }
+
+
+async def run_operator_smoke_test(
+    provider: str = "auto",
+    *,
+    repo_path: str | None = None,
+    command: list[str] | None = None,
+    timeout_s: float = 30.0,
+    commit_sha: str | None = None,
+) -> dict[str, Any]:
+    """Run an honest operator smoke test against a real execution provider.
+
+    - ``"local"`` (or ``"auto"`` when no cloud sandbox credentials are
+      configured): creates a fresh isolated workspace via
+      ``LocalExecutionBackend``, optionally clones ``repo_path``, executes an
+      allowlisted command, verifies exit code, stdout, artifact hashes,
+      ``execution_gate_satisfied`` (when a commit SHA is materialised), and
+      guarantees workspace teardown (``cleaned_up=True``).
+    - Cloud providers (``vercel_sandbox``, ``upstash_box``, ``codesandbox``,
+      ``github_actions``) without credentials/prerequisites return
+      ``{"ok": False, "provider": ..., "status": "unavailable", "operator_action": ...}``
+      cleanly instead of fabricating success.
+    - ``"review_only"`` is always rejected as non-executable.
+    """
+    requested = str(provider or "auto").strip().lower()
+    health = provider_health_check()
+    providers_info = health["providers"]
+
+    if requested == "review_only":
+        return {
+            "ok": False,
+            "provider": "review_only",
+            "status": "rejected",
+            "operator_action": "review_only cannot run verification commands; select local or a configured cloud sandbox provider.",
+            "cleaned_up": True,
+            "execution_gate_satisfied": False,
+        }
+
+    if requested == "auto":
+        cloud_ready = health["cloud_providers_available"]
+        selected = cloud_ready[0] if cloud_ready else "local"
+    else:
+        selected = requested
+
+    if selected not in providers_info:
+        return {
+            "ok": False,
+            "provider": selected,
+            "status": "unavailable",
+            "operator_action": f"Unknown provider {selected!r}; choose from {', '.join(sorted(providers_info))}.",
+            "cleaned_up": True,
+            "execution_gate_satisfied": False,
+        }
+
+    if selected in ("vercel_sandbox", "upstash_box", "codesandbox", "github_actions", "local_bwrap"):
+        info = providers_info[selected]
+        if not info["available"]:
+            action = "; ".join(info["operator_actions"]) or f"Configure {selected} credentials and runtime."
+            return {
+                "ok": False,
+                "provider": selected,
+                "status": "unavailable",
+                "operator_action": action,
+                "operator_actions": list(info["operator_actions"]),
+                "cleaned_up": True,
+                "execution_gate_satisfied": False,
+            }
+        if selected == "codesandbox":
+            # Real CodeSandbox cloud smoke test via CodeSandboxCloudBackend.
+            try:
+                from .providers_codesandbox_cloud import CodeSandboxCloudBackend
+            except ImportError:  # pragma: no cover
+                from backend.sandboxes.providers_codesandbox_cloud import CodeSandboxCloudBackend  # type: ignore[no-redef]
+            cmd = list(command) if command else ["echo", "helios-smoke-ok"]
+            backend = CodeSandboxCloudBackend()
+            cleaned_up = False
+            result: ExecutionResult | None = None
+            stdout_text = ""
+            try:
+                ws_id = await backend.create_workspace()
+                if not ws_id:
+                    reason = backend.unavailable_reason or "unavailable"
+                    return {
+                        "ok": False,
+                        "provider": "codesandbox",
+                        "status": "unavailable",
+                        "operator_action": f"CodeSandbox workspace creation failed ({reason}).",
+                        "cleaned_up": True,
+                        "execution_gate_satisfied": False,
+                    }
+                result = await backend.run_command(cmd, timeout_s=timeout_s)
+                if result.stdout_reference and Path(result.stdout_reference).is_file():
+                    stdout_text = Path(result.stdout_reference).read_text(encoding="utf-8", errors="replace")
+            finally:
+                try:
+                    cleaned_up = await backend.destroy_workspace()
+                except Exception:
+                    cleaned_up = False
+            if result is None:
+                return {
+                    "ok": False,
+                    "provider": "codesandbox",
+                    "status": "failed",
+                    "operator_action": "CodeSandbox smoke test did not produce an execution result.",
+                    "cleaned_up": bool(cleaned_up),
+                    "execution_gate_satisfied": False,
+                }
+            result.cleaned_up = bool(cleaned_up)
+            gate_ok = execution_gate_satisfied(result, expected_sha=commit_sha)
+            ok = result.execution_status is ExecutionStatus.SUCCEEDED and result.exit_code == 0 and bool(cleaned_up)
+            return {
+                "ok": ok,
+                "provider": "codesandbox",
+                "status": "passed" if ok else result.execution_status.value,
+                "workspace_id": result.workspace_id,
+                "command": list(result.command),
+                "exit_code": result.exit_code,
+                "stdout": stdout_text,
+                "artifact_hashes": dict(result.artifact_hashes),
+                "cleaned_up": bool(cleaned_up),
+                "execution_gate_satisfied": gate_ok,
+                "result": result.to_dict(),
+                "operator_action": "" if ok else "Inspect CodeSandbox smoke test output.",
+            }
+        if selected != "local_bwrap":
+            return {
+                "ok": False,
+                "provider": selected,
+                "status": "unavailable",
+                "operator_action": (
+                    f"{selected} credentials detected, but no live smoke endpoint was probed; "
+                    "run an explicit PR verification job against a target repository."
+                ),
+                "cleaned_up": True,
+                "execution_gate_satisfied": False,
+            }
+
+    # Local execution smoke test (process or bwrap when enabled)
+    cmd = list(command) if command else ["python", "-c", "print('helios-smoke-ok')"]
+    backend = LocalExecutionBackend()
+    workspace_id = ""
+    materialised_sha = ""
+    result = None
+    stdout_text = ""
+    stderr_text = ""
+    cleaned_up = False
+    error_message = ""
+    error_status = "failed"
+
+    try:
+        workspace_id = await backend.create_workspace()
+        await backend.prepare_environment()
+        if repo_path:
+            materialised_sha = await backend.checkout_snapshot(
+                sha_or_ref=commit_sha, source=str(repo_path)
+            )
+        elif commit_sha:
+            # Marker-only checkout without a local repo source does not materialise code.
+            await backend.checkout_snapshot(commit_sha)
+        result = await backend.run_command(cmd, timeout_s=timeout_s)
+        if result.stdout_reference and Path(result.stdout_reference).is_file():
+            stdout_text = Path(result.stdout_reference).read_text(encoding="utf-8", errors="replace")
+        if result.stderr_reference and Path(result.stderr_reference).is_file():
+            stderr_text = Path(result.stderr_reference).read_text(encoding="utf-8", errors="replace")
+    except DisallowedCommandError as exc:
+        error_message = str(exc)
+        error_status = "rejected"
+    except Exception as exc:  # noqa: BLE001 - report honestly after teardown
+        error_message = f"{type(exc).__name__}: {exc}"
+        error_status = "failed"
+    finally:
+        try:
+            cleaned_up = await backend.destroy_workspace()
+        except Exception:  # pragma: no cover - defensive
+            cleaned_up = bool(backend.cleaned_up)
+
+    if result is None:
+        return {
+            "ok": False,
+            "provider": selected,
+            "status": error_status,
+            "workspace_id": workspace_id,
+            "commit_sha": materialised_sha,
+            "command": cmd,
+            "exit_code": None,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "artifact_hashes": {},
+            "cleaned_up": bool(cleaned_up),
+            "execution_gate_satisfied": False,
+            "error": error_message,
+            "operator_action": error_message or "Inspect local smoke test failure.",
+        }
+
+    result.cleaned_up = bool(cleaned_up)
+    expected = commit_sha or (materialised_sha if materialised_sha else None)
+    gate_ok = execution_gate_satisfied(result, expected_sha=expected)
+    has_artifact_hash = bool(result.artifact_hashes.get("stdout"))
+    base_ok = (
+        result.execution_status is ExecutionStatus.SUCCEEDED
+        and result.exit_code == 0
+        and has_artifact_hash
+        and bool(cleaned_up)
+    )
+    ok = (base_ok and gate_ok) if (repo_path or commit_sha) else base_ok
+
+    return {
+        "ok": ok,
+        "provider": selected,
+        "status": "passed" if ok else (result.outcome or result.execution_status.value),
+        "workspace_id": workspace_id,
+        "commit_sha": materialised_sha,
+        "command": list(result.command),
+        "exit_code": result.exit_code,
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "artifact_hashes": dict(result.artifact_hashes),
+        "started_at": result.started_at,
+        "completed_at": result.completed_at,
+        "duration_s": result.duration_s,
+        "cleaned_up": bool(cleaned_up),
+        "execution_gate_satisfied": gate_ok,
+        "result": result.to_dict(),
+        "operator_action": "" if ok else "Inspect local sandbox smoke test output and exit code.",
+    }

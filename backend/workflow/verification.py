@@ -15,8 +15,11 @@ Three concerns, all deterministic:
 from __future__ import annotations
 
 import math
+import shlex
 import statistics
+from collections.abc import Iterable
 from enum import Enum
+from pathlib import PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -199,6 +202,614 @@ def plan_verification(
         level=level,
         targeted_tests=targeted,
         rationale=rationale,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Repository-specific verification plans (Section 9)
+# ---------------------------------------------------------------------------
+
+class VerificationCategory(str, Enum):
+    BUILD = "build"
+    UNIT_TESTS = "unit_tests"
+    INTEGRATION_TESTS = "integration_tests"
+    TYPECHECK = "typecheck"
+    LINT = "lint"
+    SECURITY_SCAN = "security_scan"
+    DEPENDENCY_CHECK = "dependency_check"
+    REGRESSION_TESTS = "regression_tests"
+    UI_SMOKE = "ui_smoke"
+    PERFORMANCE = "performance"
+
+
+class VerificationCommand(BaseModel):
+    category: VerificationCategory
+    label: str
+    command: str
+    argv: list[str] = Field(default_factory=list)
+    timeout_s: int = 300
+    required: bool = True
+    working_dir: str = "."
+
+
+class RepoVerificationPlan(BaseModel):
+    level: str = "targeted"
+    categories: list[VerificationCategory] = Field(default_factory=list)
+    commands: list[VerificationCommand] = Field(default_factory=list)
+    matched_tests: list[str] = Field(default_factory=list)
+    required_isolation: str = "standard"
+    estimated_duration_s: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+_LEGACY_CATEGORY_MAP: dict[str, tuple[VerificationCategory, ...]] = {
+    "unit": (VerificationCategory.UNIT_TESTS,),
+    "types": (VerificationCategory.TYPECHECK,),
+    "dependent": (VerificationCategory.REGRESSION_TESTS,),
+    "contract": (VerificationCategory.INTEGRATION_TESTS,),
+    "migration": (VerificationCategory.INTEGRATION_TESTS,),
+    "permissions": (VerificationCategory.SECURITY_SCAN,),
+    "race": (VerificationCategory.REGRESSION_TESTS,),
+    "integration": (VerificationCategory.INTEGRATION_TESTS,),
+    "visual": (VerificationCategory.UI_SMOKE,),
+    "benchmarks": (VerificationCategory.PERFORMANCE,),
+    "security": (VerificationCategory.SECURITY_SCAN, VerificationCategory.DEPENDENCY_CHECK),
+}
+
+_COMMAND_KEY_ALIASES: dict[str, VerificationCategory] = {
+    "build": VerificationCategory.BUILD,
+    "compile": VerificationCategory.BUILD,
+    "test": VerificationCategory.UNIT_TESTS,
+    "tests": VerificationCategory.UNIT_TESTS,
+    "unit": VerificationCategory.UNIT_TESTS,
+    "unit_test": VerificationCategory.UNIT_TESTS,
+    "unit_tests": VerificationCategory.UNIT_TESTS,
+    "integration": VerificationCategory.INTEGRATION_TESTS,
+    "integration_test": VerificationCategory.INTEGRATION_TESTS,
+    "integration_tests": VerificationCategory.INTEGRATION_TESTS,
+    "typecheck": VerificationCategory.TYPECHECK,
+    "types": VerificationCategory.TYPECHECK,
+    "typing": VerificationCategory.TYPECHECK,
+    "lint": VerificationCategory.LINT,
+    "linter": VerificationCategory.LINT,
+    "security": VerificationCategory.SECURITY_SCAN,
+    "security_scan": VerificationCategory.SECURITY_SCAN,
+    "dependency": VerificationCategory.DEPENDENCY_CHECK,
+    "dependencies": VerificationCategory.DEPENDENCY_CHECK,
+    "dependency_check": VerificationCategory.DEPENDENCY_CHECK,
+    "deps": VerificationCategory.DEPENDENCY_CHECK,
+    "regression": VerificationCategory.REGRESSION_TESTS,
+    "regression_tests": VerificationCategory.REGRESSION_TESTS,
+    "ui": VerificationCategory.UI_SMOKE,
+    "ui_smoke": VerificationCategory.UI_SMOKE,
+    "e2e": VerificationCategory.UI_SMOKE,
+    "perf": VerificationCategory.PERFORMANCE,
+    "performance": VerificationCategory.PERFORMANCE,
+    "benchmark": VerificationCategory.PERFORMANCE,
+    "benchmarks": VerificationCategory.PERFORMANCE,
+}
+
+_CATEGORY_DURATION_S: dict[VerificationCategory, int] = {
+    VerificationCategory.LINT: 15,
+    VerificationCategory.TYPECHECK: 30,
+    VerificationCategory.DEPENDENCY_CHECK: 30,
+    VerificationCategory.BUILD: 45,
+    VerificationCategory.SECURITY_SCAN: 45,
+    VerificationCategory.UNIT_TESTS: 60,
+    VerificationCategory.REGRESSION_TESTS: 90,
+    VerificationCategory.UI_SMOKE: 90,
+    VerificationCategory.INTEGRATION_TESTS: 120,
+    VerificationCategory.PERFORMANCE: 120,
+}
+
+
+def _norm_posix(path: str) -> str:
+    cleaned = str(path or "").replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _split_argv(command: str) -> list[str]:
+    text = str(command or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return [text]
+
+
+def _manifest_dir(paths: list[str], predicate: Any) -> str | None:
+    """Return '.' if a matching manifest is at root, else shallowest parent dir."""
+    matches = [p for p in paths if predicate(p)]
+    if not matches:
+        return None
+    dirs: list[str] = []
+    for m in matches:
+        parent = PurePosixPath(m).parent.as_posix()
+        dirs.append("." if parent in ("", ".") else parent)
+    if "." in dirs:
+        return "."
+    dirs.sort(key=lambda d: (d.count("/"), len(d), d))
+    return dirs[0]
+
+
+def _rel_to_workdir(path: str, workdir: str) -> str:
+    if workdir in ("", "."):
+        return path
+    prefix = workdir.rstrip("/") + "/"
+    if path.startswith(prefix):
+        return path[len(prefix):]
+    return path
+
+
+def _append_unique_category(
+    categories: list[VerificationCategory], category: VerificationCategory
+) -> None:
+    if category not in categories:
+        categories.append(category)
+
+
+def build_repo_verification_plan(
+    repo_files: Iterable[str],
+    *,
+    changed_paths: Iterable[str] = (),
+    impact_flags: Iterable[str] = (),
+    risk_band: str = "normal",
+    budget_verification_level: str = "targeted",
+    matched_tests: Iterable[str] = (),
+    repo_commands: dict[str, str] | None = None,
+) -> RepoVerificationPlan:
+    """Build a concrete, repository-aware verification plan from repo files & config.
+
+    Detects real project commands across Python, JavaScript/TypeScript, Rust,
+    .NET/C#, and Go ecosystems, incorporates ``.pragent.yaml``
+    ``verification.commands`` overrides, scopes targeted ``matched_tests``,
+    and preserves full risk-escalation semantics from ``plan_verification``.
+    """
+    files = [_norm_posix(f) for f in (repo_files or ()) if str(f or "").strip()]
+    changed = [_norm_posix(p) for p in (changed_paths or ()) if str(p or "").strip()]
+    tests = [_norm_posix(t) for t in (matched_tests or ()) if str(t or "").strip()]
+    band = str(getattr(risk_band, "value", risk_band) or "normal").strip().lower()
+
+    legacy = plan_verification(
+        impact_flags,
+        risk_band=band,
+        budget_verification_level=budget_verification_level,
+    )
+    level = legacy.level
+    notes: list[str] = list(legacy.rationale)
+
+    if level == "none":
+        notes.append("verification level is 'none'; no automated commands scheduled")
+        return RepoVerificationPlan(
+            level="none",
+            categories=[],
+            commands=[],
+            matched_tests=tests,
+            required_isolation="none",
+            estimated_duration_s=0,
+            notes=notes,
+        )
+
+    categories: list[VerificationCategory] = []
+    for raw_cat in legacy.required_categories:
+        for mapped in _LEGACY_CATEGORY_MAP.get(raw_cat, ()):
+            _append_unique_category(categories, mapped)
+
+    # Infer additional categories from changed paths.
+    dep_manifests = {
+        "pyproject.toml", "requirements.txt", "requirements-dev.txt", "poetry.lock",
+        "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+        "cargo.toml", "cargo.lock", "go.mod", "go.sum",
+    }
+    for path in changed:
+        lower = path.lower()
+        name = PurePosixPath(lower).name
+        if name in dep_manifests or name.endswith((".csproj", ".props", "packages.lock.json")):
+            _append_unique_category(categories, VerificationCategory.DEPENDENCY_CHECK)
+        if any(tok in lower for tok in ("auth", "security", "oauth", "rbac", "crypto", "token", "secret")):
+            _append_unique_category(categories, VerificationCategory.SECURITY_SCAN)
+        if lower.endswith((".tsx", ".jsx", ".css", ".scss", ".html", ".vue", ".svelte")):
+            _append_unique_category(categories, VerificationCategory.UI_SMOKE)
+        if any(tok in lower for tok in ("migration", "alembic", "schema", "prisma")):
+            _append_unique_category(categories, VerificationCategory.INTEGRATION_TESTS)
+        if any(tok in lower for tok in ("bench", "perf")):
+            _append_unique_category(categories, VerificationCategory.PERFORMANCE)
+
+    if level == "full":
+        _append_unique_category(categories, VerificationCategory.BUILD)
+        _append_unique_category(categories, VerificationCategory.UNIT_TESTS)
+        _append_unique_category(categories, VerificationCategory.LINT)
+
+    # Ecosystem detection from repository files.
+    py_dir = _manifest_dir(
+        files,
+        lambda p: PurePosixPath(p).name.lower() in (
+            "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "pytest.ini", "pipfile"
+        ),
+    )
+    if py_dir is None and any(p.lower().endswith(".py") for p in files):
+        py_dir = "."
+
+    node_dir = _manifest_dir(
+        files, lambda p: PurePosixPath(p).name.lower() == "package.json"
+    )
+    ts_dir = _manifest_dir(
+        files, lambda p: PurePosixPath(p).name.lower() == "tsconfig.json"
+    )
+    rust_dir = _manifest_dir(
+        files, lambda p: PurePosixPath(p).name.lower() == "cargo.toml"
+    )
+    dotnet_dir = _manifest_dir(
+        files, lambda p: p.lower().endswith((".csproj", ".sln"))
+    )
+    go_dir = _manifest_dir(
+        files, lambda p: PurePosixPath(p).name.lower() == "go.mod"
+    )
+
+    has_pyright = any(PurePosixPath(p).name.lower() == "pyrightconfig.json" for p in files)
+    has_mypy_cfg = any(PurePosixPath(p).name.lower() in ("mypy.ini", ".mypy.ini") for p in files)
+    has_playwright = any("playwright.config" in PurePosixPath(p).name.lower() for p in files)
+    has_vitest = any("vitest.config" in PurePosixPath(p).name.lower() for p in files)
+
+    def _touches_dir(workdir: str | None) -> bool:
+        if workdir is None:
+            return False
+        if not changed or level == "full" or workdir == ".":
+            return True
+        prefix = workdir.rstrip("/") + "/"
+        return any(p.startswith(prefix) or p == workdir for p in changed)
+
+    commands: list[VerificationCommand] = []
+
+    def _add_cmd(
+        category: VerificationCategory,
+        label: str,
+        argv: list[str],
+        *,
+        timeout_s: int = 300,
+        required: bool = True,
+        working_dir: str = ".",
+    ) -> None:
+        _append_unique_category(categories, category)
+        commands.append(
+            VerificationCommand(
+                category=category,
+                label=label,
+                command=" ".join(argv),
+                argv=list(argv),
+                timeout_s=timeout_s,
+                required=required,
+                working_dir=working_dir,
+            )
+        )
+
+    # -- Python commands -----------------------------------------------------
+    if py_dir is not None and _touches_dir(py_dir):
+        py_tests = [t for t in tests if t.lower().endswith(".py")]
+        if level == "targeted" and py_tests:
+            rel_tests = [_rel_to_workdir(t, py_dir) for t in py_tests]
+            _add_cmd(
+                VerificationCategory.UNIT_TESTS,
+                "Python targeted unit tests",
+                ["pytest", "-q", *rel_tests],
+                timeout_s=180,
+                working_dir=py_dir,
+            )
+        else:
+            _add_cmd(
+                VerificationCategory.UNIT_TESTS,
+                "Python unit tests",
+                ["pytest", "-q"],
+                timeout_s=300,
+                working_dir=py_dir,
+            )
+
+        if VerificationCategory.TYPECHECK in categories or has_pyright or has_mypy_cfg:
+            if has_pyright:
+                _add_cmd(
+                    VerificationCategory.TYPECHECK,
+                    "Python typecheck (pyright)",
+                    ["pyright"],
+                    timeout_s=180,
+                    required=VerificationCategory.TYPECHECK in categories or level == "full",
+                    working_dir=py_dir,
+                )
+            else:
+                _add_cmd(
+                    VerificationCategory.TYPECHECK,
+                    "Python typecheck (mypy)",
+                    ["mypy", "."],
+                    timeout_s=180,
+                    required=VerificationCategory.TYPECHECK in categories or level == "full",
+                    working_dir=py_dir,
+                )
+
+        if VerificationCategory.LINT in categories or level == "full":
+            _add_cmd(
+                VerificationCategory.LINT,
+                "Python lint (ruff)",
+                ["ruff", "check", "."],
+                timeout_s=120,
+                required=(level == "full"),
+                working_dir=py_dir,
+            )
+
+        if VerificationCategory.SECURITY_SCAN in categories:
+            _add_cmd(
+                VerificationCategory.SECURITY_SCAN,
+                "Python security scan (bandit)",
+                ["bandit", "-q", "-r", "."],
+                timeout_s=180,
+                working_dir=py_dir,
+            )
+
+        if VerificationCategory.DEPENDENCY_CHECK in categories:
+            _add_cmd(
+                VerificationCategory.DEPENDENCY_CHECK,
+                "Python dependency audit (pip-audit)",
+                ["pip-audit"],
+                timeout_s=180,
+                working_dir=py_dir,
+            )
+
+    # -- JavaScript / TypeScript commands ------------------------------------
+    js_dir = node_dir if node_dir is not None else ts_dir
+    if js_dir is not None and _touches_dir(js_dir):
+        if any(PurePosixPath(p).name.lower() == "pnpm-lock.yaml" for p in files):
+            pm = "pnpm"
+        elif any(PurePosixPath(p).name.lower() == "yarn.lock" for p in files):
+            pm = "yarn"
+        else:
+            pm = "npm"
+
+        if ts_dir is not None:
+            _add_cmd(
+                VerificationCategory.TYPECHECK,
+                "TypeScript typecheck",
+                ["npx", "tsc", "--noEmit"],
+                timeout_s=180,
+                working_dir=ts_dir,
+            )
+
+        if node_dir is not None:
+            _add_cmd(
+                VerificationCategory.BUILD,
+                f"Node build ({pm})",
+                [pm, "run", "build"] if pm != "yarn" else ["yarn", "build"],
+                timeout_s=300,
+                working_dir=node_dir,
+            )
+            js_tests = [
+                t for t in tests
+                if t.lower().endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))
+            ]
+            if level == "targeted" and js_tests:
+                rel_js = [_rel_to_workdir(t, node_dir) for t in js_tests]
+                if has_vitest:
+                    argv = ["npx", "vitest", "run", *rel_js]
+                elif pm == "npm":
+                    argv = ["npm", "test", "--", *rel_js]
+                else:
+                    argv = [pm, "test", *rel_js]
+                _add_cmd(
+                    VerificationCategory.UNIT_TESTS,
+                    f"Node targeted tests ({pm})",
+                    argv,
+                    timeout_s=240,
+                    working_dir=node_dir,
+                )
+            else:
+                _add_cmd(
+                    VerificationCategory.UNIT_TESTS,
+                    f"Node unit tests ({pm})",
+                    [pm, "test"],
+                    timeout_s=300,
+                    working_dir=node_dir,
+                )
+
+            if VerificationCategory.LINT in categories or level == "full":
+                _add_cmd(
+                    VerificationCategory.LINT,
+                    f"Node lint ({pm})",
+                    [pm, "run", "lint"] if pm != "yarn" else ["yarn", "lint"],
+                    timeout_s=120,
+                    required=(level == "full"),
+                    working_dir=node_dir,
+                )
+
+            if VerificationCategory.UI_SMOKE in categories and has_playwright:
+                _add_cmd(
+                    VerificationCategory.UI_SMOKE,
+                    "UI smoke tests (playwright)",
+                    ["npx", "playwright", "test"],
+                    timeout_s=300,
+                    working_dir=node_dir,
+                )
+
+            if VerificationCategory.DEPENDENCY_CHECK in categories:
+                _add_cmd(
+                    VerificationCategory.DEPENDENCY_CHECK,
+                    f"Node dependency audit ({pm})",
+                    [pm, "audit", "--audit-level=high"],
+                    timeout_s=180,
+                    working_dir=node_dir,
+                )
+
+    # -- Rust commands -------------------------------------------------------
+    if rust_dir is not None and _touches_dir(rust_dir):
+        _add_cmd(
+            VerificationCategory.BUILD,
+            "Rust check",
+            ["cargo", "check", "--all-targets"],
+            timeout_s=300,
+            working_dir=rust_dir,
+        )
+        _add_cmd(
+            VerificationCategory.UNIT_TESTS,
+            "Rust unit tests",
+            ["cargo", "test"],
+            timeout_s=300,
+            working_dir=rust_dir,
+        )
+        if VerificationCategory.LINT in categories or level == "full":
+            _add_cmd(
+                VerificationCategory.LINT,
+                "Rust lint (clippy)",
+                ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+                timeout_s=240,
+                required=(level == "full"),
+                working_dir=rust_dir,
+            )
+        if VerificationCategory.DEPENDENCY_CHECK in categories:
+            _add_cmd(
+                VerificationCategory.DEPENDENCY_CHECK,
+                "Rust dependency audit (cargo audit)",
+                ["cargo", "audit"],
+                timeout_s=180,
+                working_dir=rust_dir,
+            )
+
+    # -- .NET / C# commands --------------------------------------------------
+    if dotnet_dir is not None and _touches_dir(dotnet_dir):
+        _add_cmd(
+            VerificationCategory.BUILD,
+            ".NET build",
+            ["dotnet", "build"],
+            timeout_s=300,
+            working_dir=dotnet_dir,
+        )
+        _add_cmd(
+            VerificationCategory.UNIT_TESTS,
+            ".NET tests",
+            ["dotnet", "test"],
+            timeout_s=300,
+            working_dir=dotnet_dir,
+        )
+        if VerificationCategory.LINT in categories or level == "full":
+            _add_cmd(
+                VerificationCategory.LINT,
+                ".NET format verify",
+                ["dotnet", "format", "--verify-no-changes"],
+                timeout_s=180,
+                required=(level == "full"),
+                working_dir=dotnet_dir,
+            )
+
+    # -- Go commands ---------------------------------------------------------
+    if go_dir is not None and _touches_dir(go_dir):
+        _add_cmd(
+            VerificationCategory.BUILD,
+            "Go build",
+            ["go", "build", "./..."],
+            timeout_s=240,
+            working_dir=go_dir,
+        )
+        _add_cmd(
+            VerificationCategory.UNIT_TESTS,
+            "Go tests",
+            ["go", "test", "./..."],
+            timeout_s=300,
+            working_dir=go_dir,
+        )
+        if VerificationCategory.LINT in categories or level == "full":
+            _add_cmd(
+                VerificationCategory.LINT,
+                "Go vet",
+                ["go", "vet", "./..."],
+                timeout_s=120,
+                required=(level == "full"),
+                working_dir=go_dir,
+            )
+
+    # -- Incorporate .pragent.yaml verification.commands overrides -----------
+    if repo_commands:
+        overridden_categories: set[VerificationCategory] = set()
+        for raw_key, raw_cmd in repo_commands.items():
+            cmd_str = str(raw_cmd or "").strip()
+            if not cmd_str or "\n" in cmd_str or "\r" in cmd_str:
+                continue
+            key_norm = str(raw_key or "").strip().lower().replace("-", "_")
+            cat = _COMMAND_KEY_ALIASES.get(key_norm)
+            if cat is None:
+                try:
+                    cat = VerificationCategory(key_norm)
+                except ValueError:
+                    if "security" in key_norm or "sec" in key_norm or "audit" in key_norm:
+                        cat = VerificationCategory.SECURITY_SCAN
+                    elif "dep" in key_norm:
+                        cat = VerificationCategory.DEPENDENCY_CHECK
+                    elif "lint" in key_norm or "format" in key_norm:
+                        cat = VerificationCategory.LINT
+                    elif "type" in key_norm:
+                        cat = VerificationCategory.TYPECHECK
+                    elif "build" in key_norm or "compile" in key_norm:
+                        cat = VerificationCategory.BUILD
+                    elif "integrat" in key_norm:
+                        cat = VerificationCategory.INTEGRATION_TESTS
+                    elif "regress" in key_norm:
+                        cat = VerificationCategory.REGRESSION_TESTS
+                    elif "ui" in key_norm or "e2e" in key_norm or "smoke" in key_norm:
+                        cat = VerificationCategory.UI_SMOKE
+                    elif "perf" in key_norm or "bench" in key_norm:
+                        cat = VerificationCategory.PERFORMANCE
+                    else:
+                        cat = VerificationCategory.UNIT_TESTS
+            _append_unique_category(categories, cat)
+            override_cmd = VerificationCommand(
+                category=cat,
+                label=f"Repo override ({key_norm})",
+                command=cmd_str,
+                argv=_split_argv(cmd_str),
+                timeout_s=300,
+                required=True,
+                working_dir=".",
+            )
+            # Replace auto-detected commands on first override for this category;
+            # keep multiple explicit repo overrides intact.
+            if cat not in overridden_categories:
+                commands = [c for c in commands if c.category is not cat]
+                overridden_categories.add(cat)
+            commands.append(override_cmd)
+            notes.append(f"applied .pragent.yaml verification.commands override for '{cat.value}'")
+
+    if not commands:
+        notes.append("no ecosystem build/test manifests detected; configure verification.commands in .pragent.yaml")
+
+    # Determine required isolation.
+    strict_categories = {
+        VerificationCategory.SECURITY_SCAN,
+        VerificationCategory.INTEGRATION_TESTS,
+        VerificationCategory.DEPENDENCY_CHECK,
+    }
+    flags_lower = {str(f).strip().lower() for f in (impact_flags or ())}
+    if (
+        band in ("high", "critical")
+        or any(c in strict_categories for c in categories)
+        or any(tok in flag for flag in flags_lower for tok in ("untrusted", "auth", "migration", "security"))
+    ):
+        required_isolation = "strict"
+    else:
+        required_isolation = "standard"
+
+    # Estimate duration from planned commands.
+    estimated_duration_s = 0
+    for cmd in commands:
+        base_dur = _CATEGORY_DURATION_S.get(cmd.category, 60)
+        if cmd.category is VerificationCategory.UNIT_TESTS and level == "targeted" and tests:
+            base_dur = 30
+        estimated_duration_s += base_dur
+
+    return RepoVerificationPlan(
+        level=level,
+        categories=categories,
+        commands=commands,
+        matched_tests=tests,
+        required_isolation=required_isolation,
+        estimated_duration_s=estimated_duration_s,
+        notes=notes,
     )
 
 

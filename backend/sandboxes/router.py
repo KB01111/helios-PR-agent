@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
 import logging
 import os
+import platform
+import shutil
+import sys
 import time
 from typing import Any
 
@@ -66,6 +70,231 @@ def _month_key(provider: str) -> str:
     return f"quota:{provider}:{ym}"
 
 
+_EXECUTION_PROVIDERS: tuple[str, ...] = (
+    "vercel_sandbox",
+    "upstash_box",
+    "codesandbox",
+    "local",
+)
+
+_RUNTIME_COMPATIBILITY: dict[str, dict[str, float]] = {
+    "vercel_sandbox": {
+        "node": 1.0,
+        "javascript": 1.0,
+        "typescript": 1.0,
+        "python": 0.85,
+        "go": 0.75,
+        "rust": 0.70,
+        "dotnet": 0.50,
+    },
+    "upstash_box": {
+        "node": 1.0,
+        "javascript": 1.0,
+        "typescript": 1.0,
+        "python": 0.85,
+        "go": 0.80,
+        "rust": 0.75,
+        "dotnet": 0.60,
+    },
+    "codesandbox": {
+        "node": 1.0,
+        "javascript": 1.0,
+        "typescript": 1.0,
+        "python": 0.90,
+        "rust": 0.85,
+        "go": 0.85,
+        "dotnet": 0.75,
+    },
+    "local": {
+        "python": 0.95,
+        "node": 0.85,
+        "javascript": 0.85,
+        "typescript": 0.85,
+        "rust": 0.85,
+        "go": 0.85,
+        "dotnet": 0.85,
+    },
+}
+
+_COST_SCORE: dict[str, float] = {
+    "local": 1.0,
+    "vercel_sandbox": 0.85,
+    "upstash_box": 0.80,
+    "codesandbox": 0.70,
+}
+
+_DEFAULT_RELIABILITY: dict[str, float] = {
+    "vercel_sandbox": 0.80,
+    "upstash_box": 0.80,
+    "codesandbox": 0.80,
+    "local": 0.85,
+}
+
+
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def select_execution_provider(
+    *,
+    quota_remaining: dict[str, float] | None = None,
+    runtime: str = "python",
+    isolation: str = "standard",
+    reliability_scores: dict[str, float] | None = None,
+    estimated_duration_s: float = 60,
+    allow_local: bool = False,
+) -> dict[str, Any]:
+    """Select the highest-scoring execution-capable provider for verification gates.
+
+    Scores available providers across five factors:
+    - quota remaining (0.25)
+    - runtime compatibility (0.25)
+    - historical reliability (0.25)
+    - isolation strength (0.15)
+    - cost efficiency (0.10)
+
+    ``review_only`` is NEVER returned as an execution-capable provider. When no
+    execution-capable provider is eligible, returns ``provider=None`` and
+    ``execution_capable=False`` so verification gates fail closed.
+    """
+    runtime_norm = str(runtime or "python").strip().lower()
+    isolation_norm = str(isolation or "standard").strip().lower()
+    est_s = max(0.0, float(estimated_duration_s or 0.0))
+    reliabilities = reliability_scores or {}
+
+    bwrap_active = (
+        (os.environ.get("HELIOS_LOCAL_SANDBOX") or "").strip().lower() == "bwrap"
+        and platform.system().lower() == "linux"
+        and bool(shutil.which("bwrap"))
+    )
+
+    candidates: list[dict[str, Any]] = []
+    for name in _EXECUTION_PROVIDERS:
+        reasons: list[str] = []
+        eligible = True
+
+        # 1. Availability / configuration checks (never fabricate availability).
+        if name == "local":
+            if not allow_local:
+                eligible = False
+                reasons.append("local_not_allowed")
+            elif isolation_norm == "strict" and not bwrap_active:
+                eligible = False
+                reasons.append("local_lacks_strict_isolation")
+        elif name == "vercel_sandbox":
+            if not _provider_configured("vercel_sandbox"):
+                eligible = False
+                reasons.append("credentials_missing")
+        elif name == "upstash_box":
+            if not _provider_configured("upstash_box"):
+                eligible = False
+                reasons.append("credentials_missing")
+            elif not _module_available("upstash_box"):
+                eligible = False
+                reasons.append("sdk_missing")
+        elif name == "codesandbox":
+            if not _provider_configured("codesandbox"):
+                eligible = False
+                reasons.append("credentials_missing")
+            elif (os.environ.get("HELIOS_CODESANDBOX_EXEC") or "").strip() != "1":
+                eligible = False
+                reasons.append("exec_flag_disabled")
+
+        # 2. Quota scoring & gating.
+        if name == "local":
+            quota_score = 1.0
+        else:
+            if quota_remaining is not None and name in quota_remaining:
+                rem = float(quota_remaining[name])
+            else:
+                rem = float(LIMIT)
+            if rem <= 0.0 or (est_s > 0.0 and rem < est_s):
+                eligible = False
+                reasons.append("insufficient_quota")
+                quota_score = 0.0
+            else:
+                quota_score = min(1.0, max(0.0, rem / float(LIMIT)))
+
+        # 3. Runtime compatibility.
+        runtime_table = _RUNTIME_COMPATIBILITY.get(name, {})
+        runtime_score = float(runtime_table.get(runtime_norm, 0.75))
+
+        # 4. Historical reliability.
+        if name in reliabilities:
+            rel_val = float(reliabilities[name])
+            if rel_val <= 0.0:
+                eligible = False
+                reasons.append("reliability_zero")
+            reliability_score = min(1.0, max(0.0, rel_val))
+        else:
+            reliability_score = _DEFAULT_RELIABILITY.get(name, 0.8)
+
+        # 5. Isolation score.
+        if name == "local":
+            if bwrap_active:
+                isolation_score = 0.90 if isolation_norm == "strict" else 1.0
+            elif isolation_norm == "strict":
+                isolation_score = 0.0
+            elif isolation_norm == "none":
+                isolation_score = 0.90
+            else:
+                isolation_score = 0.55
+        else:
+            isolation_score = 1.0
+
+        # 6. Cost score.
+        cost_score = _COST_SCORE.get(name, 0.75)
+
+        total = (
+            0.25 * quota_score
+            + 0.25 * runtime_score
+            + 0.25 * reliability_score
+            + 0.15 * isolation_score
+            + 0.10 * cost_score
+        )
+        score = round(total, 4) if eligible else 0.0
+        candidates.append(
+            {
+                "provider": name,
+                "score": score,
+                "eligible": eligible,
+                "reasons": reasons,
+                "breakdown": {
+                    "quota": round(quota_score, 4),
+                    "runtime": round(runtime_score, 4),
+                    "reliability": round(reliability_score, 4),
+                    "isolation": round(isolation_score, 4),
+                    "cost": round(cost_score, 4),
+                },
+            }
+        )
+
+    candidates.sort(key=lambda c: (c["eligible"], c["score"], c["provider"]), reverse=True)
+    eligible_candidates = [c for c in candidates if c["eligible"]]
+    if not eligible_candidates:
+        return {
+            "provider": None,
+            "execution_capable": False,
+            "score": 0.0,
+            "candidates": candidates,
+            "fallback_reason": "no_execution_capable_provider_available",
+        }
+
+    winner = eligible_candidates[0]
+    return {
+        "provider": winner["provider"],
+        "execution_capable": True,
+        "score": winner["score"],
+        "candidates": candidates,
+        "fallback_reason": "",
+    }
+
+
 class SandboxRouter:
     """Route PR agent runs to the cheapest available sandbox.
 
@@ -80,6 +309,31 @@ class SandboxRouter:
         self._mem: dict[str, float] = {}
         self.limit = max(1, int(limit if limit is not None else LIMIT))
         self.failover_cutoff = self.limit * FAILOVER_THRESHOLD
+
+    def select_execution_provider(
+        self,
+        *,
+        quota_remaining: dict[str, float] | None = None,
+        runtime: str = "python",
+        isolation: str = "standard",
+        reliability_scores: dict[str, float] | None = None,
+        estimated_duration_s: float = 60,
+        allow_local: bool = False,
+    ) -> dict[str, Any]:
+        """Score execution-capable providers using this router's live quota counters."""
+        if quota_remaining is None:
+            quota_remaining = {
+                p: max(0.0, float(self.limit) - self._get_usage(p))
+                for p in ("vercel_sandbox", "upstash_box", "codesandbox")
+            }
+        return select_execution_provider(
+            quota_remaining=quota_remaining,
+            runtime=runtime,
+            isolation=isolation,
+            reliability_scores=reliability_scores,
+            estimated_duration_s=estimated_duration_s,
+            allow_local=allow_local,
+        )
 
     # -- quota helpers -------------------------------------------------
     def _get_usage(self, provider: str) -> float:

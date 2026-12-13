@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Literal
 
+from pydantic import BaseModel, Field, ValidationError
+
 try:  # cwd=backend
     import store
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
@@ -34,6 +36,8 @@ log = logging.getLogger("pr-agent.tenancy")
 
 __all__ = [
     "Role",
+    "InstallationStatus",
+    "InstallationRecord",
     "TenantContext",
     "normalize_role",
     "sanitize_tenant_id",
@@ -46,17 +50,35 @@ __all__ = [
     "list_members",
     "record_audit",
     "list_audit",
+    "bind_installation",
+    "get_installation",
+    "list_tenant_installations",
+    "list_tenant_repos",
+    "resolve_tenant_for_installation",
+    "resolve_tenant_for_repo",
+    "set_installation_status",
+    "update_installation_permissions",
+    "add_installation_repos",
+    "remove_installation_repos",
+    "handle_repo_transfer",
+    "revoke_tenant",
+    "is_tenant_revoked",
+    "migrate_legacy_to_tenant",
     "agent_tenant",
     "visible_agents",
     "owns_agent",
     "tenant_repo_union",
+    "installation_allowed",
+    "tenant_can_claim_repo",
     "repo_allowed",
 ]
 
 Role = Literal["admin", "member", "viewer"]
+InstallationStatus = Literal["active", "suspended", "deleted"]
 
 DEFAULT_TENANT = "default"
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 
 _TENANT_HEADER = "X-PR-Agent-Tenant"
 _ROLE_HEADER = "X-PR-Agent-Role"
@@ -309,6 +331,796 @@ def list_audit(tenant_id: str, limit: int = 100) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Authoritative Installation-to-Tenant mapping & tenant revocation
+# ---------------------------------------------------------------------------
+
+
+class InstallationRecord(BaseModel):
+    """Authoritative GitHub App installation -> tenant binding stored in Redis."""
+
+    installation_id: int
+    tenant_id: str
+    account_login: str = ""
+    account_type: str = ""
+    status: InstallationStatus = "active"
+    permissions: dict[str, str] = Field(default_factory=dict)
+    repositories: list[str] = Field(default_factory=list)
+    repo_ids: dict[str, int] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=_now_iso)
+    updated_at: str = Field(default_factory=_now_iso)
+    revoked_at: str | None = None
+
+
+def _valid_installation_id(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _valid_repo_id(raw: Any) -> int | None:
+    return _valid_installation_id(raw)
+
+
+def _norm_repo(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if not text or not _REPO_RE.fullmatch(text):
+        return ""
+    owner, name = text.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return ""
+    return text
+
+
+def _require_valid_tenant_id(raw: Any) -> str:
+    tid = str(raw or "").strip()
+    if not tid or tid in (".", "..") or not _TENANT_RE.match(tid):
+        raise ValueError("invalid tenant_id")
+    return tid
+
+
+def _installation_key(installation_id: int) -> str:
+    return f"ghinstrec:{int(installation_id)}"
+
+
+def _tenant_installations_key(tenant_id: str) -> str:
+    return f"ghinst-tenant:{sanitize_tenant_id(tenant_id)}"
+
+
+def _repo_tenant_key(repo: str) -> str:
+    return f"ghrepo-tenant:{repo.strip().lower()}"
+
+
+def _repo_id_key(repo_id: int) -> str:
+    return f"ghrepo-id:{int(repo_id)}"
+
+
+def _tenant_revoked_key(tenant_id: str) -> str:
+    return f"tenantrevoked:{sanitize_tenant_id(tenant_id)}"
+
+
+def _norm_permissions(permissions: dict[str, Any] | None) -> dict[str, str]:
+    if not isinstance(permissions, dict):
+        return {}
+    return {str(k): str(v) for k, v in permissions.items() if str(k).strip()}
+
+
+def _norm_repo_ids(repo_ids: dict[str, int] | None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if not isinstance(repo_ids, dict):
+        return out
+    for raw_repo, raw_id in repo_ids.items():
+        r = _norm_repo(raw_repo)
+        rid = _valid_repo_id(raw_id)
+        if r and rid is not None:
+            out[r] = rid
+    return out
+
+
+def _get_repo_mapping(repo_low: str) -> dict[str, Any] | None:
+    if not repo_low:
+        return None
+    raw = store.rget_json(_repo_tenant_key(repo_low))
+    return raw if isinstance(raw, dict) else None
+
+
+def _get_repo_id_mapping(repo_id: int | None) -> dict[str, Any] | None:
+    rid = _valid_repo_id(repo_id)
+    if rid is None:
+        return None
+    raw = store.rget_json(_repo_id_key(rid))
+    return raw if isinstance(raw, dict) else None
+
+
+def _read_tenant_installation_ids(tenant_id: str) -> list[int]:
+    raw = store.rget_json(_tenant_installations_key(tenant_id))
+    if not isinstance(raw, list):
+        return []
+    seen: set[int] = set()
+    out: list[int] = []
+    for item in raw:
+        iid = _valid_installation_id(item)
+        if iid is not None and iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+    return sorted(out)
+
+
+def _add_tenant_installation_id(tenant_id: str, installation_id: int) -> None:
+    tid = sanitize_tenant_id(tenant_id)
+    with store.key_lock(f"ghinst-tenant-lock:{tid}"):
+        ids = _read_tenant_installation_ids(tid)
+        if installation_id not in ids:
+            ids.append(installation_id)
+            ids.sort()
+            store.rset_json(_tenant_installations_key(tid), ids)
+
+
+def _remove_tenant_installation_id(tenant_id: str, installation_id: int) -> None:
+    tid = sanitize_tenant_id(tenant_id)
+    with store.key_lock(f"ghinst-tenant-lock:{tid}"):
+        ids = [i for i in _read_tenant_installation_ids(tid) if i != installation_id]
+        store.rset_json(_tenant_installations_key(tid), ids)
+
+
+def _write_repo_mappings(rec: InstallationRecord, repos: Iterable[str]) -> None:
+    for r in repos:
+        r_low = _norm_repo(r)
+        if not r_low:
+            continue
+        rid = rec.repo_ids.get(r_low)
+        store.rset_json(
+            _repo_tenant_key(r_low),
+            {
+                "installation_id": rec.installation_id,
+                "tenant_id": rec.tenant_id,
+                "repo_id": rid,
+            },
+        )
+        if rid is not None:
+            store.rset_json(
+                _repo_id_key(rid),
+                {
+                    "repo": r_low,
+                    "installation_id": rec.installation_id,
+                    "tenant_id": rec.tenant_id,
+                },
+            )
+
+
+def _mark_repo_orphaned(
+    repo_low: str,
+    *,
+    repo_id: int | None = None,
+    only_if_installation: int | None = None,
+    transferred_to: str | None = None,
+) -> None:
+    now = _now_iso()
+    if repo_low:
+        existing = _get_repo_mapping(repo_low)
+        if only_if_installation is None or (
+            isinstance(existing, dict) and existing.get("installation_id") == only_if_installation
+        ):
+            payload: dict[str, Any] = {
+                "installation_id": None,
+                "tenant_id": None,
+                "repo_id": repo_id if repo_id is not None else (existing.get("repo_id") if isinstance(existing, dict) else None),
+                "orphaned": True,
+                "revoked_at": now,
+            }
+            if transferred_to:
+                payload["transferred_to"] = transferred_to
+            store.rset_json(_repo_tenant_key(repo_low), payload)
+    rid = _valid_repo_id(repo_id)
+    if rid is not None:
+        existing_id = _get_repo_id_mapping(rid)
+        if only_if_installation is None or (
+            isinstance(existing_id, dict) and existing_id.get("installation_id") == only_if_installation
+        ):
+            store.rset_json(
+                _repo_id_key(rid),
+                {
+                    "repo": transferred_to or repo_low or (str(existing_id.get("repo") or "") if isinstance(existing_id, dict) else ""),
+                    "installation_id": None,
+                    "tenant_id": None,
+                    "orphaned": True,
+                    "revoked_at": now,
+                },
+            )
+
+
+def _evict_tokens_best_effort(installation_ids: Iterable[int]) -> None:
+    try:
+        try:  # cwd=backend
+            import github_app
+        except ImportError:  # pragma: no cover
+            from backend import github_app  # type: ignore[no-redef]
+        for iid in installation_ids:
+            github_app.evict_installation_token(iid)
+    except Exception as exc:
+        log.debug("tenancy: best-effort token eviction skipped (%s)", type(exc).__name__)
+
+
+def is_tenant_revoked(tenant_id: str) -> bool:
+    """True when ``tenant_id`` has been explicitly revoked."""
+    raw = str(tenant_id or "").strip()
+    if not raw:
+        return False
+    tid = sanitize_tenant_id(raw)
+    rev = store.rget_json(_tenant_revoked_key(tid))
+    if isinstance(rev, dict) and rev.get("revoked") is True:
+        return True
+    rec = get_tenant(tid)
+    return bool(isinstance(rec, dict) and rec.get("revoked") is True)
+
+
+def get_installation(installation_id: int) -> InstallationRecord | None:
+    """Fetch the authoritative :class:`InstallationRecord` for ``installation_id``."""
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return None
+    raw = store.rget_json(_installation_key(iid))
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return InstallationRecord.model_validate(raw)
+    except ValidationError:
+        return None
+
+
+def bind_installation(
+    installation_id: int,
+    tenant_id: str,
+    *,
+    account_login: str = "",
+    account_type: str = "",
+    permissions: dict[str, Any] | None = None,
+    repos: list[str] | None = None,
+    repo_ids: dict[str, int] | None = None,
+) -> InstallationRecord:
+    """Create or update the authoritative installation -> tenant binding."""
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        raise ValueError("installation_id must be a positive integer")
+    tid = _require_valid_tenant_id(tenant_id)
+    if is_tenant_revoked(tid):
+        raise ValueError(f"tenant {tid} is revoked")
+
+    ensure_tenant(tid)
+    now = _now_iso()
+
+    with store.key_lock(f"ghinst-lock:{iid}"):
+        existing = get_installation(iid)
+        old_tenant = existing.tenant_id if existing is not None else None
+        old_repos = set(existing.repositories) if existing is not None else set()
+        old_repo_ids = dict(existing.repo_ids) if existing is not None else {}
+
+        next_repo_ids = dict(old_repo_ids) if repos is None else {}
+        incoming_ids = _norm_repo_ids(repo_ids)
+        next_repo_ids.update(incoming_ids)
+
+        if repos is not None:
+            repo_set = {_norm_repo(r) for r in repos}
+            repo_set.update(incoming_ids.keys())
+            repo_set.discard("")
+            # Carry over known repo_ids for retained repos if not explicitly overwritten
+            for r in repo_set:
+                if r not in next_repo_ids and r in old_repo_ids:
+                    next_repo_ids[r] = old_repo_ids[r]
+            next_repos = sorted(repo_set)
+        else:
+            repo_set = set(old_repos)
+            repo_set.update(incoming_ids.keys())
+            repo_set.discard("")
+            next_repos = sorted(repo_set)
+
+        next_perms = (
+            _norm_permissions(permissions)
+            if permissions is not None
+            else (dict(existing.permissions) if existing is not None else {})
+        )
+        rec = InstallationRecord(
+            installation_id=iid,
+            tenant_id=tid,
+            account_login=str(account_login or (existing.account_login if existing else "")).strip(),
+            account_type=str(account_type or (existing.account_type if existing else "")).strip(),
+            status="active",
+            permissions=next_perms,
+            repositories=next_repos,
+            repo_ids={r: next_repo_ids[r] for r in next_repos if r in next_repo_ids},
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
+            revoked_at=None,
+        )
+        store.rset_json(_installation_key(iid), rec.model_dump())
+
+        if old_tenant and old_tenant != tid:
+            _remove_tenant_installation_id(old_tenant, iid)
+        _add_tenant_installation_id(tid, iid)
+
+        # Detach any repos dropped from this installation during re-bind
+        dropped = old_repos - set(rec.repositories)
+        for r in dropped:
+            _mark_repo_orphaned(r, repo_id=old_repo_ids.get(r), only_if_installation=iid)
+
+        _write_repo_mappings(rec, rec.repositories)
+        return rec
+
+
+def list_tenant_installations(tenant_id: str) -> list[InstallationRecord]:
+    """All :class:`InstallationRecord` entries indexed under ``tenant_id``."""
+    tid = sanitize_tenant_id(tenant_id)
+    ids = _read_tenant_installation_ids(tid)
+    if not ids:
+        return []
+    raws = store.rget_json_many([_installation_key(iid) for iid in ids])
+    records: list[InstallationRecord] = []
+    for raw in raws:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            rec = InstallationRecord.model_validate(raw)
+        except ValidationError:
+            continue
+        if rec.tenant_id == tid:
+            records.append(rec)
+    records.sort(key=lambda r: r.installation_id)
+    return records
+
+
+def list_tenant_repos(tenant_id: str) -> set[str]:
+    """Lowercased repos across all *active* installations owned by ``tenant_id``."""
+    tid = sanitize_tenant_id(tenant_id)
+    if is_tenant_revoked(tid):
+        return set()
+    repos: set[str] = set()
+    for rec in list_tenant_installations(tid):
+        if rec.status != "active":
+            continue
+        for r in rec.repositories:
+            clean = _norm_repo(r)
+            if clean:
+                repos.add(clean)
+    return repos
+
+
+def resolve_tenant_for_installation(
+    installation_id: int | None,
+    *,
+    allow_legacy_fallback: bool = False,
+) -> str | None:
+    """Resolve the authoritative tenant for ``installation_id``.
+
+    ONLY resolves from verified stored installation records. Returns ``None`` if
+    the installation is suspended/deleted, its tenant is revoked, or no binding
+    exists (unless ``allow_legacy_fallback=True`` for an *unbound* installation).
+    Never falls back when an installation is known to be suspended/deleted or
+    its tenant is revoked.
+    """
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        if allow_legacy_fallback and not is_tenant_revoked(DEFAULT_TENANT):
+            return DEFAULT_TENANT
+        return None
+    rec = get_installation(iid)
+    if rec is None:
+        if allow_legacy_fallback and not is_tenant_revoked(DEFAULT_TENANT):
+            return DEFAULT_TENANT
+        return None
+    if rec.status != "active":
+        return None
+    if is_tenant_revoked(rec.tenant_id):
+        return None
+    return rec.tenant_id
+
+
+def resolve_tenant_for_repo(
+    repo: str,
+    *,
+    repo_id: int | None = None,
+    installation_id: int | None = None,
+) -> str | None:
+    """Resolve the authoritative tenant owning ``repo`` (failing closed on conflict/orphan/revocation)."""
+    repo_low = _norm_repo(repo)
+    rid = _valid_repo_id(repo_id)
+    iid = _valid_installation_id(installation_id)
+
+    repo_mapping = _get_repo_mapping(repo_low) if repo_low else None
+    id_mapping = _get_repo_id_mapping(rid) if rid is not None else None
+
+    if installation_id is not None:
+        if iid is None:
+            return None
+        inst_rec = get_installation(iid)
+        inst_tid = resolve_tenant_for_installation(iid)
+        if inst_rec is None or inst_tid is None:
+            return None
+        # Reject orphaned records unless explicitly present on this active installation
+        if isinstance(repo_mapping, dict) and repo_mapping.get("orphaned"):
+            if repo_low not in inst_rec.repositories:
+                return None
+        if isinstance(id_mapping, dict) and id_mapping.get("orphaned"):
+            if rid is not None and rid not in inst_rec.repo_ids.values():
+                return None
+        # Reject conflicts with another active installation's mapping
+        for mapping in (repo_mapping, id_mapping):
+            if not isinstance(mapping, dict) or mapping.get("orphaned"):
+                continue
+            m_tid = mapping.get("tenant_id")
+            m_iid = _valid_installation_id(mapping.get("installation_id"))
+            if m_tid and m_tid != inst_tid:
+                if m_iid is None or resolve_tenant_for_installation(m_iid) is not None:
+                    return None
+        # If the installation tracks an explicit repo list, require membership
+        if inst_rec.repositories:
+            in_repos = bool(repo_low and repo_low in inst_rec.repositories)
+            in_ids = bool(rid is not None and rid in inst_rec.repo_ids.values())
+            if not (in_repos or in_ids):
+                return None
+        return inst_tid
+
+    # No installation_id passed: resolve via immutable repo_id first, then repo name
+    if isinstance(id_mapping, dict):
+        if id_mapping.get("orphaned"):
+            return None
+        m_iid = _valid_installation_id(id_mapping.get("installation_id"))
+        m_tid = str(id_mapping.get("tenant_id") or "")
+        resolved = resolve_tenant_for_installation(m_iid)
+        if resolved is None or (m_tid and resolved != m_tid):
+            return None
+        if isinstance(repo_mapping, dict):
+            if repo_mapping.get("orphaned"):
+                return None
+            r_tid = str(repo_mapping.get("tenant_id") or "")
+            if r_tid and r_tid != resolved:
+                return None
+        return resolved
+
+    if isinstance(repo_mapping, dict):
+        if repo_mapping.get("orphaned"):
+            return None
+        m_iid = _valid_installation_id(repo_mapping.get("installation_id"))
+        m_tid = str(repo_mapping.get("tenant_id") or "")
+        resolved = resolve_tenant_for_installation(m_iid)
+        if resolved is None or (m_tid and resolved != m_tid):
+            return None
+        inst_rec = get_installation(m_iid) if m_iid is not None else None
+        if inst_rec is None:
+            return None
+        if inst_rec.repositories and repo_low and repo_low not in inst_rec.repositories:
+            return None
+        return resolved
+
+    return None
+
+
+def set_installation_status(
+    installation_id: int,
+    status: InstallationStatus,
+) -> InstallationRecord | None:
+    """Transition an installation between ``active``, ``suspended``, and ``deleted``."""
+    if status not in ("active", "suspended", "deleted"):
+        raise ValueError(f"invalid installation status: {status!r}")
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return None
+    with store.key_lock(f"ghinst-lock:{iid}"):
+        rec = get_installation(iid)
+        if rec is None:
+            return None
+        # Never reactivate an installation whose tenant is revoked.
+        if status == "active" and is_tenant_revoked(rec.tenant_id):
+            log.warning(
+                "tenancy: refusing to activate installation %d for revoked tenant %s",
+                iid,
+                rec.tenant_id,
+            )
+            return rec
+        now = _now_iso()
+        rec.status = status
+        rec.updated_at = now
+        if status in ("suspended", "deleted"):
+            rec.revoked_at = now
+        else:
+            rec.revoked_at = None
+        store.rset_json(_installation_key(iid), rec.model_dump())
+        if status == "active":
+            _write_repo_mappings(rec, rec.repositories)
+        elif status in ("suspended", "deleted"):
+            _evict_tokens_best_effort([iid])
+        return rec
+
+
+def update_installation_permissions(
+    installation_id: int,
+    permissions: dict[str, Any],
+) -> InstallationRecord | None:
+    """Update granted GitHub App permissions on an installation record."""
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return None
+    with store.key_lock(f"ghinst-lock:{iid}"):
+        rec = get_installation(iid)
+        if rec is None:
+            return None
+        rec.permissions = _norm_permissions(permissions)
+        rec.updated_at = _now_iso()
+        store.rset_json(_installation_key(iid), rec.model_dump())
+        return rec
+
+
+def add_installation_repos(
+    installation_id: int,
+    repos: list[str],
+    repo_ids: dict[str, int] | None = None,
+) -> InstallationRecord | None:
+    """Attach repositories (and optional immutable GitHub repo IDs) to an installation."""
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return None
+    with store.key_lock(f"ghinst-lock:{iid}"):
+        rec = get_installation(iid)
+        if rec is None:
+            return None
+        incoming_ids = _norm_repo_ids(repo_ids)
+        repo_set = set(rec.repositories)
+        added_clean: list[str] = []
+        for raw_r in list(repos or []) + list(incoming_ids.keys()):
+            r = _norm_repo(raw_r)
+            if r:
+                if r not in repo_set:
+                    repo_set.add(r)
+                if r not in added_clean:
+                    added_clean.append(r)
+        rec.repositories = sorted(repo_set)
+        rec.repo_ids.update(incoming_ids)
+        rec.updated_at = _now_iso()
+        store.rset_json(_installation_key(iid), rec.model_dump())
+        if rec.status != "deleted":
+            _write_repo_mappings(rec, added_clean)
+        return rec
+
+
+def remove_installation_repos(
+    installation_id: int,
+    repos: list[str],
+    repo_ids: dict[str, int] | None = None,
+) -> InstallationRecord | None:
+    """Detach repositories from an installation and fail-close their repo mappings."""
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return None
+    with store.key_lock(f"ghinst-lock:{iid}"):
+        rec = get_installation(iid)
+        if rec is None:
+            return None
+        incoming_ids = _norm_repo_ids(repo_ids)
+        to_remove = {_norm_repo(r) for r in (repos or [])}
+        to_remove.update(incoming_ids.keys())
+        to_remove.discard("")
+
+        removed_ids: dict[str, int | None] = {}
+        for r in to_remove:
+            removed_ids[r] = incoming_ids.get(r) or rec.repo_ids.pop(r, None)
+
+        rec.repositories = [r for r in rec.repositories if r not in to_remove]
+        rec.updated_at = _now_iso()
+        store.rset_json(_installation_key(iid), rec.model_dump())
+
+        for r in to_remove:
+            _mark_repo_orphaned(r, repo_id=removed_ids.get(r), only_if_installation=iid)
+        return rec
+
+
+def handle_repo_transfer(
+    old_repo: str,
+    new_repo: str,
+    *,
+    repo_id: int | None = None,
+    new_installation_id: int | None = None,
+) -> dict[str, Any]:
+    """Handle a repository rename or cross-org transfer safely (fail-closed).
+
+    Detaches ``old_repo`` from its prior installation. Rebinds ``new_repo`` ONLY
+    when ``new_installation_id`` resolves to an active, non-revoked tenant;
+    otherwise marks the repo orphaned/revoked so unauthorized access fails closed.
+    """
+    old_low = _norm_repo(old_repo)
+    new_low = _norm_repo(new_repo)
+    rid = _valid_repo_id(repo_id)
+
+    old_mapping = _get_repo_mapping(old_low) if old_low else None
+    id_mapping = _get_repo_id_mapping(rid) if rid is not None else None
+
+    if not old_low and isinstance(id_mapping, dict):
+        old_low = _norm_repo(id_mapping.get("repo"))
+        if old_low:
+            old_mapping = _get_repo_mapping(old_low)
+
+    known_repo_id = rid
+    if known_repo_id is None and isinstance(old_mapping, dict):
+        known_repo_id = _valid_repo_id(old_mapping.get("repo_id"))
+
+    old_inst_id = _valid_installation_id(
+        (old_mapping.get("installation_id") if isinstance(old_mapping, dict) else None)
+        or (id_mapping.get("installation_id") if isinstance(id_mapping, dict) else None)
+    )
+    old_tenant_id = (
+        str(old_mapping.get("tenant_id") or "") if isinstance(old_mapping, dict) else ""
+    ) or (str(id_mapping.get("tenant_id") or "") if isinstance(id_mapping, dict) else "")
+    old_tenant_id_out: str | None = old_tenant_id or None
+
+    # 1. Detach old mapping from previous installation
+    if old_inst_id is not None and old_low:
+        remove_installation_repos(
+            old_inst_id,
+            [old_low],
+            repo_ids={old_low: known_repo_id} if known_repo_id is not None else None,
+        )
+    if old_low:
+        _mark_repo_orphaned(
+            old_low,
+            repo_id=known_repo_id,
+            transferred_to=new_low or None,
+        )
+
+    # 2. Rebind ONLY if new_installation_id is active and bound to a non-revoked tenant
+    target_iid = _valid_installation_id(new_installation_id)
+    target_tenant = resolve_tenant_for_installation(target_iid) if target_iid is not None else None
+    if new_low and target_iid is not None and target_tenant is not None:
+        add_installation_repos(
+            target_iid,
+            [new_low],
+            repo_ids={new_low: known_repo_id} if known_repo_id is not None else None,
+        )
+        return {
+            "old_repo": old_low,
+            "new_repo": new_low,
+            "repo_id": known_repo_id,
+            "old_installation_id": old_inst_id,
+            "old_tenant_id": old_tenant_id_out,
+            "new_installation_id": target_iid,
+            "new_tenant_id": target_tenant,
+            "rebound": True,
+            "orphaned": False,
+        }
+
+    # 3. Otherwise mark orphaned/revoked so unauthorized access fails closed
+    if new_low:
+        _mark_repo_orphaned(new_low, repo_id=known_repo_id)
+    elif known_repo_id is not None:
+        _mark_repo_orphaned("", repo_id=known_repo_id)
+
+    if old_inst_id is not None:
+        _evict_tokens_best_effort([old_inst_id])
+
+    return {
+        "old_repo": old_low,
+        "new_repo": new_low,
+        "repo_id": known_repo_id,
+        "old_installation_id": old_inst_id,
+        "old_tenant_id": old_tenant_id_out,
+        "new_installation_id": target_iid,
+        "new_tenant_id": None,
+        "rebound": False,
+        "orphaned": True,
+    }
+
+
+def revoke_tenant(tenant_id: str, *, reason: str = "revoked") -> dict[str, Any]:
+    """Revoke a tenant, suspend all of its installations, and evict cached tokens."""
+    tid = _require_valid_tenant_id(tenant_id)
+    now = _now_iso()
+    clean_reason = str(reason or "revoked").strip() or "revoked"
+
+    store.rset_json(
+        _tenant_revoked_key(tid),
+        {
+            "tenant_id": tid,
+            "revoked": True,
+            "reason": clean_reason,
+            "revoked_at": now,
+        },
+    )
+    existing = get_tenant(tid) or ensure_tenant(tid)
+    updated_tenant = dict(existing, revoked=True, revoked_at=now, revoked_reason=clean_reason)
+    store.rset_json(_tenant_key(tid), updated_tenant)
+
+    installation_ids: list[int] = []
+    for inst in list_tenant_installations(tid):
+        installation_ids.append(inst.installation_id)
+        if inst.status != "deleted":
+            set_installation_status(inst.installation_id, "suspended")
+
+    _evict_tokens_best_effort(installation_ids)
+
+    return {
+        "tenant_id": tid,
+        "revoked": True,
+        "reason": clean_reason,
+        "revoked_at": now,
+        "installation_ids": installation_ids,
+    }
+
+
+def migrate_legacy_to_tenant(tenant_id: str) -> dict[str, Any]:
+    """Adopt ``default``-owned agents and unbound cached installations into ``tenant_id``."""
+    tid = _require_valid_tenant_id(tenant_id)
+    if tid == DEFAULT_TENANT:
+        raise ValueError("target tenant_id must not be 'default'")
+    if is_tenant_revoked(tid):
+        raise ValueError(f"tenant {tid} is revoked")
+
+    ensure_tenant(tid)
+
+    # 1. Adopt default/unstamped agents without touching other tenants' agents
+    migrated_agents: list[str] = []
+    agent_keys = sorted(store.rkeys("agent:*"))
+    if agent_keys:
+        agent_recs = store.rget_json_many(agent_keys)
+        for key, ag in zip(agent_keys, agent_recs):
+            if not isinstance(ag, dict):
+                continue
+            if agent_tenant(ag) == DEFAULT_TENANT:
+                updated = dict(ag, tenant_id=tid)
+                store.rset_json(key, updated)
+                aid = str(updated.get("id") or key.split("agent:", 1)[-1])
+                migrated_agents.append(aid)
+
+    # 2. Adopt default-bound InstallationRecords
+    migrated_installations: set[int] = set()
+    migrated_repos: set[str] = set()
+    for inst in list_tenant_installations(DEFAULT_TENANT):
+        prev_status = inst.status
+        rec = bind_installation(
+            inst.installation_id,
+            tid,
+            account_login=inst.account_login,
+            account_type=inst.account_type,
+            permissions=inst.permissions,
+            repos=list(inst.repositories),
+            repo_ids=dict(inst.repo_ids),
+        )
+        if prev_status != "active":
+            set_installation_status(inst.installation_id, prev_status)
+        migrated_installations.add(rec.installation_id)
+        migrated_repos.update(rec.repositories)
+
+    # 3. Adopt unbound legacy ghinst:{owner/repo} cache entries
+    cached_keys = sorted(store.rkeys("ghinst:*"))
+    if cached_keys:
+        raw_vals = store.rget_many(cached_keys)
+        by_inst: dict[int, list[str]] = {}
+        for key, raw_val in zip(cached_keys, raw_vals):
+            repo_name = _norm_repo(key.split("ghinst:", 1)[-1])
+            iid = _valid_installation_id(raw_val)
+            if repo_name and iid is not None:
+                by_inst.setdefault(iid, []).append(repo_name)
+        for iid, repo_list in sorted(by_inst.items()):
+            existing = get_installation(iid)
+            if existing is None:
+                rec = bind_installation(iid, tid, repos=repo_list)
+                migrated_installations.add(rec.installation_id)
+                migrated_repos.update(rec.repositories)
+            elif existing.tenant_id == tid:
+                rec = add_installation_repos(iid, repo_list)
+                if rec is not None:
+                    migrated_installations.add(rec.installation_id)
+                    migrated_repos.update(repo_list)
+            # Never steal an installation already bound to a different non-default tenant
+
+    return {
+        "tenant_id": tid,
+        "migrated_agents": migrated_agents,
+        "migrated_installations": sorted(migrated_installations),
+        "migrated_repos": sorted(migrated_repos),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Agent scoping + repo allowance
 # ---------------------------------------------------------------------------
 
@@ -331,16 +1143,21 @@ def visible_agents(ctx: TenantContext, agents: Iterable[Any]) -> list:
     until it creates its own agents.
     """
     items = list(agents or [])
-    if getattr(ctx, "legacy", False) or getattr(ctx, "tenant_id", DEFAULT_TENANT) == DEFAULT_TENANT:
+    tid = getattr(ctx, "tenant_id", DEFAULT_TENANT)
+    if is_tenant_revoked(tid):
+        return []
+    if getattr(ctx, "legacy", False) or tid == DEFAULT_TENANT:
         return items
-    tid = ctx.tenant_id
     return [a for a in items if isinstance(a, dict) and agent_tenant(a) == tid]
 
 
 def owns_agent(ctx: TenantContext, cfg: Any) -> bool:
-    if getattr(ctx, "legacy", False) or getattr(ctx, "tenant_id", DEFAULT_TENANT) == DEFAULT_TENANT:
+    tid = getattr(ctx, "tenant_id", DEFAULT_TENANT)
+    if is_tenant_revoked(tid):
+        return False
+    if getattr(ctx, "legacy", False) or tid == DEFAULT_TENANT:
         return True
-    return agent_tenant(cfg) == ctx.tenant_id
+    return agent_tenant(cfg) == tid
 
 
 def tenant_repo_union(agents_for_tenant: Iterable[Any]) -> set[str]:
@@ -364,8 +1181,73 @@ def tenant_repo_union(agents_for_tenant: Iterable[Any]) -> set[str]:
     return union
 
 
-def repo_allowed(ctx: TenantContext, repo: Any, agents: Iterable[Any]) -> bool:
-    """Whether ``ctx`` may act on ``repo`` given its visible ``agents``."""
-    if getattr(ctx, "legacy", False) or getattr(ctx, "tenant_id", DEFAULT_TENANT) == DEFAULT_TENANT:
+def installation_allowed(ctx: TenantContext, installation_id: int | None) -> bool:
+    """Whether ``ctx`` is permitted to use ``installation_id`` (fail-closed)."""
+    tid = getattr(ctx, "tenant_id", DEFAULT_TENANT)
+    if is_tenant_revoked(tid):
+        return False
+    iid = _valid_installation_id(installation_id)
+    if iid is None:
+        return False
+    rec = get_installation(iid)
+    if getattr(ctx, "legacy", False) or tid == DEFAULT_TENANT:
+        if rec is None:
+            return True
+        return rec.status == "active" and not is_tenant_revoked(rec.tenant_id)
+    return resolve_tenant_for_installation(iid) == tid
+
+
+def _repo_has_authoritative_record(repo_low: str) -> tuple[bool, str | None]:
+    """Return ``(has_record, resolved_tenant_or_none)`` for ``repo_low``."""
+    mapping = _get_repo_mapping(repo_low)
+    if mapping is not None:
+        return True, resolve_tenant_for_repo(repo_low)
+    raw_cached = store.rget(f"ghinst:{repo_low}")
+    cached_iid = _valid_installation_id(raw_cached)
+    if cached_iid is not None and get_installation(cached_iid) is not None:
+        return True, resolve_tenant_for_installation(cached_iid)
+    return False, None
+
+
+def tenant_can_claim_repo(
+    ctx: TenantContext,
+    repo: Any,
+    *,
+    require_installation: bool = False,
+) -> bool:
+    """Whether ``ctx`` may claim/bind ``repo`` in agent configuration.
+
+    Revoked tenants always fail closed. If an installation record exists for
+    ``repo``, a non-legacy tenant can ONLY claim it if that installation is
+    ``active`` and belongs to ``ctx.tenant_id``.
+    """
+    tid = getattr(ctx, "tenant_id", DEFAULT_TENANT)
+    if is_tenant_revoked(tid):
+        return False
+    repo_low = _norm_repo(repo)
+    if not repo_low:
+        return False
+    if getattr(ctx, "legacy", False) or tid == DEFAULT_TENANT:
         return True
-    return str(repo or "").strip().lower() in tenant_repo_union(agents)
+    has_record, resolved = _repo_has_authoritative_record(repo_low)
+    if has_record:
+        return resolved == tid
+    if require_installation:
+        return False
+    return True
+
+
+def repo_allowed(ctx: TenantContext, repo: Any, agents: Iterable[Any] = ()) -> bool:
+    """Whether ``ctx`` may act on ``repo`` given its visible ``agents`` and installations."""
+    tid = getattr(ctx, "tenant_id", DEFAULT_TENANT)
+    if is_tenant_revoked(tid):
+        return False
+    if getattr(ctx, "legacy", False) or tid == DEFAULT_TENANT:
+        return True
+    repo_low = _norm_repo(repo)
+    if not repo_low:
+        return False
+    has_record, resolved = _repo_has_authoritative_record(repo_low)
+    if has_record:
+        return resolved == tid
+    return repo_low in tenant_repo_union(agents)

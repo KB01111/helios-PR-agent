@@ -101,11 +101,24 @@ class AutoReviewConfig(BaseModel):
     ignore_title_keywords: list[str] = Field(default_factory=list, max_length=50)
 
 
+class CrossRepoMemoryConfig(BaseModel):
+    """Cross-repository memory sharing policy (opt-in, disabled by default)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    scope: Literal["repo", "org", "tenant"] = "repo"
+    max_entries: int = Field(default=100, ge=1, le=5000)
+    share_patterns: bool = False
+
+
 class MemoryConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool = True
     auto_approve: bool = False
+    learning_enabled: bool = True
+    cross_repo: CrossRepoMemoryConfig = Field(default_factory=CrossRepoMemoryConfig)
 
 
 class ChatConfig(BaseModel):
@@ -175,7 +188,9 @@ class SpecialistsConfig(BaseModel):
 
     enabled: bool = False
     max_passes: int = Field(default=2, ge=0, le=3)
-    roles: list[str] = Field(default_factory=list, max_length=4)
+    roles: list[str] = Field(default_factory=list, max_length=8)
+    dynamic_selection: bool = True
+    independent_validation: bool = True
 
     @field_validator("max_passes", mode="before")
     @classmethod
@@ -185,6 +200,113 @@ class SpecialistsConfig(BaseModel):
         except (TypeError, ValueError):
             return 2
         return max(0, min(3, n))
+
+
+class WorkflowConfig(BaseModel):
+    """Section 21 Helios workflow execution mode and budget profile."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    mode: Literal["observe", "assist", "auto"] = "assist"
+    profile: Literal["budget", "balanced", "precise", "ultra"] = "balanced"
+
+
+class ExternalReviewsConfig(BaseModel):
+    """Section 21 external bot review ingestion and adaptive wait windows."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    adaptive_collection: bool = True
+    providers: list[str] = Field(
+        default_factory=lambda: ["coderabbit", "codeant", "github_copilot", "sourcery", "qodo"],
+        max_length=30,
+    )
+    initial_wait_s: int = Field(default=90, ge=0, le=600)
+    max_wait_s: int = Field(default=300, ge=0, le=1200)
+    quiet_period_s: int = Field(default=45, ge=0, le=600)
+
+
+class SandboxVerificationConfig(BaseModel):
+    """Section 21 isolated sandbox verification execution controls."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    provider: str = "auto"
+    timeout_s: int = Field(default=600, ge=10, le=3600)
+    allow_network: bool = False
+    commands: list[str] = Field(default_factory=list, max_length=30)
+    image: str | None = None
+
+
+class VerificationConfig(BaseModel):
+    """Section 21 verification rigor, flake retry, and sandbox policy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    level: Literal["auto", "targeted", "full"] = "auto"
+    require_ci_green: bool = True
+    flake_retries: int = Field(default=2, ge=0, le=5)
+    benchmark_perf: bool = False
+    required_categories: list[str] = Field(default_factory=list, max_length=20)
+    sandbox: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
+
+
+class RepairConfig(BaseModel):
+    """Section 21 bounded autonomous repair policy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    mode: Literal["off", "suggest", "auto_commit", "pr_branch"] = "suggest"
+    max_attempts: int = Field(default=2, ge=0, le=10)
+    require_verification: bool = True
+    allowed_paths: list[str] = Field(default_factory=list, max_length=100)
+    forbidden_paths: list[str] = Field(default_factory=list, max_length=100)
+
+
+class MergeGatePolicyConfig(BaseModel):
+    """Section 21 structured merge gate policy (``auto_merge`` defaults to False)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Literal["off", "advisory", "shadow", "required", "enforce"] = "advisory"
+    auto_merge: bool = False
+    require_approvals: int = Field(default=0, ge=0, le=20)
+    require_ci_green: bool = True
+    require_threads_resolved: bool = True
+    require_verification: bool = True
+    require_external_reviews: bool = False
+    require_independent_review: bool = False
+    block_on_severities: list[str] = Field(
+        default_factory=lambda: ["critical", "high"], max_length=10
+    )
+    allow_human_override: bool = True
+
+
+class DependenciesConfig(BaseModel):
+    """Section 21 dependency impact and supply-chain verification settings."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    track_transitives: bool = True
+    max_depth: int = Field(default=3, ge=1, le=10)
+    check_vulnerabilities: bool = True
+    allowed_registries: list[str] = Field(default_factory=list, max_length=50)
+    blocked_packages: list[str] = Field(default_factory=list, max_length=100)
+
+
+def _map_merge_gate_mode_to_legacy(mode: Any) -> Literal["off", "advisory", "required"]:
+    raw = str(mode or "").strip().lower()
+    if raw == "off":
+        return "off"
+    if raw in ("required", "enforce"):
+        return "required"
+    return "advisory"
 
 
 class RepoConfig(BaseModel):
@@ -197,9 +319,15 @@ class RepoConfig(BaseModel):
     path_instructions: list[PathInstruction] = Field(default_factory=list, max_length=50)
     auto_review: AutoReviewConfig = Field(default_factory=AutoReviewConfig)
     merge_gate: Literal["off", "advisory", "required"] = "advisory"
+    merge_gate_policy: MergeGatePolicyConfig = Field(default_factory=MergeGatePolicyConfig)
     # Helios workflow gate: "shadow" (advisory, default) or "enforce" (published
     # readiness additionally requires MERGE_READY). Unset inherits HELIOS_GATE_MODE.
     workflow_gate: Literal["shadow", "enforce"] | None = None
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
+    external_reviews: ExternalReviewsConfig = Field(default_factory=ExternalReviewsConfig)
+    verification: VerificationConfig = Field(default_factory=VerificationConfig)
+    repair: RepairConfig = Field(default_factory=RepairConfig)
+    dependencies: DependenciesConfig = Field(default_factory=DependenciesConfig)
     score_threshold: int = Field(default=85, ge=0, le=100)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     chat: ChatConfig = Field(default_factory=ChatConfig)
@@ -224,7 +352,7 @@ class RepoConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _hoist_nested_reviews(cls, data: Any) -> Any:
-        """Accept CodeRabbit-style `reviews:` nesting alongside flat keys."""
+        """Accept CodeRabbit-style `reviews:` nesting and Section 21 dict `merge_gate:`."""
         if data is None:
             return {}
         if not isinstance(data, dict):
@@ -235,6 +363,17 @@ class RepoConfig(BaseModel):
             for key in ("profile", "path_filters", "path_instructions", "auto_review"):
                 if key not in out and key in reviews:
                     out[key] = reviews[key]
+        # Support Section 21 structured dict `merge_gate: {mode: enforce, auto_merge: false, ...}`
+        # alongside legacy string `merge_gate: "advisory" | "off" | "required"`.
+        raw_mg = out.get("merge_gate")
+        if isinstance(raw_mg, dict):
+            mg_dict = dict(raw_mg)
+            existing_policy = out.get("merge_gate_policy")
+            if isinstance(existing_policy, dict):
+                out["merge_gate_policy"] = {**mg_dict, **existing_policy}
+            else:
+                out["merge_gate_policy"] = mg_dict
+            out["merge_gate"] = _map_merge_gate_mode_to_legacy(mg_dict.get("mode"))
         # Clean invalid/empty tool names rather than failing the whole repo config
         if isinstance(out.get("tools"), list):
             out["tools"] = [
@@ -243,6 +382,14 @@ class RepoConfig(BaseModel):
                 if isinstance(t, str) and _TOOL_RE.fullmatch(t.strip().lower())
             ]
         return out
+
+    @model_validator(mode="after")
+    def _sync_merge_gate_policy(self) -> "RepoConfig":
+        if "merge_gate" in self.model_fields_set and "merge_gate_policy" not in self.model_fields_set:
+            self.merge_gate_policy.mode = self.merge_gate
+        elif "merge_gate_policy" in self.model_fields_set and "merge_gate" not in self.model_fields_set:
+            self.merge_gate = _map_merge_gate_mode_to_legacy(self.merge_gate_policy.mode)
+        return self
 
 
 # Keys accepted at the top level besides RepoConfig fields (CodeRabbit-style
@@ -259,11 +406,18 @@ def _suggest(key: str, candidates: list[str]) -> str:
 def _warn_model_subkeys(prefix: str, value: dict[str, Any], annotation: Any, out: list[str]) -> None:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         sub_known = sorted(annotation.model_fields)
-        for sub_key in value:
+        for sub_key, sub_val in value.items():
             sub_s = str(sub_key)
             if sub_s not in annotation.model_fields:
                 out.append(
                     f"Unknown key `{prefix}.{sub_s}` was ignored{_suggest(sub_s, sub_known)}."
+                )
+            elif isinstance(sub_val, dict):
+                _warn_model_subkeys(
+                    f"{prefix}.{sub_s}",
+                    sub_val,
+                    annotation.model_fields[sub_s].annotation,
+                    out,
                 )
 
 
@@ -293,6 +447,9 @@ def config_warnings(data: Any) -> list[str]:
                     )
                 elif isinstance(sub_val, dict):
                     _warn_model_subkeys(f"reviews.{sub_s}", sub_val, fields[sub_s].annotation, out)
+            continue
+        if key_s == "merge_gate" and isinstance(value, dict):
+            _warn_model_subkeys("merge_gate", value, MergeGatePolicyConfig, out)
             continue
         if key_s not in fields or not isinstance(value, dict):
             continue
@@ -931,12 +1088,19 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
     else:
         raw = RepoConfig.model_validate(config_dict or {}).model_dump(exclude_unset=True)
 
+    # Export structured Section 21 merge_gate policy under `merge_gate:` so
+    # round-tripping preserves both legacy string and structured dict shapes.
+    if "merge_gate_policy" in raw:
+        raw["merge_gate"] = raw.pop("merge_gate_policy")
+
     field_order = (
         "profile",
+        "workflow",
         "merge_gate",
         "workflow_gate",
         "score_threshold",
         "auto_review",
+        "external_reviews",
         "path_filters",
         "path_instructions",
         "memory",
@@ -946,6 +1110,9 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
         "pre_merge_checks",
         "tools",
         "specialists",
+        "verification",
+        "repair",
+        "dependencies",
         "weights",
     )
     ordered: dict[str, Any] = {k: raw[k] for k in field_order if k in raw}
@@ -1228,6 +1395,17 @@ def merge_agent_and_repo_config(
             seen_tools.add(ts)
             combined_tools.append(ts)
 
+    specialists_merged: dict[str, Any] = {
+        "enabled": bool(rc.specialists.enabled),
+        "max_passes": int(rc.specialists.max_passes),
+        "roles": list(rc.specialists.roles),
+    }
+    if "specialists" in repo_set:
+        if "dynamic_selection" in rc.specialists.model_fields_set:
+            specialists_merged["dynamic_selection"] = bool(rc.specialists.dynamic_selection)
+        if "independent_validation" in rc.specialists.model_fields_set:
+            specialists_merged["independent_validation"] = bool(rc.specialists.independent_validation)
+
     return {
         "id": str(agent.get("id") or ""),
         "name": str(agent.get("name") or agent.get("id") or "pr-agent"),
@@ -1236,12 +1414,20 @@ def merge_agent_and_repo_config(
         "autofix": str(agent.get("autofix") or "suggest"),
         "profile": profile,
         "merge_gate": merge_gate,
+        "merge_gate_policy": rc.merge_gate_policy.model_dump(),
         "workflow_gate": rc.workflow_gate if "workflow_gate" in repo_set else agent.get("workflow_gate"),
+        "workflow": rc.workflow.model_dump(),
+        "external_reviews": rc.external_reviews.model_dump(),
+        "verification": rc.verification.model_dump(),
+        "repair": rc.repair.model_dump(),
+        "dependencies": rc.dependencies.model_dump(),
         "score_threshold": score_threshold,
         "memory_enabled": bool(memory_enabled),
         "memory": {
             "enabled": bool(memory_enabled),
             "auto_approve": bool(rc.memory.auto_approve),
+            "learning_enabled": bool(rc.memory.learning_enabled),
+            "cross_repo": rc.memory.cross_repo.model_dump(),
         },
         "chat_enabled": bool(chat_enabled),
         "chat": {"enabled": bool(chat_enabled)},
@@ -1253,7 +1439,7 @@ def merge_agent_and_repo_config(
         "path_instructions": combined_instructions[:50],
         "pre_merge_checks": [c.model_dump() for c in rc.pre_merge_checks],
         "tools": combined_tools[:20],
-        "specialists": rc.specialists.model_dump(),
+        "specialists": specialists_merged,
         "weights": dict(rc.weights),
         "merge_weights": dict(rc.weights),
     }
