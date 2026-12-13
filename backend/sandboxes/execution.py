@@ -520,11 +520,12 @@ def local_sandbox_mode() -> str:
 
 
 def _bwrap_argv(
-    wrapper: str, workspace: Path, cwd: Path, argv: list[str], *, extra_rw: Path | None = None
+    wrapper: str, workspace: Path, cwd: Path, argv: list[str], *, extra_rw: Path | None = None, source_ro: Path | None = None
 ) -> list[str]:
     """Fresh namespaces (incl. network), read-only root, writable workspace (+ private HOME) only."""
     ws = str(workspace)
-    binds = ["--bind", ws, ws]
+    binds = ["--ro-bind", str(source_ro), str(source_ro)] if source_ro is not None else []
+    binds += ["--bind", ws, ws]
     if extra_rw is not None:
         binds += ["--bind", str(extra_rw), str(extra_rw)]
     return [
@@ -785,6 +786,7 @@ class LocalExecutionBackend:
         cwd: Path,
         timeout_s: float,
         capture_bytes: bool = True,
+        source_ro: Path | None = None,
     ) -> tuple[int | None, bytes, bytes, float, bool]:
         """Run argv; returns (exit_code, stdout, stderr, duration, timed_out)."""
         started = time.monotonic()
@@ -794,7 +796,7 @@ class LocalExecutionBackend:
             wrapper = shutil.which("bwrap")
             if wrapper is None or self._workspace_path is None:
                 raise FileNotFoundError("HELIOS_LOCAL_SANDBOX=bwrap but bubblewrap is not installed")
-            argv = _bwrap_argv(wrapper, self._workspace_path, cwd, argv, extra_rw=self._private_home())
+            argv = _bwrap_argv(wrapper, self._workspace_path, cwd, argv, extra_rw=self._private_home(), source_ro=source_ro)
         posix_kwargs: dict[str, Any] = {}
         if os.name == "posix":
             posix_kwargs["start_new_session"] = True  # timeout kills the whole group
@@ -889,7 +891,7 @@ class LocalExecutionBackend:
             self._requested_ref = raw if raw and not Path(raw).expanduser().is_dir() else ""
             argv = [git_exe, "clone", "--depth", "1", "--", src, str(dest)]
             clone_code, _out, err, _dur, timed_out = await self._exec_argv(
-                argv, cwd=workspace, timeout_s=120.0
+                argv, cwd=workspace, timeout_s=120.0, source_ro=Path(src)
             )
             # Check the exit code BEFORE any HEAD read/record: a stale .git
             # left in dest by an earlier clone must never be trusted.

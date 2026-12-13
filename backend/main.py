@@ -757,6 +757,10 @@ async def _handle_issue_comment_trigger(
         matched = _match_comment_agents(agent_configs, repo)
         if not matched:
             return res
+        if res.get("mentions_agent"):
+            policy = await _effective_readiness_config(repo, matched[0], pr_number=pr_number)
+            if not policy["chat_enabled"]:
+                return {**res, "chat_skipped": "disabled-by-repo"}
         sha, head_ref, title = await _fetch_pr_head_meta(repo, pr_number, str(issue.get("title") or ""))
         comment_id = comment.get("id") or delivery or uuid.uuid4().hex[:8]
         action = f"comment:{comment_id}"
@@ -1424,6 +1428,12 @@ async def _handle_chat_mention(
         in_reply_to = None
     path = str(comment.get("path") or "") if is_review_comment else ""
 
+    policy = await _effective_readiness_config(
+        repo, matched[0], pr_number=pr_number, pr_data=pr_obj if is_review_comment and pr_obj.get("base") else None,
+    )
+    if not policy["chat_enabled"]:
+        return {**res, "chat_skipped": "disabled-by-repo"}
+
     tasks.add_task(
         _bg_handle_chat_mention,
         repo,
@@ -1832,10 +1842,10 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
     if not _workflow_enabled() or not head_sha:
         return
     try:  # cwd=backend layout
-        from workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest
+        from workflow.context import SHADOW_FILES_GAP, Ledger, LedgerEvent, StoreAdapter, build_manifest
         from workflow.taskmaster import StoreTaskBackend, TaskMaster
     except ImportError:  # pragma: no cover - repo-root import layout
-        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter, build_manifest  # type: ignore[no-redef]
+        from backend.workflow.context import SHADOW_FILES_GAP, Ledger, LedgerEvent, StoreAdapter, build_manifest  # type: ignore[no-redef]
         from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
     changed_files = payload.get("files") if isinstance(payload, dict) else None
     manifest = build_manifest(
@@ -1844,7 +1854,7 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
         base_sha=base_sha or "",
         head_sha=head_sha,
         changed_files=changed_files if isinstance(changed_files, list) else [],
-        coverage_gaps=["shadow manifest: changed files not enumerated at webhook ingress"],
+        coverage_gaps=[SHADOW_FILES_GAP],
     )
     ledger = Ledger(StoreAdapter(store))
     # Never overwrite a stored manifest for this head with a possibly
@@ -4032,6 +4042,9 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         if str(repo_workflow_gate or "").strip().lower() in ("shadow", "enforce"):
             gate_mode_source = "repo"
         gate_mode_value = gate_mode(repo_workflow_gate)
+    except ValueError:
+        gate_mode_value = "enforce"
+        gate_out = {"status": "ERROR", "blockers": [], "incomplete": ["workflow_gate_error"]}
     except Exception:
         gate_mode_value = "shadow"
 
@@ -4419,7 +4432,7 @@ async def get_repo_config(
     if not target_ref:
         target_ref = "main"
     cfg, source = await review_mod.load_repo_config_with_source(repo, target_ref, token)
-    return {"repo": repo, "config": cfg.model_dump(), "source": source}
+    return {"repo": repo, "config": cfg.model_dump(), "source": source, "filename": cfg._source_filename}
 
 
 @app.get("/repos/{owner}/{name}/pulls")
@@ -4556,7 +4569,7 @@ def get_analytics(
 
     ``history`` carries up to ``history_days`` daily snapshots (oldest first)
     so the dashboard can show trends, not just the current snapshot. Tenant-
-    restricted org-wide views get no history (snapshots are per repo/global).
+    restricted views get no history until snapshot keys include the tenant.
     """
     _require_auth(request)
     clean_repo = (repo or "").strip() or None
@@ -4564,7 +4577,7 @@ def get_analytics(
         raise HTTPException(status_code=400, detail="invalid repository name")
     _actx = _tenant_ctx(request)
     payload = _compute_analytics(clean_repo, _actx)
-    if clean_repo or not _tenant_restricted(_actx):
+    if not _tenant_restricted(_actx):
         scope = clean_repo.lower() if clean_repo else "all"
         _record_analytics_snapshot(scope, payload)
         payload["history"] = _analytics_history(scope, history_days) if history_days else []

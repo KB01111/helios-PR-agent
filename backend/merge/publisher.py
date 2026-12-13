@@ -1341,6 +1341,12 @@ async def publish_readiness(
         gate = "advisory"
     threshold = effective_score_threshold(score_threshold)
     incomplete = [str(s).strip() for s in (incomplete_signals or []) if str(s).strip()]
+    if (gate != "off" and workflow_gate and workflow_gate.get("mode") == "enforce"
+            and workflow_gate.get("status") != "MERGE_READY"):
+        gate = "required"
+        reason = f"workflow_gate:{workflow_gate.get('status') or 'unknown'}"
+        if reason not in incomplete:
+            incomplete.append(reason)
 
     dkey = dm.dirty_key(repo, pr_num)
     captured_dirty_token: str | None = (
@@ -1413,16 +1419,6 @@ async def publish_readiness(
                     and report.band != "blocked"
                     and not incomplete
                 )
-                if (
-                    isinstance(workflow_gate, dict)
-                    and workflow_gate.get("mode") == "enforce"
-                    and workflow_gate.get("status") != "MERGE_READY"
-                ):
-                    passes_gate = False
-                    gate_reason = f"workflow_gate:{workflow_gate.get('status') or 'unknown'}"
-                    if gate_reason not in incomplete:
-                        incomplete = [*incomplete, gate_reason]
-
                 own_client = client is None
                 http = client or gh_http.client(timeout=20.0)
                 try:
@@ -1637,6 +1633,29 @@ async def recompute_pr_readiness(
     return result
 
 
+def _persist_enumerated_manifest(repo: str, pr_num: int, head_sha: str, signals: Any) -> None:
+    paths = getattr(signals, "manifest_files", None)
+    if paths is None or not head_sha or "files" in signals.incomplete_signals:
+        return
+    try:
+        from workflow.context import SHADOW_FILES_GAP, Ledger, StoreAdapter, build_manifest, manifest_key
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.context import SHADOW_FILES_GAP, Ledger, StoreAdapter, build_manifest, manifest_key
+
+    ledger = Ledger(StoreAdapter(store))
+    raw = store.rget_json(manifest_key(repo, pr_num, head_sha))
+    base_sha = signals.base_sha
+    if raw is not None:
+        # File enumeration repairs only the webhook placeholder, never other gaps.
+        previous = ledger.load_manifest(repo, pr_num, head_sha)
+        if previous.coverage_gaps != [SHADOW_FILES_GAP] or "coverage" in raw:
+            return
+        base_sha = base_sha or previous.base_sha
+    ledger.persist_manifest(build_manifest(
+        repo=repo, pr_number=pr_num, head_sha=head_sha, base_sha=base_sha, changed_files=paths,
+    ))
+
+
 def _manifest_complete(repo: str, pr_num: int, head_sha: str) -> bool:
     """True only when a stored, hash-valid manifest for ``head_sha`` reports no gaps."""
     try:
@@ -1653,7 +1672,11 @@ def _manifest_complete(repo: str, pr_num: int, head_sha: str) -> bool:
     if coverage is not None:
         return bool(getattr(coverage, "complete", False))
     raw = store.rget_json(manifest_key(repo, pr_num, head_sha))
-    if isinstance(raw, dict) and isinstance(raw.get("coverage"), dict):
+    if not isinstance(raw, dict) or raw.get("context_hash") != manifest.context_hash:
+        return False
+    if (manifest.repo.lower(), manifest.pr_number, manifest.head_sha.lower()) != (repo.lower(), pr_num, head_sha.lower()):
+        return False
+    if isinstance(raw.get("coverage"), dict):
         return bool(raw["coverage"].get("complete"))
     return True
 
@@ -1675,9 +1698,10 @@ def _enforced_workflow_gate(
         from workflow.gate import gate_from_merge_signals, gate_mode
     except ImportError:  # pragma: no cover - repo-root import layout
         from backend.workflow.gate import gate_from_merge_signals, gate_mode  # type: ignore[no-redef]
-    if gate_mode(cfg.get("workflow_gate")) != "enforce" or not head_sha:
-        return None
     try:
+        if gate_mode(cfg.get("workflow_gate")) != "enforce":
+            return None
+        _persist_enumerated_manifest(repo, pr_num, head_sha, signals)
         review_complete = _reviewed_head_matches(repo, pr_num, head_sha)
         decision = gate_from_merge_signals(
             signals,

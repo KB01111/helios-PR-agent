@@ -96,7 +96,8 @@ def test_restricted_tenant_repo_and_org_scope_guards(client):
     # Org memory follows the GitHub orgs that own the tenant's enabled repos.
     assert client.get("/orgs/acme/memory", headers=a).status_code == 200
     assert client.get("/orgs/otherorg/memory", headers=a).status_code == 403
-    assert client.get("/analytics?repo=acme/x", headers=a).status_code == 200
+    analytics = client.get("/analytics?repo=acme/x", headers=a)
+    assert analytics.status_code == 200 and analytics.json()["history"] == []
     assert client.get("/analytics?repo=other/y", headers=a).status_code == 403
 
 

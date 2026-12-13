@@ -298,7 +298,9 @@ def gate_mode(repo_value: Any = None) -> str:
     import os
 
     for raw in (repo_value, os.environ.get("HELIOS_GATE_MODE")):
-        value = str(raw or "").strip().lower()
+        value = "" if raw is None else str(raw).strip().lower()
+        if value and value not in GATE_MODES:
+            raise ValueError("workflow gate mode must be shadow or enforce")
         if value in GATE_MODES:
             return value
     return "shadow"

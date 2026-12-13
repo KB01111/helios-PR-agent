@@ -80,7 +80,7 @@ UNTRUSTED_INPUT_POLICY = (
 )
 
 _LABEL_RE = re.compile(r"[^a-z0-9-]+")
-_FENCE_RE = re.compile(r"</?\s*untrusted-[^>]*>", re.IGNORECASE)
+_FENCE_RE = re.compile(r"</?\s*untrusted-[^<>]*>?", re.IGNORECASE)
 
 
 def untrusted_block(label: str, text: str) -> str:

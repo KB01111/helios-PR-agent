@@ -1855,3 +1855,48 @@ def test_safety_reasons_sanitise_attacker_controlled_paths():
     files = [{"filename": ".github/workflows/x`](https://evil.example)\n.yml", "patch": "+a"}]
     reasons = _safety_reasons("t", files)
     assert reasons and "](" not in reasons[0] and "\n" not in reasons[0]
+
+
+@pytest.mark.parametrize("auth_kind", ["app", "pat"])
+def test_invalid_workflow_mode_blocks_advisory_publication(auth_kind, monkeypatch):
+    from workflow.gate import gate_mode
+
+    monkeypatch.setenv("HELIOS_GATE_MODE", "enfroce")
+    with pytest.raises(ValueError):
+        gate_mode(None)
+    assert gate_mode("shadow") == "shadow"
+
+    def handler(request):
+        return httpx.Response(200, json=[]) if request.method == "GET" else httpx.Response(201, json={"id": 123})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await recompute_pr_readiness(
+                REPO, 9, agent_config={"merge_gate": "advisory"}, github_token="tok", auth_kind=auth_kind,
+                pr_data={"head": {"sha": SHA}}, diff_files=[], client=client,
+            )
+
+    result = asyncio.run(run())
+    assert result["workflow_gate"]["status"] == "ERROR"
+    if auth_kind == "app":
+        assert result["check_run"]["conclusion"] == "failure"
+    else:
+        assert result["commit_status"]["state"] == "failure"
+
+
+def test_enumeration_upgrades_only_complete_shadow_manifest(monkeypatch):
+    import main
+    from merge import publisher
+    from workflow.context import Ledger, StoreAdapter
+
+    monkeypatch.setenv("HELIOS_WORKFLOW_ENABLED", "1")
+    main._workflow_shadow_hook(REPO, 9, SHA, "base", {})
+    for count in (2, 1):
+        asyncio.run(recompute_pr_readiness(
+            REPO, 9, agent_config={"workflow_gate": "enforce"}, publish=False, github_token="",
+            pr_data={"head": {"sha": SHA}, "changed_files": count}, diff_files=[{"filename": "doc.md"}],
+        ))
+        assert publisher._manifest_complete(REPO, 9, SHA) is (count == 1)
+    main._workflow_shadow_hook(REPO, 9, SHA, "base", {})
+    manifest = Ledger(StoreAdapter(store)).load_manifest(REPO, 9, SHA)
+    assert manifest.changed_files == ["doc.md"] and not manifest.coverage_gaps

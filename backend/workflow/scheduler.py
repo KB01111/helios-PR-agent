@@ -149,7 +149,7 @@ def github_fetcher(
     head_sha: str | None = None,
     own_logins: Iterable[str] | None = None,
 ) -> Callable[[], Awaitable[tuple[list[dict[str, Any]], dict[str, ProviderState]]]]:
-    """Fetcher returning ``(rows, provider_states)`` for reviews + review comments (newest 100 each)."""
+    """Fetcher returning ``(rows, provider_states)`` for reviews + review comments (all pages)."""
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -160,13 +160,23 @@ def github_fetcher(
         reviews: list[dict[str, Any]] = []
         comments: list[dict[str, Any]] = []
         for path, bucket in (("reviews", reviews), ("comments", comments)):
-            resp = await http.get(
-                f"{_GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/{path}",
-                headers=headers,
-                params={"per_page": 100},
-            )
-            if resp.status_code == 200 and isinstance(resp.json(), list):
-                bucket.extend(r for r in resp.json() if isinstance(r, dict))
+            endpoint = f"{_GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/{path}"
+            url = endpoint
+            for page in range(100):
+                resp = await http.get(url, headers=headers, params={"per_page": 100} if page == 0 else None)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"GitHub {path} collection failed: HTTP {resp.status_code}")
+                rows = resp.json()
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    raise ValueError(f"Invalid GitHub {path} page")
+                bucket.extend(rows)
+                url = resp.links.get("next", {}).get("url")
+                if not url:
+                    break
+                if not url.startswith(_GITHUB_API + "/"):
+                    raise ValueError(f"Unexpected GitHub {path} pagination URL")
+            else:
+                raise RuntimeError(f"Incomplete GitHub {path} coverage: page limit reached")
         states = _derive_provider_states(
             reviews, comments, head_sha=head_sha, own_logins=own_logins,
         )
@@ -220,7 +230,6 @@ async def run_collection(
         collect_kwargs["expected_providers"] = list(expected_providers)
     result = await collect_fn(fetcher, **collect_kwargs)
     summary = _summarize(result, head_sha)
-    st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     try:
         from .context import Ledger, LedgerEvent, StoreAdapter
 
@@ -243,6 +252,8 @@ async def run_collection(
         )
     except Exception as exc:
         log.debug("collector ledger append failed for %s#%s (%s)", repo, pr_number, type(exc).__name__)
+        raise
+    st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     pkey = pending_key(repo, pr_number)
     raw_current = st.rget(pkey)
     if raw_current is not None:

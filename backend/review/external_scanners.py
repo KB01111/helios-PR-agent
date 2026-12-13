@@ -285,6 +285,16 @@ def run_external_scanners(
                         f"scanner: `{tool}` exited {getattr(proc, 'returncode', '?')} without a readable SARIF report."
                     )
                 continue
+            if tool == "semgrep" and (proc.returncode != 0 or any(
+                invocation.get("executionSuccessful") is False
+                or any(n.get("level") == "error" for n in invocation.get("toolExecutionNotifications", []))
+                for run_data in sarif.get("runs", [])
+                for invocation in run_data.get("invocations", [])
+            )):
+                status[tool] = "failed"
+                if logs is not None:
+                    logs.append(f"scanner: `semgrep` scan incomplete (exit {proc.returncode}); results omitted.")
+                continue
             tool_hits = findings_from_sarif(sarif, tool=tool, added_lines=added, root=str(src))
             status[tool] = "ran"
             if logs is not None:

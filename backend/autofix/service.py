@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import difflib
+import html
 import logging
 import re
 import uuid
@@ -359,8 +360,10 @@ async def _generate_llm_edits(
     if mem_lines:
         parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
     parts.append(
-        "Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n"
-        + llm_router.untrusted_block("file-content", f"```\n{numbered}\n```")
+        "Current file content (with line numbers for reference only; omit line numbers in old_text/new_text). "
+        "Decode &lt; and &gt; to < and >, then &amp; to &, exactly once to recover the literal source "
+        "for old_text. Preserve whitespace and return unescaped source in both fields:\n"
+        + llm_router.untrusted_block("file-content", f"```\n{html.escape(numbered, quote=False)}\n```")
     )
 
     messages = [

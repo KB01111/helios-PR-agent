@@ -56,6 +56,9 @@ function gateTone(status: string | undefined): "success" | "danger" | "warning" 
 }
 
 export function IntelligencePage({ active }: { active: boolean }) {
+  const backend = useApp((s) => s.backendUrl);
+  const session = useApp((s) => s.secrets.api);
+  const fieldId = React.useId();
   const picked = useApp((s) => s.pickedRepos);
   const [repo, setRepo] = React.useState("");
   const [pr, setPr] = React.useState("");
@@ -72,15 +75,18 @@ export function IntelligencePage({ active }: { active: boolean }) {
     setRepo((cur) => (!cur.trim() && picked.length ? picked[0] : cur));
   }, [picked]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     wfReqRef.current += 1;
-  }, [repo, pr]);
+    setWf(null);
+    setWfMsg("Enter a repository and PR number to load its workflow state.");
+  }, [repo, pr, backend, session]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     askReqRef.current += 1;
+    setAnswer(null);
     askingRef.current = false;
     setAsking(false);
-  }, [repo]);
+  }, [repo, backend, session]);
 
   React.useEffect(
     () => () => {
@@ -168,11 +174,11 @@ export function IntelligencePage({ active }: { active: boolean }) {
         }
       >
         <FieldGrid>
-          <Field label="Repository" hint="owner/name">
-            <Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" />
+          <Field htmlFor={`${fieldId}-repo`} label="Repository" hint="owner/name">
+            <Input id={`${fieldId}-repo`} value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" />
           </Field>
-          <Field label="Pull request">
-            <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/[^0-9]/g, ""))} placeholder="123" inputMode="numeric" />
+          <Field htmlFor={`${fieldId}-pr`} label="Pull request">
+            <Input id={`${fieldId}-pr`} value={pr} onChange={(e) => setPr(e.target.value.replace(/[^0-9]/g, ""))} placeholder="123" inputMode="numeric" />
           </Field>
         </FieldGrid>
 
@@ -224,9 +230,9 @@ export function IntelligencePage({ active }: { active: boolean }) {
           </ButtonRow>
         }
       >
-        <Field label="Question">
+        <Field htmlFor={`${fieldId}-question`} label="Question">
           <Input
-            value={question}
+            id={`${fieldId}-question`} value={question}
             onChange={(e) => setQuestion(e.target.value)}
             placeholder="Where is merge readiness computed?"
             onKeyDown={(e) => {

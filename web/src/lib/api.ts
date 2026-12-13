@@ -562,6 +562,7 @@ export interface RepoConfig {
   repo: string;
   config: Record<string, unknown>;
   source: "repo" | "default";
+  filename?: string | null;
 }
 
 export interface MemoryEntry {

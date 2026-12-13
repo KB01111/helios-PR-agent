@@ -61,6 +61,9 @@ PAYLOAD_STRING_CAP = 2000
 # ---------------------------------------------------------------------------
 
 
+SHADOW_FILES_GAP = "shadow manifest: changed files not enumerated at webhook ingress"
+
+
 def manifest_key(repo: str, pr_number: int, head_sha: str) -> str:
     return f"wfmanifest:{str(repo).lower()}:{int(pr_number)}:{str(head_sha).lower()}"
 
