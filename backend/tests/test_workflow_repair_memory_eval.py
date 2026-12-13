@@ -111,6 +111,55 @@ def test_select_roles_fix_verifier_and_learning_rules():
     assert "learning_agent" not in specialists.select_roles(risk_band="low")  # nosec B101
 
 
+# -- path classification + pass planning ------------------------------------
+
+def test_classify_paths_scores_security_workflow_and_db():
+    assert specialists.classify_paths(["backend/auth.py"])[0] == "high"  # nosec B101
+    assert specialists.classify_paths([".github/workflows/ci.yml"])[0] == "high"  # nosec B101
+    band, flags = specialists.classify_paths(
+        ["backend/auth.py", ".github/workflows/ci.yml", "db/migrations/01.sql"]
+    )
+    assert band == "critical"  # nosec B101
+    assert {"auth", "security_sensitive", "workflow", "db", "public_api"} <= flags  # nosec B101
+
+
+def test_classify_paths_docs_only_never_raises_risk():
+    # A docs/test-only PR is not a security surface no matter how many files it touches.
+    assert specialists.classify_paths(["docs/a.md", "README.md", "tests/test_a.py"])[0] == "low"  # nosec B101
+
+
+def test_focus_roles_reflect_diff_even_without_budget():
+    roles = specialists.focus_roles(risk_band="high", flags={"auth", "public_api"})
+    assert roles == ["security_reviewer"]  # nosec B101
+    assert specialists.focus_roles(risk_band="low", flags={"docs"}) == []  # nosec B101
+
+
+def test_plan_specialist_passes_is_capped_and_prioritised():
+    # Three roles justify a pass, the repo budget allows two: security wins.
+    planned = specialists.plan_specialist_passes(
+        risk_band="high", flags={"auth", "perf", "public_api"}, max_passes=2
+    )
+    assert planned == ["security_reviewer", "performance_reviewer"]  # nosec B101
+    # Critical adds one (never above 3); partial runs are capped at one.
+    three = specialists.plan_specialist_passes(
+        risk_band="critical", flags={"auth", "perf", "db"}, max_passes=3
+    )
+    assert three == ["security_reviewer", "performance_reviewer", "test_and_regression_agent"]  # nosec B101
+    assert specialists.plan_specialist_passes(
+        risk_band="critical", flags={"auth", "perf", "db"}, max_passes=3, partial=True
+    ) == ["security_reviewer"]  # nosec B101
+
+
+def test_plan_specialist_passes_zero_budget_and_allow_list():
+    assert specialists.plan_specialist_passes(risk_band="high", flags={"auth"}, max_passes=0) == []  # nosec B101
+    assert specialists.plan_specialist_passes(
+        risk_band="high", flags={"auth"}, max_passes=2, roles=["performance_reviewer"]
+    ) == []  # nosec B101
+    assert specialists.plan_specialist_passes(
+        risk_band="high", flags={"auth", "perf"}, max_passes=2, roles=["performance_reviewer"]
+    ) == ["performance_reviewer"]  # nosec B101
+
+
 # ---------------------------------------------------------------------------
 # repair
 # ---------------------------------------------------------------------------
@@ -268,6 +317,63 @@ def test_repair_pending_outcome_not_repeated_failure_baseline():
         _outcome(iteration=3, progress=True, failure_signature="sig-b", ci_state="failed"))
     assert third.action == repair.LoopAction.CONTINUE  # nosec B101
     assert loop.last_completed_outcome.failure_signature == "sig-b"  # nosec B101
+
+
+# ---------------------------------------------------------------------------
+# repair: independent verifier (autofix fix loop)
+# ---------------------------------------------------------------------------
+
+def test_repair_verifier_unknown_keeps_ci_rules():
+    # ci_state unavailable + no verifier verdict is still "cannot claim success".
+    decision = _loop().record(_outcome(iteration=1, progress=True))
+    assert decision.action == repair.LoopAction.STOP  # nosec B101
+    assert decision.reason == "verification_unavailable"  # nosec B101
+
+
+def test_repair_verifier_rejection_retries_while_budget_remains():
+    decision = _loop(max_iterations=3).record(
+        _outcome(iteration=1, progress=True, ci_state="unavailable", independent_verification=False)
+    )
+    assert decision.action == repair.LoopAction.CONTINUE  # nosec B101
+    assert decision.reason == "verifier_rejected"  # nosec B101
+
+
+def test_repair_verifier_rejection_at_cap_stops():
+    decision = _loop(max_iterations=2).record(
+        _outcome(iteration=2, progress=True, ci_state="unavailable", independent_verification=False)
+    )
+    assert decision.action == repair.LoopAction.STOP  # nosec B101
+    assert decision.reason == "max_iterations"  # nosec B101
+
+
+def test_repair_verifier_rejection_repeated_signature_stops():
+    loop = _loop(max_iterations=5)
+    loop.record(_outcome(iteration=1, progress=True, ci_state="unavailable",
+                         independent_verification=False, failure_signature="same objection"))
+    second = loop.record(_outcome(iteration=2, progress=True, ci_state="unavailable",
+                                  independent_verification=False, failure_signature="same objection"))
+    assert second.action == repair.LoopAction.STOP  # nosec B101
+    assert second.reason == "repeated_failure"  # nosec B101
+
+
+def test_repair_verifier_accepts_over_unavailable_ci():
+    # The verifier is evidence of its own: a verified iteration is not blocked
+    # by a CI that never ran, but it still cannot resolve findings by itself.
+    decision = _loop().record(
+        _outcome(iteration=1, verified=True, progress=True, ci_state="unavailable",
+                 independent_verification=True, remaining_open=0)
+    )
+    assert decision.action == repair.LoopAction.STOP  # nosec B101
+    assert decision.reason == "all_verified"  # nosec B101
+
+
+def test_repair_budget_exhausted_beats_verifier_retry():
+    decision = _loop(max_iterations=5).record(
+        _outcome(iteration=1, progress=True, ci_state="unavailable",
+                 independent_verification=False, budget_exhausted=True)
+    )
+    assert decision.action == repair.LoopAction.STOP  # nosec B101
+    assert decision.reason == "budget_exhausted"  # nosec B101
 
 
 # ---------------------------------------------------------------------------

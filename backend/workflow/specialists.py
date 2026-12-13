@@ -17,7 +17,11 @@ __all__ = [
     "ROLE_TABLE",
     "ROLE_ORDER",
     "ROLE_DESCRIPTIONS",
+    "REVIEW_PASS_ROLES",
     "select_roles",
+    "classify_paths",
+    "focus_roles",
+    "plan_specialist_passes",
 ]
 
 #: Canonical mission-role table, in activation/reporting order.
@@ -123,3 +127,159 @@ def select_roles(
         selected.add("learning_agent")
 
     return [role for role in ROLES if role in selected]
+
+
+#: Roles that own a *separate* focused review pass (their own prompt and LLM
+#: call). Listed in dispatch priority order -- security first, because a missed
+#: security defect costs more than a missed style suggestion. The remaining
+#: mission roles are served by stages that already exist: ``correctness_reviewer``
+#: is the general Pass B, ``finding_validator`` and ``review_aggregator`` are
+#: Pass C plus ``findings.unify``, ``coding_agent`` is the autofix engine,
+#: ``independent_fix_verifier`` is ``autofix.verify``, ``learning_agent`` is repo
+#: memory, and ``risk_and_task_planner`` is the caller of this module.
+REVIEW_PASS_ROLES: tuple[str, ...] = (
+    "security_reviewer",
+    "performance_reviewer",
+    "test_and_regression_agent",
+    "architecture_reviewer",
+)
+
+# Path-classifier flags (``impact.classify_path``) translated into the flag
+# vocabulary ``select_roles`` understands. Kept explicit so the two never drift.
+# ``public_api`` stays descriptive on purpose: every non-test change carries it,
+# so it must not by itself trigger the architecture and regression roles.
+_PATH_FLAG_TO_ROLE_FLAGS: dict[str, tuple[str, ...]] = {
+    "auth": ("auth", "security_sensitive"),
+    "security_sensitive": ("auth", "security_sensitive"),
+    "workflow": ("workflow",),
+    "db": ("db_migration",),
+    "perf": ("perf_sensitive",),
+    "broad_change": ("api_change",),
+}
+
+#: Security contributions are scored per *family*, not per flag: one file sets
+#: both ``auth`` and ``security_sensitive`` and must not count twice. Named
+#: apart from ``_SECURITY_FLAGS`` (above), which drives role selection and also
+#: covers workflow/permission paths.
+_PATH_SECURITY_FLAGS = frozenset({"auth", "security_sensitive"})
+_FAMILY_SCORES: tuple[tuple[frozenset[str], int], ...] = (
+    (_PATH_SECURITY_FLAGS, 25),
+    (frozenset({"workflow"}), 30),
+    (frozenset({"db"}), 25),
+    (frozenset({"perf"}), 15),
+    (frozenset({"public_api"}), 10),
+)
+
+#: A change touching this many non-test/doc files counts as a broad surface,
+#: which is when the architecture role has something to say from paths alone.
+_BROAD_CHANGE_FILES = 5
+
+_BAND_BOUNDS: tuple[tuple[int, str], ...] = ((45, "critical"), (30, "high"), (15, "normal"))
+
+
+def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
+    """Deterministic ``(risk_band, flags)`` for a set of changed paths.
+
+    Path-only classification: it answers "which kinds of file does this change
+    touch", never "how risky is this code". Importers, coverage and symbol
+    churn require file texts and stay with ``impact.analyze_impact`` -- an
+    incomplete index must never masquerade as a confident risk number here.
+
+    Flags are ``impact.classify_path``'s flags (``auth``, ``security_sensitive``,
+    ``workflow``, ``db``, ``ui``, ``perf``, ``test``, ``docs``) plus
+    ``public_api`` for any non-test, non-doc file and ``broad_change`` when at
+    least :data:`_BROAD_CHANGE_FILES` such files changed. A PR that only touches
+    docs or tests is always ``low``.
+    """
+    from .impact import classify_path  # local import: impact imports context
+
+    flags: set[str] = set()
+    changed_code_files = 0
+    for raw in paths or ():
+        path = str(raw or "").strip()
+        if not path:
+            continue
+        kind, path_flags = classify_path(path)
+        flags |= path_flags
+        if kind not in ("test", "docs"):
+            changed_code_files += 1
+            flags.add("public_api")
+    if changed_code_files >= _BROAD_CHANGE_FILES:
+        flags.add("broad_change")
+
+    score = sum(points for family, points in _FAMILY_SCORES if flags & family)
+    score = max(0, min(100, score))
+    band = "low"
+    for threshold, name in _BAND_BOUNDS:
+        if score >= threshold:
+            band = name
+            break
+    return band, flags
+
+
+def _role_flags(flags: Iterable[str] | str) -> set[str]:
+    """Translate path-classifier flags into ``select_roles``' vocabulary."""
+    role_flags: set[str] = set()
+    for flag in _norm_flags(flags):
+        role_flags.update(_PATH_FLAG_TO_ROLE_FLAGS.get(flag, ()))
+    return role_flags
+
+
+def focus_roles(*, risk_band: str, flags: Iterable[str] | str = ()) -> list[str]:
+    """Roles whose guidance belongs in the (free) single review prompt.
+
+    Unbounded by the pass budget: this is guidance text, not extra LLM calls.
+    Returned in :data:`REVIEW_PASS_ROLES` priority order.
+    """
+    band = str(getattr(risk_band, "value", risk_band) or "").strip().lower()
+    selected = select_roles(risk_band=band, flags=_role_flags(flags))
+    return [role for role in REVIEW_PASS_ROLES if role in selected]
+
+
+def plan_specialist_passes(
+    *,
+    risk_band: str,
+    flags: Iterable[str] | str = (),
+    max_passes: int = 2,
+    partial: bool = False,
+    roles: Iterable[str] | None = None,
+    has_confirmed_findings: bool = False,
+    fix_requested: bool = False,
+) -> list[str]:
+    """Which focused passes to run for this diff, bounded and deterministic.
+
+    Selection is :func:`select_roles`' decision -- this function only keeps the
+    roles that own a real pass, honours an explicit ``roles`` allow-list, and
+    applies the budget cap. It never invents a role and never reorders beyond
+    :data:`REVIEW_PASS_ROLES` priority.
+
+    ``max_passes`` is the repo's ceiling. A ``critical`` band raises it by one
+    (never above 3) because that is where a missed defect costs most; a
+    ``partial`` run (coverage already incomplete) is capped at one pass.
+    """
+    try:
+        cap = int(max_passes)
+    except (TypeError, ValueError):
+        cap = 0
+    cap = max(0, cap)
+    if not cap:
+        return []
+
+    band = str(getattr(risk_band, "value", risk_band) or "").strip().lower()
+    if band == "critical":
+        cap = min(cap + 1, 3)
+    if partial:
+        cap = min(cap, 1)
+
+    allowed = {str(r).strip().lower() for r in (roles or ()) if str(r).strip()}
+    planned = select_roles(
+        risk_band=band,
+        flags=_role_flags(flags),
+        has_confirmed_findings=has_confirmed_findings,
+        fix_requested=fix_requested,
+    )
+    planned = [role for role in REVIEW_PASS_ROLES if role in planned]
+    if allowed:
+        planned = [role for role in planned if role in allowed]
+    return planned[:cap]
+

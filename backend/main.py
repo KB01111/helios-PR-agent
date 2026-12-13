@@ -1146,6 +1146,7 @@ async def _run_manual_review_for_pr(
     )
     walkthrough = result.get("walkthrough") if isinstance(result.get("walkthrough"), dict) else None
     readiness = result.get("readiness") if isinstance(result.get("readiness"), dict) else None
+    specialists = result.get("specialists") if isinstance(result.get("specialists"), dict) else None
     record.update({
         "status": result.get("status", "completed"),
         "provider": result.get("provider", "review_only"),
@@ -1160,6 +1161,8 @@ async def _run_manual_review_for_pr(
         "finished_at": _now_iso(),
         "logs": [str(item) for item in result_logs],
     })
+    if specialists is not None:
+        record["specialists"] = specialists
     await store.arset_json(f"run:{run_id}", record)
     return {
         "status": record["status"],
@@ -1553,6 +1556,8 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["readiness"] = result["readiness"]
         if isinstance(result.get("design_review"), dict):
             patch["design_review"] = result["design_review"]
+        if isinstance(result.get("specialists"), dict):
+            patch["specialists"] = result["specialists"]
         if isinstance(result.get("impeccable_review"), dict):
             patch["impeccable_review"] = result["impeccable_review"]
         if isinstance(result.get("screenshots"), list):

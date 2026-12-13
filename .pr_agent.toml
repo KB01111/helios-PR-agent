@@ -16,8 +16,10 @@ reasoning_effort = "low"
 # max_tokens = 8000
 
 [pr_reviewer]
-# Review behavior - tune noise level
-persistent_comment = false
+# Review behavior - tune noise level. The Actions workflow reads these from
+# here (no CONFIG__/PR_REVIEWER__ duplicates in the workflow), so the hosted and
+# Actions paths stay in sync.
+persistent_comment = true
 inline_code_comments = true
 ask_and_reflect = true
 

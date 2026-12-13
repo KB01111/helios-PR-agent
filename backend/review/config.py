@@ -131,6 +131,21 @@ class PreMergeCheck(BaseModel):
         return data
 
 
+class SpecialistsConfig(BaseModel):
+    """Opt-in focused review passes (security / performance / regression / architecture).
+
+    Off by default: each pass is an extra LLM call, so a repo asks for them
+    explicitly. ``roles`` narrows the set (empty = every role the diff selects);
+    ``max_passes`` is the budget ceiling (0 = off, capped at 3).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    max_passes: int = Field(default=2, ge=0, le=3)
+    roles: list[str] = Field(default_factory=list, max_length=4)
+
+
 class RepoConfig(BaseModel):
     """Validated `.pragent.yaml` / `.pragent.yml` repository configuration."""
 
@@ -147,6 +162,7 @@ class RepoConfig(BaseModel):
     labels: LabelsConfig = Field(default_factory=LabelsConfig)
     pre_merge_checks: list[PreMergeCheck] = Field(default_factory=list, max_length=30)
     tools: list[str] = Field(default_factory=list, max_length=20)
+    specialists: SpecialistsConfig = Field(default_factory=SpecialistsConfig)
     weights: dict[str, int] = Field(default_factory=dict)
 
     @model_validator(mode="before")
@@ -710,6 +726,7 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
         "labels",
         "pre_merge_checks",
         "tools",
+        "specialists",
         "weights",
     )
     ordered: dict[str, Any] = {k: raw[k] for k in field_order if k in raw}
@@ -966,6 +983,7 @@ def merge_agent_and_repo_config(
         "path_instructions": combined_instructions[:50],
         "pre_merge_checks": [c.model_dump() for c in rc.pre_merge_checks],
         "tools": combined_tools[:20],
+        "specialists": rc.specialists.model_dump(),
         "weights": dict(rc.weights),
         "merge_weights": dict(rc.weights),
     }

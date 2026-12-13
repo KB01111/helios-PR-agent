@@ -422,6 +422,21 @@ export interface Run {
   };
   design_comment_url?: string;
   screenshots?: { name: string; route: string; viewport: string; theme: string; url: string; image_url?: string }[];
+  /** Focused review passes for this run (opt-in per repo). Absent when the engine reported none. */
+  specialists?: WorkflowSpecialists;
+  [k: string]: unknown;
+}
+
+/** Independent verifier outcome for one edited file of an AI fix run. */
+export interface FixVerification {
+  file?: string;
+  /** fixed | partial | not_fixed | unverified */
+  verdict?: string;
+  confidence?: number;
+  objections?: string[];
+  attempts?: number;
+  available?: boolean;
+  reason?: string;
   [k: string]: unknown;
 }
 
@@ -706,6 +721,10 @@ export interface FixRun {
   error?: string | null;
   author?: string | null;
   created_at: string;
+  /** Independent verifier evidence per edited file (absent for older runs). */
+  verification?: FixVerification[];
+  /** Highest generate→verify attempt count across the run's files. */
+  iterations?: number;
 }
 
 /* ---------------------------------------------------------- PR detail / walkthrough */
@@ -760,6 +779,8 @@ export interface PrDetail {
   readiness?: PullReadiness | null;
   walkthrough?: Walkthrough | null;
   latest_design_run?: Run | null;
+  /** Most recent run for this PR (carries `specialists` when the engine reported a plan). */
+  latest_run?: Run | null;
   fixes?: FixRun[];
   activity?: unknown[];
   [k: string]: unknown;
@@ -808,6 +829,18 @@ export interface WorkflowEvent {
 export interface WorkflowBudget {
   mode?: string;
   remaining?: unknown;
+  [k: string]: unknown;
+}
+
+/** Focused review passes reported by the engine (`Run.specialists`). */
+export interface WorkflowSpecialists {
+  enabled?: boolean;
+  risk_band?: string | null;
+  focus_roles?: string[];
+  roles_run?: string[];
+  roles_failed?: string[];
+  roles_skipped?: string[];
+  findings_added?: number;
   [k: string]: unknown;
 }
 
