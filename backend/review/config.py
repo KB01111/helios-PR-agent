@@ -112,6 +112,7 @@ class PreMergeCheck(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     instructions: str = Field(default="", max_length=2000)
     mode: Literal["warning", "error"] = "warning"
+
     @model_validator(mode="before")
     @classmethod
     def _coerce_item(cls, data: Any) -> Any:
