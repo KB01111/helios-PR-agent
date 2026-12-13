@@ -11,6 +11,8 @@ import {
   Flask,
   Gauge,
   GitMerge,
+  GithubLogo,
+  LinkSimple,
   List,
   MagnifyingGlass,
   PencilSimple,
@@ -25,8 +27,9 @@ import {
   UploadSimple,
   Warning,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
+import { AddRepoUrlDialog, RepoPicker } from "@/components/repo-picker";
 import {
   Badge,
   Button,
@@ -52,6 +55,7 @@ import {
   Switch,
   Tabs,
   Textarea,
+  buttonClasses,
   cn,
   relTime,
   useAction,
@@ -68,6 +72,7 @@ import {
   type MemoryRecallResult,
 } from "@/lib/api";
 import { navigate, useSearchParam } from "@/lib/router";
+import { buildRepoOptions, enableRepos } from "@/lib/repos";
 
 const KIND_LABEL: Record<MemoryEntry["kind"], string> = {
   learning: "learning",
@@ -115,28 +120,50 @@ export default function MemoryPage() {
   const q = useQuery(async () => {
     const [agents, appRepos] = await Promise.allSettled([api.agents(), api.appRepos()]);
     if (agents.status === "rejected") throw agents.reason;
-    const set = new Set<string>();
-    agents.value.forEach((a) => a.target_repos.forEach((r) => set.add(r)));
-    if (appRepos.status === "fulfilled") appRepos.value.repositories.forEach((r) => set.add(r.full_name));
-    return [...set].sort();
+    return {
+      agents: agents.value,
+      appRepos: appRepos.status === "fulfilled" ? appRepos.value : null,
+    };
   });
   const [repo, setRepo] = useSearchParam("repo");
-  const [typed, setTyped] = useState("");
   const [scope, setScope] = useState<MemoryScope>("repo");
+  const [addUrl, setAddUrl] = useState<{ open: boolean; initial?: string }>({ open: false });
+  const addQueue = useRef(Promise.resolve());
 
-  const repos = useMemo(() => {
-    const base = q.data ?? [];
-    if (repo && isValidRepo(repo) && !base.includes(repo)) return [repo, ...base].sort();
-    return base;
-  }, [q.data, repo]);
+  const agents = q.data?.agents ?? [];
+  const appRepos = q.data?.appRepos ?? null;
+  const installUrl = appRepos?.install_url ?? null;
+  const validRepoParam = repo && isValidRepo(repo) ? repo : "";
+  const appRepoList = appRepos?.repositories ?? null;
+  const options = useMemo(
+    () => buildRepoOptions(agents, appRepoList, validRepoParam || undefined),
+    [agents, appRepoList, validRepoParam],
+  );
+  const repos = options.map((o) => o.name);
+  const current =
+    options.find((o) => validRepoParam && o.name.toLowerCase() === validRepoParam.toLowerCase())?.name ??
+    (validRepoParam || repos[0] || "");
 
-  const current = repo || repos[0] || "";
-  const openTyped = (e: FormEvent) => {
-    e.preventDefault();
-    const r = typed.trim();
-    if (!isValidRepo(r)) return;
-    setRepo(r);
-    setTyped("");
+  const handleAdd = (repoName: string) => {
+    const addition = addQueue.current.then(async () => {
+      // Fetch after the previous write so the merged repo list includes it.
+      const freshAgents = await api.agents();
+      await enableRepos(api, freshAgents, [repoName]);
+      await q.reload();
+      setRepo(repoName);
+    });
+    // Keep the queue usable while still returning failures to the caller.
+    addQueue.current = addition.catch(() => {});
+    return addition;
+  };
+  const openAddUrl = (initial?: string) => setAddUrl({ open: true, initial });
+  const handleAddViaUrl = async (repoName: string) => {
+    const existing = options.find((o) => o.name.toLowerCase() === repoName.toLowerCase());
+    if (existing?.enabled || (existing?.installed && existing.archived)) {
+      setRepo(existing.name);
+      return;
+    }
+    await handleAdd(existing?.name ?? repoName);
   };
 
   if (q.loading && !q.data) return <PageSkeleton cards={4} />;
@@ -154,27 +181,19 @@ export default function MemoryPage() {
                 <BookOpen /> Repo Wiki
               </Button>
             )}
-            <form onSubmit={openTyped} className="flex gap-1.5">
-              <Input
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
-                placeholder="owner/name"
-                aria-label="Open a repository"
-                aria-invalid={!!typed && !isValidRepo(typed)}
-                className="w-40"
-              />
-              <Button type="submit" variant="outline" disabled={!isValidRepo(typed)}>
-                Open
-              </Button>
-            </form>
-            <Select value={current} onChange={(e) => setRepo(e.target.value)} aria-label="Repository" className="min-w-52">
-              {!repos.length && <option value="">No repositories</option>}
-              {repos.map((r) => (
-                <option key={r} value={r}>
-                  {r}
-                </option>
-              ))}
-            </Select>
+            <RepoPicker
+              value={current}
+              options={options}
+              loading={q.loading}
+              disabled={!!q.error}
+              installUrl={installUrl}
+              onSelect={setRepo}
+              onAdd={handleAdd}
+              onAddViaUrl={openAddUrl}
+            />
+            <Button variant="outline" size="sm" disabled={!!q.error} onClick={() => openAddUrl()}>
+              <LinkSimple /> Add via URL
+            </Button>
           </>
         }
         meta={
@@ -199,11 +218,40 @@ export default function MemoryPage() {
         <RepoMemory repo={current} key={current} />
       ) : (
         <Card>
-          <Empty title="No repository selected" icon={<Brain />}>
-            Type an <code>owner/name</code> above to open its memory, or enable a repository on the Repositories page.
+          <Empty
+            title="No repository selected"
+            icon={<Brain />}
+            action={
+              <>
+                <Button variant="outline" size="sm" onClick={() => openAddUrl()}>
+                  <LinkSimple /> Add via URL
+                </Button>
+                {installUrl && (
+                  <a href={installUrl} target="_blank" rel="noreferrer" className={buttonClasses("outline", "sm")}>
+                    <GithubLogo /> Install on GitHub
+                  </a>
+                )}
+                <Button variant="outline" size="sm" onClick={() => navigate("/repos")}>
+                  View repositories
+                </Button>
+              </>
+            }
+          >
+            Search your installed repositories above, paste a repo URL to add one, or enable a repository on the
+            Repositories page.
           </Empty>
         </Card>
       )}
+
+      <AddRepoUrlDialog
+        open={addUrl.open}
+        initialValue={addUrl.initial}
+        options={options}
+        installUrl={installUrl}
+        targetAgentName={agents[0]?.name ?? null}
+        onClose={() => setAddUrl((s) => ({ ...s, open: false }))}
+        onSubmit={handleAddViaUrl}
+      />
     </div>
   );
 }

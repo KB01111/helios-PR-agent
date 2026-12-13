@@ -45,25 +45,11 @@ import {
   useToast,
 } from "@/components/ui";
 import { activeBackendUrl, isValidRepo, useApi, useQuery, type Agent, type Api, type AutoSetupResult } from "@/lib/api";
+import { enableRepos } from "@/lib/repos";
 import { navigate, useLocation } from "@/lib/router";
 import { QuickConnectAppButton } from "./github-app";
 
 const NEW_AGENT = "__new__";
-
-/** Default agent created the first time a repo is enabled with no agents yet. */
-const DEFAULT_AGENT: Partial<Agent> = {
-  name: "Default reviewer",
-  trigger: "on_commit",
-  runtime_mode: "review_only",
-  profile: "chill",
-  merge_gate: "advisory",
-  score_threshold: 85,
-  memory_enabled: true,
-  chat_enabled: true,
-  autofix: "suggest",
-  tools: ["security"],
-  target_repos: [],
-};
 
 interface ConfigDraft {
   profile: "chill" | "assertive";
@@ -143,10 +129,7 @@ export function starterConfig(profile: "chill" | "assertive" = "chill") {
 /** Repos the agent manages are the union of every agent's target_repos. */
 async function setRepos(api: Api, agents: Agent[], repos: string[], agentId: string, enable: boolean): Promise<true> {
   if (enable) {
-    let agent = agents.find((a) => a.id === agentId);
-    if (!agent) agent = await api.createAgent({ ...DEFAULT_AGENT, target_repos: [] });
-    const next = Array.from(new Set([...agent.target_repos, ...repos]));
-    await api.updateAgent({ ...agent, target_repos: next });
+    await enableRepos(api, agents, repos, agentId);
     return true;
   }
   const drop = new Set(repos.map((r) => r.toLowerCase()));
