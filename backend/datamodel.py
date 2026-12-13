@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -444,3 +444,9 @@ class FixRun(BaseModel):
     error: str | None = None
     author: str | None = None
     created_at: str = ""
+    #: Independent verifier evidence per edited file:
+    #: ``{file, verdict, confidence, objections, attempts, available, reason}``.
+    #: ``verdict`` is ``fixed`` / ``partial`` / ``not_fixed`` / ``unverified``.
+    verification: list[dict[str, Any]] = Field(default_factory=list)
+    #: Highest generate->verify attempt count across the run's files.
+    iterations: int = 0

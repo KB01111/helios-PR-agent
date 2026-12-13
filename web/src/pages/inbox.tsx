@@ -42,7 +42,7 @@ import {
   useAction,
   useToast,
 } from "@/components/ui";
-import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
+import { useApi, useQuery, type Band, type Finding, type FixRun, type FixVerification, type InboxPR } from "@/lib/api";
 import { useReviewSettled } from "@/lib/review-tracker";
 import { navigate, useSearchParam } from "@/lib/router";
 
@@ -52,6 +52,66 @@ export const BAND: Record<Band, { label: string; tone: "success" | "info" | "war
   needs_work: { label: "Needs work", tone: "warning" },
   blocked: { label: "Blocked", tone: "danger" },
 };
+
+const VERDICT_LABEL: Record<string, { label: string; tone: "success" | "warning" | "danger" | "neutral" }> = {
+  fixed: { label: "Verified fixed", tone: "success" },
+  partial: { label: "Partially fixed", tone: "warning" },
+  not_fixed: { label: "Not fixed", tone: "danger" },
+  unverified: { label: "Not verified", tone: "neutral" },
+};
+
+/**
+ * Independent-verifier evidence for an AI fix run. Renders nothing for runs
+ * recorded before verification existed, so old history never looks verified.
+ */
+export function FixVerificationList({
+  verification,
+  iterations,
+}: {
+  verification?: FixVerification[];
+  iterations?: number;
+}) {
+  if (!verification?.length) return null;
+  return (
+    <div className="grid gap-1.5 rounded-lg border border-border/80 bg-background/60 p-2.5">
+      <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+        Independent verification
+        {typeof iterations === "number" && iterations > 1 && (
+          <Badge className="tabular-nums">{iterations} attempts</Badge>
+        )}
+      </p>
+      <ul className="grid gap-1.5">
+        {verification.map((entry, i) => {
+          const meta = VERDICT_LABEL[String(entry.verdict ?? "unverified")] ?? VERDICT_LABEL.unverified;
+          return (
+            <li key={`${entry.file ?? "file"}-${i}`} className="grid gap-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusPill tone={meta.tone}>{meta.label}</StatusPill>
+                <CodeChip>{entry.file ?? "unknown file"}</CodeChip>
+                {typeof entry.confidence === "number" && entry.confidence > 0 && (
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {Math.round(entry.confidence * 100)}% confidence
+                  </span>
+                )}
+              </div>
+              {!!entry.objections?.length && (
+                <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
+                  {entry.objections.map((objection, j) => (
+                    <li key={j}>{objection}</li>
+                  ))}
+                </ul>
+              )}
+              {!entry.available && entry.reason && <p className="text-muted-foreground">{entry.reason}</p>}
+            </li>
+          );
+        })}
+      </ul>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        Findings stay open until a later review confirms the fix, even when the verifier reports “fixed”.
+      </p>
+    </div>
+  );
+}
 
 /** Row wash for a PR that needs a human: a tint, not a side bar. */
 const BAND_WASH: Record<Band, string> = {
@@ -115,9 +175,17 @@ function PatchPreview({ patch }: { patch: string }) {
 export default function InboxPage() {
   const api = useApi();
   const [repo, setRepo] = useSearchParam("repo");
+  const [bandParam, setBandParam] = useSearchParam("band");
+  const [search, setSearch] = useSearchParam("q");
   const [state, setState] = useState("open");
-  const [bandFilter, setBandFilter] = useState<"all" | Band>("all");
-  const [search, setSearch] = useState("");
+  // Band and search live in the URL so filtered views can be linked and survive
+  // the back button; an unknown band falls back to "all".
+  const bandFilter: "all" | Band = (
+    ["blocked", "needs_work", "ready_with_nits", "ready"] as readonly string[]
+  ).includes(bandParam)
+    ? (bandParam as Band)
+    : "all";
+  const setBandFilter = (value: "all" | Band) => setBandParam(value === "all" ? "" : value);
   const [open, setOpen] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
 
@@ -966,6 +1034,7 @@ export function AiFixDialog({
 
             {result.summary && <p className="leading-relaxed text-foreground">{result.summary}</p>}
             {result.error && <p className="rounded-md border border-destructive/30 bg-destructive/8 p-2.5 text-destructive">{result.error}</p>}
+            <FixVerificationList verification={result.verification} iterations={result.iterations} />
             {result.diff && <PatchPreview patch={result.diff} />}
           </div>
         )}

@@ -12,9 +12,11 @@ import {
   Sparkle,
   SquaresFour,
   Sun,
+  Users,
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FeaturePreviewBadge, cn } from "@/components/ui";
+import { useApi, type InboxPR } from "@/lib/api";
 import { navigate } from "@/lib/router";
 import type { ThemeMode } from "@/lib/theme";
 
@@ -45,7 +47,10 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   const [idx, setIdx] = useState(0);
+  const [pulls, setPulls] = useState<InboxPR[]>([]);
+  const [pullsError, setPullsError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const api = useApi();
 
   useEffect(() => {
     if (open) {
@@ -54,6 +59,25 @@ export function CommandPalette({
       setTimeout(() => inputRef.current?.focus(), 0);
     }
   }, [open]);
+
+  // Real PR search: one open-PR fetch when the palette opens (the inbox
+  // endpoint is already tenant-scoped), filtered locally as the user types.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setPullsError(null);
+    api
+      .inbox(undefined, "open")
+      .then((res) => {
+        if (!cancelled) setPulls(res.items ?? []);
+      })
+      .catch((err: Error) => {
+        if (!cancelled) setPullsError(err.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, api]);
 
   const items = useMemo<CommandItem[]>(() => {
     const go = (path: string) => () => {
@@ -91,6 +115,7 @@ export function CommandPalette({
       },
       { id: "nav-repos", label: "Repositories", hint: "Enable repos & edit .pragent.yaml", group: "Platform", icon: GitFork, action: go("/repos") },
       { id: "nav-agents", label: "Agents", hint: "Profiles, triggers & merge gates", group: "Platform", icon: Robot, action: go("/agents") },
+      { id: "nav-team", label: "Team & access", hint: "Members, roles & audit log", group: "Platform", icon: Users, action: go("/team") },
       { id: "nav-settings", label: "Settings", hint: "AI model, secrets & GitHub App", group: "Platform", icon: Gear, action: go("/settings") },
       {
         id: "theme-light",
@@ -143,8 +168,19 @@ export function CommandPalette({
         action: go(`/memory?repo=${encodeURIComponent(r)}`),
       });
     }
+    // Pull requests first: when someone opens search they usually want a PR.
+    for (const pr of pulls.slice(0, 40)) {
+      base.push({
+        id: `pr-${pr.repo}-${pr.pr_number}`,
+        label: pr.title || `PR #${pr.pr_number}`,
+        hint: `${pr.repo}#${pr.pr_number}${pr.author ? ` · ${pr.author}` : ""}`,
+        group: "Pull requests",
+        icon: GitPullRequest,
+        action: go(`/pulls/${pr.repo.split("/").map(encodeURIComponent).join("/")}/${pr.pr_number}`),
+      });
+    }
     return base;
-  }, [repos, onClose, onOpenReviewPr, theme, setTheme]);
+  }, [repos, pulls, onClose, onOpenReviewPr, theme, setTheme]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -177,7 +213,7 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[11vh]"
+      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[11vh] backdrop-blur-[2px]"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
@@ -205,7 +241,7 @@ export function CommandPalette({
                 filtered[idx].action();
               }
             }}
-            placeholder="Jump to a page, repo wiki, memory, or action…"
+            placeholder="Search pull requests, pages, or repositories…"
             className="h-7 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
           <kbd>Esc</kbd>
@@ -213,7 +249,10 @@ export function CommandPalette({
 
         <div className="max-h-96 overflow-y-auto p-2">
           {!filtered.length ? (
-            <p className="px-3 py-8 text-center text-sm text-muted-foreground">No matching commands for “{query}”.</p>
+            <p className="px-3 py-8 text-center text-sm text-muted-foreground">
+              No matching commands for “{query}”.
+              {pullsError ? ` Pull request search is unavailable (${pullsError}).` : ""}
+            </p>
           ) : (
             <div className="grid gap-2">
               {grouped.map((g) => (

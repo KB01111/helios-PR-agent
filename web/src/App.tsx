@@ -3,6 +3,7 @@ import {
   BookOpen,
   Brain,
   CaretRight,
+  CircleNotch,
   Gear,
   GitFork,
   GitPullRequest,
@@ -20,7 +21,7 @@ import {
   Users,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CommandPalette } from "./components/command-palette";
 import { ReviewPrDialog } from "./components/review-pr-dialog";
 import {
@@ -36,6 +37,7 @@ import {
 } from "./components/ui";
 import { getSelectedBackend, selectBackend, useApi, useQuery, type BackendId, type Me } from "./lib/api";
 import { navigate, useLocation } from "./lib/router";
+import { useActiveReviews } from "./lib/review-tracker";
 import { useTheme, type ThemeMode } from "./lib/theme";
 import AgentsPage from "./pages/agents";
 import GithubAppCallback from "./pages/github-app";
@@ -89,30 +91,35 @@ export default function App() {
 }
 
 function BrandMark({ size = "sm" }: { size?: "sm" | "lg" }) {
-  const dim = size === "lg" ? "size-10 rounded-xl" : "size-8 rounded-lg";
+  const lg = size === "lg";
+  const delay = (ms: number) => ({ "--d": ms }) as CSSProperties;
   return (
     <div
       className={cn(
-        "relative flex shrink-0 items-center justify-center bg-primary text-primary-foreground",
-        dim,
+        "brand-mark relative flex shrink-0 items-center justify-center overflow-hidden bg-linear-to-br from-[#4f7bff] via-[#2748d6] to-[#16276b] text-white shadow-[0_6px_16px_-6px_rgb(39_72_214/0.65),inset_0_1px_0_rgb(255_255_255/0.28)]",
+        lg ? "size-11 rounded-[13px]" : "size-8 rounded-[10px]",
       )}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 24 24" className={size === "lg" ? "size-5" : "size-4"} fill="none" stroke="currentColor" strokeWidth="2.1">
-        <circle cx="7" cy="6.5" r="2.2" />
-        <circle cx="7" cy="17.5" r="2.2" />
-        <circle cx="17" cy="17.5" r="2.2" />
-        <path d="M7 8.7v6.6" strokeLinecap="round" />
-        <path d="M17 15.3V11a3.5 3.5 0 0 0-3.5-3.5H11" strokeLinecap="round" />
-        <path d="m13 5.5-2 2 2 2" strokeLinecap="round" strokeLinejoin="round" />
+      <span className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-linear-to-b from-white/25 to-transparent" />
+      <svg viewBox="88 80 336 338" className={cn("relative", lg ? "size-6" : "size-[18px]")} fill="none">
+        <g stroke="currentColor" strokeWidth="30" strokeLinecap="round" strokeLinejoin="round">
+          <path className="brand-draw" pathLength={1} style={delay(0)} d="M164 188V324" />
+          <path className="brand-draw" pathLength={1} style={delay(220)} d="M348 190V236a80 80 0 0 1-80 80H164" />
+          <circle className="brand-node" style={delay(80)} cx="164" cy="142" r="38" />
+          <circle className="brand-node" style={delay(160)} cx="164" cy="370" r="38" />
+        </g>
+        <g className="brand-node" style={delay(520)}>
+          <circle cx="348" cy="142" r="54" fill="currentColor" />
+          <path className="brand-check" d="M326 142l16 16 30-32" stroke="#2748d6" strokeWidth="24" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
       </svg>
     </div>
   );
 }
-
 function Brand({ large }: { large?: boolean }) {
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="brand-link flex items-center gap-2.5">
       <BrandMark size={large ? "lg" : "sm"} />
       <div className="leading-tight">
         <span className={cn("block font-semibold tracking-tight text-foreground", large ? "text-xl" : "text-sm")}>PR Agent</span>
@@ -141,7 +148,8 @@ function SignedOutLanding() {
 
   return (
     <div className="relative grid min-h-full bg-background lg:grid-cols-[1.15fr_0.85fr]">
-      <div className="relative flex flex-col justify-between border-b border-border px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
+      <div className="relative flex flex-col justify-between overflow-hidden border-b border-border px-6 py-8 sm:px-10 lg:border-r lg:border-b-0 lg:px-14 lg:py-12">
+        <div className="hero-glow" aria-hidden="true" />
         <div className="flex items-center justify-between gap-4">
           <Brand large />
           <div className="lg:hidden">
@@ -150,14 +158,14 @@ function SignedOutLanding() {
         </div>
 
         <div className="my-10 max-w-xl">
-          <h1 className="text-3xl font-semibold tracking-tight text-balance text-foreground sm:text-4xl sm:leading-[1.14]">
+          <h1 style={{ "--i": 1 } as CSSProperties} className="animate-rise-in text-3xl font-semibold tracking-tight text-balance text-foreground sm:text-4xl sm:leading-[1.14]">
             Code review intelligence built for high-velocity teams.
           </h1>
-          <p className="mt-4 max-w-lg text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
+          <p style={{ "--i": 2 } as CSSProperties} className="animate-rise-in mt-4 max-w-lg text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
             Catch production bugs before merge, keep repository documentation alive automatically, and compound your team’s review standards over time.
           </p>
 
-          <div className="mt-8 overflow-hidden rounded-lg border border-border bg-card">
+          <div style={{ "--i": 3 } as CSSProperties} className="animate-rise-in surface-panel mt-8 overflow-hidden rounded-lg border border-border bg-card">
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
               <span className="font-mono text-xs font-medium text-foreground">acme/payments-api#418</span>
               <Badge tone="warning">1 major</Badge>
@@ -173,7 +181,7 @@ function SignedOutLanding() {
             </div>
           </div>
 
-          <dl className="mt-8 divide-y divide-border border-y border-border text-sm">
+          <dl style={{ "--i": 4 } as CSSProperties} className="animate-rise-in mt-8 divide-y divide-border border-y border-border text-sm">
             {pillars.map(({ title, description }) => (
               <div key={title} className="grid gap-1 py-3 sm:grid-cols-[10rem_1fr] sm:gap-6">
                 <dt className="font-medium text-foreground">{title}</dt>
@@ -188,7 +196,7 @@ function SignedOutLanding() {
         <div className="absolute top-6 right-6 hidden lg:block">
           <ThemeToggle theme={theme} setTheme={setTheme} />
         </div>
-        <div className="grid w-full max-w-md justify-items-center gap-5">
+        <div style={{ "--i": 2 } as CSSProperties} className="animate-rise-in grid w-full max-w-md justify-items-center gap-5">
           <SignIn routing="hash" />
         </div>
       </div>
@@ -226,21 +234,27 @@ function NotAllowed({ userId }: { userId: string }) {
       <Card className="max-w-lg p-6">
         <div className="flex items-center gap-2.5 text-warning">
           <ShieldWarning className="size-5" />
-          <h1 className="text-base font-semibold tracking-tight text-foreground">Not on the allowlist</h1>
+          <h1 className="text-base font-semibold tracking-tight text-foreground">Ask for access</h1>
         </div>
         <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-          You are signed in, but this dashboard only lets allowlisted users manage the PR agent. Add your Clerk user id to the Worker’s{" "}
-          <code>ALLOWED_USER_IDS</code> variable and redeploy:
+          You are signed in, but this workspace has not added your account yet. Ask an owner to invite you
+          from <span className="font-medium text-foreground">Team &amp; access</span>, or switch to an account that
+          already has access.
         </p>
-        <div className="mt-4 flex items-center gap-2">
-          <pre className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-border bg-surface-subtle px-3 py-2 font-mono text-xs select-all">
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <UserButton />
+          <CopyButton text={userId} label="Copy account ID" size="sm" variant="outline" />
+        </div>
+        <details className="mt-5 rounded-lg border border-border/80 bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-muted-foreground">
+          <summary className="cursor-pointer font-medium text-foreground/85">Self-hosted or single-operator setup?</summary>
+          <p className="mt-2 leading-relaxed">
+            Add this account ID to the Worker&apos;s <code>ALLOWED_USER_IDS</code> variable and redeploy, or turn on
+            self-serve organizations on the backend so any signed-in account can join.
+          </p>
+          <pre className="mt-2 overflow-x-auto rounded border border-border bg-background px-2 py-1 font-mono text-[11px] select-all">
             {userId}
           </pre>
-          <CopyButton text={userId} label="Copy" />
-        </div>
-        <div className="mt-5 flex justify-end">
-          <UserButton />
-        </div>
+        </details>
       </Card>
     </div>
   );
@@ -328,8 +342,15 @@ function Shell({ me }: { me: Me }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [theme, setTheme] = useTheme();
+  const activeReviews = useActiveReviews();
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
   const isCallback = path === "/github-app/callback";
-  const isPrDetail = /^\/pulls\/[^/]+\/[^/]+\/\d+$/.test(path);
+  const prMatch = /^\/pulls\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path);
+  const isPrDetail = prMatch !== null;
+  const prContext = prMatch
+    ? `${decodeURIComponent(prMatch[1])}/${decodeURIComponent(prMatch[2])}#${prMatch[3]}`
+    : null;
   const inboxItem = NAV.find((n) => n.key === "inbox")!;
   const active = isPrDetail ? inboxItem : (NAV.find((n) => n.path === path) ?? NAV[0]);
 
@@ -350,6 +371,58 @@ function Shell({ me }: { me: Me }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Mobile drawer: keep keyboard focus inside it, close on Escape, and restore
+  // focus to the menu button. Mirrors the Dialog primitive's behaviour.
+  useEffect(() => {
+    if (!open) return;
+    const drawer = drawerRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusables = () =>
+      drawer
+        ? Array.from(
+            drawer.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    (focusables()[0] ?? drawer)?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (e.key !== "Tab" || !drawer) return;
+      const items = focusables();
+      if (!items.length) {
+        e.preventDefault();
+        drawer.focus();
+        return;
+      }
+      if (!drawer.contains(document.activeElement)) {
+        e.preventDefault();
+        items[0].focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", onKey);
+      (previous ?? menuButtonRef.current)?.focus();
+    };
+  }, [open]);
 
   const repos = Array.from(new Set((summary.data?.agents ?? []).flatMap((a) => a.target_repos))).sort();
   const blockedPrs = summary.data?.analytics?.prs.bands.blocked ?? 0;
@@ -388,17 +461,18 @@ function Shell({ me }: { me: Me }) {
                     }}
                     aria-current={isActive ? "page" : undefined}
                     className={cn(
-                      "group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors",
+                      "group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-[background-color,color,transform] duration-150 active:scale-[0.985]",
                       isActive
                         ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
                         : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground",
                     )}
                   >
-                    <Icon className={cn("size-4 shrink-0 transition-colors", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:text-foreground")} />
+                    {isActive && <span aria-hidden className="animate-badge-pop absolute inset-y-1.5 -left-1.5 w-[3px] rounded-full bg-primary" />}
+                    <Icon className={cn("size-4 shrink-0 transition-[color,transform] duration-200", isActive ? "text-primary-ink" : "text-muted-foreground group-hover:-translate-y-px group-hover:scale-110 group-hover:text-foreground")} />
                     <span className="flex-1 truncate">{label}</span>
                     {pill && <FeaturePreviewBadge label={pill} className="px-1.5 py-0 text-[10px]" />}
                     {b && (
-                      <span className={cn("rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none font-semibold tabular-nums", b.tone)}>
+                      <span key={b.count} className={cn("animate-badge-pop rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none font-semibold tabular-nums", b.tone)}>
                         {b.count}
                       </span>
                     )}
@@ -424,6 +498,7 @@ function Shell({ me }: { me: Me }) {
         >
           <span className="relative flex size-2 shrink-0">
             <span className={cn("relative inline-flex size-2 rounded-full", healthOk ? "bg-success" : "bg-destructive")} />
+            {healthOk && <span className="absolute inline-flex size-2 animate-ping rounded-full bg-success opacity-50" />}
           </span>
           <span className="min-w-0 flex-1 truncate font-mono text-foreground/85">{modelName || "backend online"}</span>
         </div>
@@ -454,7 +529,7 @@ function Shell({ me }: { me: Me }) {
               e.preventDefault();
               navigate("/");
             }}
-            className="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="brand-link rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Brand />
           </a>
@@ -465,8 +540,19 @@ function Shell({ me }: { me: Me }) {
 
       {/* Mobile Slide-Over Drawer */}
       {open && (
-        <div className="fixed inset-0 z-40 bg-black/60 md:hidden" onClick={() => setOpen(false)}>
-          <aside className="flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="animate-fade-in fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] md:hidden"
+          onClick={() => setOpen(false)}
+          onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
+        >
+          <aside
+            ref={drawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation"
+            className="animate-slide-in-left flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
               <Brand />
               <Button variant="ghost" size="xs" aria-label="Close menu" onClick={() => setOpen(false)}>
@@ -482,8 +568,16 @@ function Shell({ me }: { me: Me }) {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Utility Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background px-4 sm:px-6">
-          <Button variant="ghost" size="xs" className="md:hidden" aria-label="Open menu" onClick={() => setOpen(true)}>
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background/80 px-4 backdrop-blur-md supports-[backdrop-filter]:bg-background/70 sm:px-6">
+          <Button
+            ref={menuButtonRef}
+            variant="ghost"
+            size="xs"
+            className="md:hidden"
+            aria-label="Open menu"
+            aria-expanded={open}
+            onClick={() => setOpen(true)}
+          >
             <List />
           </Button>
 
@@ -492,12 +586,27 @@ function Shell({ me }: { me: Me }) {
             <span className="hidden text-muted-foreground sm:inline">{isCallback ? "Platform" : active.section}</span>
             <CaretRight className="hidden size-3.5 text-muted-foreground/60 sm:inline" />
             <span className="truncate font-semibold tracking-tight text-foreground">
-              {isCallback ? "GitHub App Setup" : isPrDetail ? "Pull request" : active.label}
+              {isCallback ? "GitHub App Setup" : (prContext ?? active.label)}
             </span>
           </div>
 
           {/* Right Utility Controls */}
           <div className="ml-auto flex items-center gap-2">
+            {activeReviews.length > 0 && (
+              <a
+                href="/runs"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey) return;
+                  e.preventDefault();
+                  navigate("/runs");
+                }}
+                title={`Waiting on ${activeReviews.join(", ")}`}
+                className="hidden items-center gap-1.5 rounded-full border border-warning/35 bg-warning/10 px-2.5 py-1 text-xs font-medium text-warning transition-colors hover:bg-warning/16 sm:inline-flex"
+              >
+                <CircleNotch className="size-3 animate-spin" />
+                {activeReviews.length === 1 ? "Review running" : `${activeReviews.length} reviews running`}
+              </a>
+            )}
             {/* Cmd+K Search Trigger */}
             <button
               type="button"
@@ -506,7 +615,7 @@ function Shell({ me }: { me: Me }) {
               className="flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-subtle/80 px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:text-foreground sm:w-52 lg:w-64"
             >
               <MagnifyingGlass className="size-3.5 shrink-0" />
-              <span className="hidden flex-1 truncate text-left sm:inline">Search repos, wiki, PRs…</span>
+              <span className="hidden flex-1 truncate text-left sm:inline">Search PRs, repos, pages…</span>
               <kbd className="hidden sm:inline-flex">⌘K</kbd>
             </button>
 
@@ -516,7 +625,7 @@ function Shell({ me }: { me: Me }) {
             </div>
 
             {/* Quick Review PR CTA */}
-            <Button size="sm" onClick={() => setReviewOpen(true)}>
+            <Button size="sm" aria-label="Review a pull request" onClick={() => setReviewOpen(true)}>
               <Sparkle />
               <span className="hidden sm:inline">Review PR</span>
             </Button>
@@ -534,7 +643,7 @@ function Shell({ me }: { me: Me }) {
         </header>
 
         <main className="min-w-0 flex-1">
-          <div className="mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
+          <div key={path} className="animate-page-in mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
         </main>
       </div>
 

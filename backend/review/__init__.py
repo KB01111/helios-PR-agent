@@ -16,6 +16,7 @@ from .config import (
     PathInstruction,
     PreMergeCheck,
     RepoConfig,
+    SpecialistsConfig,
     filter_paths_by_config,
     load_repo_config,
     load_repo_config_with_source,
@@ -40,11 +41,14 @@ from .diff import (
 )
 from .pipeline import (
     PROFILE_THRESHOLDS,
+    ROLE_FOCUS,
+    ROLE_FOCUS_ORDER,
     LLMCallError,
     call_llm,
     evaluate_pre_merge_checks,
     extract_json,
     extract_linked_issue_numbers,
+    focus_block,
     generate_findings,
     generate_walkthrough,
     strip_code_fences,
@@ -69,6 +73,13 @@ from .publisher import (
     set_last_reviewed_sha,
 )
 from .scanner import SCAN_RULES, ScanRule, scan_diff_file, scan_parsed_diff
+from .specialists import (
+    SPECIALIST_MARKER,
+    enabled_for,
+    plan_for_diff,
+    run_specialist_pass,
+    specialist_budget,
+)
 
 __all__ = [
     # config
@@ -81,6 +92,7 @@ __all__ = [
     "PathInstruction",
     "PreMergeCheck",
     "RepoConfig",
+    "SpecialistsConfig",
     "filter_paths_by_config",
     "load_repo_config",
     "load_repo_config_with_source",
@@ -103,13 +115,22 @@ __all__ = [
     "select_budgeted_files",
     # pipeline
     "PROFILE_THRESHOLDS",
+    "ROLE_FOCUS",
+    "ROLE_FOCUS_ORDER",
     "LLMCallError",
     "call_llm",
     "extract_json",
+    "focus_block",
     "generate_findings",
     "generate_walkthrough",
     "strip_code_fences",
     "verify_and_filter_findings",
+    # specialists
+    "SPECIALIST_MARKER",
+    "enabled_for",
+    "plan_for_diff",
+    "run_specialist_pass",
+    "specialist_budget",
     # publisher
     "VALID_FINDING_STATES",
     "find_finding_by_comment_id",

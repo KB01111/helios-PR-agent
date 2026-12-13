@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import type { Api, Run } from "./api";
 
 type Toast = (text: string, tone?: "success" | "error", action?: { label: string; run: () => void }) => void;
@@ -7,6 +7,32 @@ const ACTIVE = new Set(["queued", "running"]);
 const POLL_MS = [2000, 3000, 5000, 8000];
 const GIVE_UP_MS = 20 * 60 * 1000;
 const watching = new Set<string>();
+const watchers = new Set<(labels: string[]) => void>();
+/** Run id -> the label the user started it with ("owner/repo#42"). */
+const activeLabels = new Map<string, string>();
+
+function publishActive() {
+  const labels = [...activeLabels.values()];
+  for (const notify of watchers) notify(labels);
+}
+
+/** Snapshot for tests and non-React callers; React code should use `useActiveReviews`. */
+export function activeReviewLabels(): string[] {
+  return [...activeLabels.values()];
+}
+
+/** Labels of the reviews this tab is still waiting on (persists across route changes). */
+export function useActiveReviews(): string[] {
+  const [labels, setLabels] = useState<string[]>(() => [...activeLabels.values()]);
+  useEffect(() => {
+    watchers.add(setLabels);
+    setLabels([...activeLabels.values()]);
+    return () => {
+      watchers.delete(setLabels);
+    };
+  }, []);
+  return labels;
+}
 
 /** Fired when any tracked review settles, so pages that load their own data (e.g. the inbox) can refetch. */
 export const REVIEW_SETTLED_EVENT = "review:settled";
@@ -48,6 +74,8 @@ export function trackReviewRun(
 ): void {
   if (!runId || watching.has(runId)) return;
   watching.add(runId);
+  activeLabels.set(runId, label);
+  publishActive();
   let attempt = 0;
   let misses = 0;
   let finished = false;
@@ -59,6 +87,8 @@ export function trackReviewRun(
     clearTimeout(pollTimer);
     clearTimeout(deadline);
     watching.delete(runId);
+    activeLabels.delete(runId);
+    publishActive();
     if (run) {
       const out = describeRun(run, label);
       if (out.retry) {

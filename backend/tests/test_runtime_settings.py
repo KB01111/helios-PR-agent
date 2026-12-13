@@ -70,6 +70,16 @@ def test_other_worker_loads_stored_values_and_delete_restores_env(monkeypatch, s
     assert "OPENROUTER_API_KEY" not in main.os.environ  # nosec B101
 
 
+def test_health_reports_model_saved_from_dashboard_not_process_env(monkeypatch):
+    # A worker booted with a stale env model must still report what was saved in the shared store.
+    rs.update({"LLM_PROVIDER": "opencode_zen", "LLM_MODEL": "muse-ember-1.1-free"})
+    rs.reset_for_tests()  # simulates another worker that has not yet pulled the stored doc
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("LLM_MODEL", "openrouter/free")
+    body = _client().get("/health").json()
+    assert body["model"] == "muse-ember-1.1-free"  # nosec B101
+
+
 def test_rotated_token_reports_undecryptable_instead_of_crashing(monkeypatch, secured):
     rs.update({"OPENROUTER_API_KEY": FAKE_KEY})
     rs.reset_for_tests()

@@ -15,7 +15,7 @@ from typing import Any
 
 from .context import IndexCoverage
 
-__all__ = ["FileImpact", "ImpactReport", "analyze_impact"]
+__all__ = ["FileImpact", "ImpactReport", "analyze_impact", "classify_path"]
 
 PY_EXTS = (".py",)
 TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
@@ -80,6 +80,17 @@ def _classify(path: str) -> tuple[str, set[str]]:
         if primary in flags:
             return primary, flags
     return "source", flags
+
+
+def classify_path(path: str) -> tuple[str, set[str]]:
+    """Public path classifier: ``(kind, flags)``.
+
+    ``kind`` is the primary classification (``test``/``docs``/``workflow``/
+    ``auth``/``db``/``ui``/``perf``/``source``); ``flags`` carries every
+    attribute the path matched, so callers can reason about a path without
+    re-implementing the rules.
+    """
+    return _classify(path)
 
 
 def _is_test_path(path: str) -> bool:
