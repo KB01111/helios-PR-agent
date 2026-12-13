@@ -14,11 +14,23 @@ trusted as a real execution:
   however plausible the attached output looks.
 
 Local-backend honesty notes (what it is *not*):
-- It is process isolation by workspace directory + argv allowlist, NOT an OS
-  sandbox: child processes run as the same user and could in principle reach
-  the network or absolute paths. ``supports_network=False`` means this backend
-  provisions/guarantees no network (and does no remote clone), not that the OS
-  blocks it.
+- By default it is process isolation by workspace directory + argv
+  allowlist, NOT an OS sandbox: child processes run as the same user and
+  could in principle reach the network or absolute paths.
+  ``supports_network=False`` means this backend provisions/guarantees no
+  network (and does no remote clone), not that the OS blocks it.
+- Hardening applied to every child: a scrubbed env with ``HOME``/
+  ``USERPROFILE`` pointed at a private dir inside the workspace (so
+  ``~/.npmrc``, ``~/.gitconfig``, ``~/.netrc`` credentials are not read),
+  git system/global config disabled, and on POSIX ``RLIMIT_CPU``/
+  ``RLIMIT_AS``/``RLIMIT_FSIZE`` limits plus a new session so a timeout
+  kills the whole process group.
+- Real OS isolation is opt-in: ``HELIOS_LOCAL_SANDBOX=bwrap`` (Linux with
+  bubblewrap installed) runs each command in fresh namespaces with no
+  network, a read-only root, and only the workspace writable. When the
+  wrapper is requested but unavailable, commands are refused (UNAVAILABLE)
+  rather than silently run unsandboxed. ``resource_usage["isolation"]``
+  records which mode actually ran.
 - ``pause_workspace`` is a documented no-op for local (there is no VM/box to
   freeze); the workspace directory simply stays on disk until destroyed.
 - ``snapshot_workspace``/``restore_workspace`` are copy-based (a sibling temp
@@ -501,6 +513,75 @@ def _normalise_command(cmd: Sequence[str] | str) -> list[str]:
 # Local backend
 # ---------------------------------------------------------------------------
 
+def local_sandbox_mode() -> str:
+    """``HELIOS_LOCAL_SANDBOX``: ``none`` (default) or ``bwrap`` (Linux bubblewrap)."""
+    value = os.environ.get("HELIOS_LOCAL_SANDBOX", "").strip().lower()
+    return "bwrap" if value == "bwrap" else "none"
+
+
+def _bwrap_argv(
+    wrapper: str, workspace: Path, cwd: Path, argv: list[str], *, extra_rw: Path | None = None
+) -> list[str]:
+    """Fresh namespaces (incl. network), read-only root, writable workspace (+ private HOME) only."""
+    ws = str(workspace)
+    binds = ["--bind", ws, ws]
+    if extra_rw is not None:
+        binds += ["--bind", str(extra_rw), str(extra_rw)]
+    return [
+        wrapper,
+        "--unshare-all", "--die-with-parent", "--new-session",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        *binds,
+        "--chdir", str(cwd),
+        "--",
+        *argv,
+    ]
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _posix_limits(timeout_s: float):  # pragma: no cover - exercised on POSIX only
+    cpu_s = max(1, int(timeout_s) + 5)
+    mem = _int_env("HELIOS_LOCAL_MAX_MEMORY_BYTES", 4 * 1024 ** 3)
+    fsize = _int_env("HELIOS_LOCAL_MAX_FILE_BYTES", 1024 ** 3)
+
+    def _apply() -> None:
+        import resource
+
+        for limit, value in (
+            (resource.RLIMIT_CPU, cpu_s),
+            (resource.RLIMIT_AS, mem),
+            (resource.RLIMIT_FSIZE, fsize),
+        ):
+            try:
+                _soft, hard = resource.getrlimit(limit)
+                cap = value if hard == resource.RLIM_INFINITY else min(value, hard)
+                resource.setrlimit(limit, (cap, hard))
+            except (ValueError, OSError):
+                pass  # nosec B110 - a limit the OS refuses is skipped, not fatal
+
+    return _apply
+
+
+def _kill_tree(proc: Any) -> None:
+    """Kill the child and (on POSIX) its whole process group."""
+    if os.name == "posix":
+        import signal
+
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # nosec B110 - fall back to killing the direct child
+    proc.kill()
+
+
 class LocalExecutionBackend:
     """Real isolated-ish execution in a temp workspace dir (system temp).
 
@@ -662,6 +743,39 @@ class LocalExecutionBackend:
             execution_status=status,
         )
 
+    def _private_home(self) -> Path | None:
+        """Per-workspace HOME as a *sibling* of the workspace (never inside it,
+        so `git clone` into an empty workspace still works); removed on destroy."""
+        if self._workspace_path is None:
+            return None
+        home = self._workspace_path.parent / f"{self._workspace_path.name}-home"
+        home.mkdir(parents=True, exist_ok=True)
+        return home
+
+    def _child_env(self) -> dict[str, str]:
+        """Scrubbed child env with a private HOME inside the workspace.
+
+        Local children must never inherit backend secrets (GitHub/LLM/API
+        tokens) from os.environ, nor read the service user's dotfile
+        credentials (~/.npmrc, ~/.gitconfig, ~/.netrc, ~/.cargo/credentials).
+        """
+        _env_allow = ("PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP",
+                      "TMPDIR", "LANG", "LC_ALL", "COMSPEC")
+        child_env = {k: os.environ[k] for k in _env_allow if k in os.environ}
+        home = self._private_home()
+        if home is not None:
+            child_env["HOME"] = str(home)
+            child_env["USERPROFILE"] = str(home)
+            child_env["XDG_CONFIG_HOME"] = str(home / ".config")
+            child_env["npm_config_userconfig"] = str(home / ".npmrc")
+            child_env["CARGO_HOME"] = str(home / ".cargo")
+        # The user's global git config (credential helpers, url rewrites with
+        # tokens) is never read. The admin-managed system config is kept:
+        # Git for Windows relies on it for line-ending defaults.
+        child_env["GIT_CONFIG_GLOBAL"] = os.devnull
+        child_env["GIT_TERMINAL_PROMPT"] = "0"
+        return child_env
+
     async def _exec_argv(
         self,
         argv: list[str],
@@ -672,25 +786,31 @@ class LocalExecutionBackend:
     ) -> tuple[int | None, bytes, bytes, float, bool]:
         """Run argv; returns (exit_code, stdout, stderr, duration, timed_out)."""
         started = time.monotonic()
-        # Scrubbed child env: local children must never inherit backend
-        # secrets (GitHub/LLM/API tokens) from os.environ. Only the minimum
-        # needed to spawn toolchain binaries is passed through.
-        _env_allow = ("PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP",
-                      "TMPDIR", "LANG", "LC_ALL", "COMSPEC", "USERPROFILE", "HOME")
-        child_env = {k: os.environ[k] for k in _env_allow if k in os.environ}
+        child_env = self._child_env()
+        mode = local_sandbox_mode()
+        if mode == "bwrap":
+            wrapper = shutil.which("bwrap")
+            if wrapper is None or self._workspace_path is None:
+                raise FileNotFoundError("HELIOS_LOCAL_SANDBOX=bwrap but bubblewrap is not installed")
+            argv = _bwrap_argv(wrapper, self._workspace_path, cwd, argv, extra_rw=self._private_home())
+        posix_kwargs: dict[str, Any] = {}
+        if os.name == "posix":
+            posix_kwargs["start_new_session"] = True  # timeout kills the whole group
+            posix_kwargs["preexec_fn"] = _posix_limits(timeout_s)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             env=child_env,
             stdout=asyncio.subprocess.PIPE if capture_bytes else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE if capture_bytes else asyncio.subprocess.DEVNULL,
+            **posix_kwargs,
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=max(0.001, float(timeout_s)))
             return proc.returncode, out or b"", err or b"", time.monotonic() - started, False
         except asyncio.CancelledError:
             try:
-                proc.kill()
+                _kill_tree(proc)
             except ProcessLookupError:  # pragma: no cover - already dead
                 pass  # nosec B110 - process already gone, nothing to clean
             try:
@@ -700,7 +820,7 @@ class LocalExecutionBackend:
             raise
         except asyncio.TimeoutError:
             try:
-                proc.kill()
+                _kill_tree(proc)
             except ProcessLookupError:  # pragma: no cover - already dead
                 pass  # nosec B110 - process already gone, nothing to clean
             try:
@@ -911,7 +1031,7 @@ class LocalExecutionBackend:
         except FileNotFoundError:
             # Executable vanished between allowlist check and exec: honest failure.
             duration = 0.0
-            exit_code, out, err, timed_out = None, b"", b""
+            exit_code, out, err, timed_out = None, b"", b"", False
             status = ExecutionStatus.UNAVAILABLE
             stdout_path.write_bytes(out)
             stderr_path.write_bytes(err)
@@ -938,6 +1058,7 @@ class LocalExecutionBackend:
             status=status, duration_s=duration, stdout_ref=str(stdout_path),
             stderr_ref=str(stderr_path),
             resource_usage={
+                "isolation": "bwrap" if local_sandbox_mode() == "bwrap" else "process",
                 "stdout_sha256": hashlib.sha256(out).hexdigest(),
                 "stderr_sha256": hashlib.sha256(err).hexdigest(),
                 "stdout_bytes": len(out),
@@ -1095,6 +1216,9 @@ class LocalExecutionBackend:
         if self._workspace_path is not None:
             await asyncio.to_thread(self._rmtree_writable, self._workspace_path)
             removed = not self._workspace_path.exists()
+            home = self._workspace_path.parent / f"{self._workspace_path.name}-home"
+            if home.exists():
+                await asyncio.to_thread(self._rmtree_writable, home)
             if self._snapshot_path is not None:
                 await asyncio.to_thread(self._rmtree_writable, self._snapshot_path)
         self._workspace_path = None

@@ -587,3 +587,41 @@ def test_autofix_rejects_edits_containing_redacted_placeholder():
     assert "1: x = 1" in numbered  # nosec B101
     assert "2: [redacted line omitted]" in numbered  # nosec B101
     assert "[redacted line omitted]" in numbered  # nosec B101
+
+
+@pytest.mark.anyio
+async def test_pre_merge_error_checks_fail_closed_on_evaluator_failure():
+    parsed = parse_unified_diff(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,2 @@\n+x = 1\n"
+    )
+    checks = [
+        {"name": "Blocking", "instructions": "must hold", "mode": "error"},
+        {"name": "Advisory", "instructions": "nice to have", "mode": "warning"},
+    ]
+
+    async def boom(messages, json_mode):
+        raise RuntimeError("provider down")
+
+    out = await pipeline.evaluate_pre_merge_checks(
+        parsed, {"repo": "o/r", "pr_number": 1}, checks=checks, llm_call=boom
+    )
+    by_name = {c["name"]: c for c in out["checks"]}
+    assert by_name["Blocking"]["passed"] is False and by_name["Blocking"]["evaluated"] is False
+    assert by_name["Advisory"]["passed"] is None
+
+    async def garbage(messages, json_mode):
+        return "not json at all"
+
+    out = await pipeline.evaluate_pre_merge_checks(
+        parsed, {"repo": "o/r", "pr_number": 1}, checks=checks, llm_call=garbage
+    )
+    assert {c["name"]: c["passed"] for c in out["checks"]} == {"Blocking": False, "Advisory": None}
+
+    async def omits(messages, json_mode):
+        # Omits the blocking check and returns a string verdict for the other.
+        return json.dumps({"checks": [{"name": "Advisory", "passed": "false"}]})
+
+    out = await pipeline.evaluate_pre_merge_checks(
+        parsed, {"repo": "o/r", "pr_number": 1}, checks=checks, llm_call=omits
+    )
+    assert {c["name"]: c["passed"] for c in out["checks"]} == {"Blocking": False, "Advisory": False}

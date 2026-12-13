@@ -278,15 +278,15 @@ def test_absent_repo_config_is_cached_for_hot_paths_only():
 
     client = _CountingClient(404)
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == len(cfg_mod.CONFIG_FILENAMES)  # nosec B101 - served from the marker
+    assert len(client.calls) == len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101 - served from the marker
     # Reviews always look again so a newly added file is honoured.
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client))
-    assert len(client.calls) == 2 * len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == 2 * len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
     # Another base ref is not covered by the marker.
     asyncio.run(cfg_mod.load_repo_config("o/r", "release", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == 3 * len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == 3 * len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
 
 
 def test_default_branch_config_push_drops_the_absent_marker():

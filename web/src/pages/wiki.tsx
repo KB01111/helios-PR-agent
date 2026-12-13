@@ -1851,7 +1851,7 @@ function WikiWorkspaceContent({
 
               <div className="grid gap-3 p-3.5">
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  Searches loaded repo facts, policy config, and PRs instantly in your browser. Full semantic RAG codebase chat is coming soon.
+                  Answers come from the backend: the indexed module map, overview, and active repo memories, written up by the configured LLM when one is available (keyword matches otherwise). It does not read full file contents.
                 </p>
 
                 {/* Sample prompts */}

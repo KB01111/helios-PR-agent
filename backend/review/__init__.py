@@ -68,6 +68,7 @@ from .publisher import (
     set_finding_state,
     set_last_reviewed_sha,
 )
+from .external_scanners import findings_from_sarif, findings_to_sarif, run_external_scanners
 from .scanner import SCAN_RULES, ScanRule, scan_diff_file, scan_parsed_diff
 
 __all__ = [
@@ -125,4 +126,8 @@ __all__ = [
     "save_pr_findings",
     "set_finding_state",
     "set_last_reviewed_sha",
+    # external scanners / SARIF
+    "findings_from_sarif",
+    "findings_to_sarif",
+    "run_external_scanners",
 ]

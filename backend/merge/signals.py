@@ -62,6 +62,9 @@ class MergeSignals(BaseModel):
     has_conflicts: bool = False
     failing_checks: list[dict[str, Any]] = Field(default_factory=list)
     pending_checks: list[dict[str, Any]] = Field(default_factory=list)
+    # Completed external checks/statuses on head that concluded "success".
+    passed_checks: int = Field(default=0, ge=0)
+    head_approvals: int = Field(default=0, ge=0)
     open_findings: list[dict[str, Any]] = Field(default_factory=list)
     resolved_findings: list[dict[str, Any]] = Field(default_factory=list)
     unresolved_threads: int = Field(default=0, ge=0)
@@ -218,6 +221,24 @@ def _classify_checks(
                 pending.append(_check_entry(name, url))
 
     return failing, pending
+
+
+def _count_passed_checks(
+    check_runs: list[dict[str, Any]],
+    commit_statuses: list[dict[str, Any]],
+) -> int:
+    """Distinct external checks/statuses on head whose conclusion is ``success``."""
+    names: set[str] = set()
+    for run in _dedupe_check_runs(check_runs):
+        if (
+            str(run.get("status") or "").strip().lower() == "completed"
+            and str(run.get("conclusion") or "").strip().lower() == "success"
+        ):
+            names.add("run:" + str(run.get("name") or "check").strip().lower())
+    for st in commit_statuses:
+        if isinstance(st, dict) and not is_own_status(st) and str(st.get("state") or "").lower() == "success":
+            names.add("status:" + str(st.get("context") or "status").strip().lower())
+    return len(names)
 
 
 def _tally_reviews(
@@ -736,6 +757,7 @@ async def collect_signals(
         weak_description = False
 
     failing_checks, pending_checks = _classify_checks(check_runs, commit_statuses)
+    passed_checks = _count_passed_checks(check_runs, commit_statuses)
 
     if reviews is not None:
         approvals, changes_requested, head_approvals = _tally_reviews(reviews, head_sha=head_sha)
@@ -795,6 +817,8 @@ async def collect_signals(
         has_conflicts=has_conflicts,
         failing_checks=failing_checks,
         pending_checks=pending_checks,
+        passed_checks=passed_checks,
+        head_approvals=head_approvals,
         open_findings=open_findings,
         resolved_findings=resolved_findings,
         unresolved_threads=unresolved_threads,

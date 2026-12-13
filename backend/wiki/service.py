@@ -11,7 +11,6 @@ import base64
 import contextlib
 import json
 import logging
-import os
 import posixpath
 import re
 from collections import Counter, defaultdict
@@ -22,8 +21,10 @@ import httpx
 
 try:  # cwd=backend
     import gh_http
+    import llm_router
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
+    from backend import llm_router  # type: ignore[no-redef]
 
 
 try:  # cwd=backend
@@ -32,17 +33,8 @@ try:  # cwd=backend
     import store
     from memory import service as memory_service
     from sandboxes.providers_review import (
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
         _glob_matches,
-        llm_chat_request,
         llm_key_for,
-        resolve_llm_provider,
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
@@ -50,17 +42,8 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import store  # type: ignore[no-redef]
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
         _glob_matches,
-        llm_chat_request,
         llm_key_for,
-        resolve_llm_provider,
     )
 
 log = logging.getLogger("pr-agent.wiki")
@@ -354,16 +337,9 @@ async def _synthesize_llm_overview(
 ) -> str | None:
     """Optionally generate a concise architecture overview via the configured LLM.
     Returns ``None`` if no LLM key is configured or on error (caller uses deterministic summary)."""
-    llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
-    llm_key, _ = llm_key_for(llm_provider)
-    if not llm_key:
+    chain = llm_router.route_chain()
+    if not any(llm_key_for(r.provider)[0] for r in chain):
         return None
-    configured_model = os.environ.get("LLM_MODEL", "").strip()
-    if not configured_model or (
-        llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
-    ):
-        configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
     mod_lines = [
         f"- `{m['id']}` ({m['file_count']} files, {m['primary_language']}): {m['role']}"
@@ -375,51 +351,30 @@ async def _synthesize_llm_overview(
         f"Description: {description or '(none)'}\n"
         f"Languages: {lang_str}\n\n"
         f"Modules:\n" + "\n".join(mod_lines) + "\n\n"
-        + (f"README excerpt:\n{readme_excerpt[:2000]}\n\n" if readme_excerpt else "")
+        + (f"README excerpt:\n{llm_router.untrusted_block('readme', readme_excerpt[:2000])}\n\n" if readme_excerpt else "")
         + (f"Key conventions:\n{memories_summary[:1200]}\n\n" if memories_summary else "")
         + "Write a concise, grounded 2-paragraph technical architecture overview of this repository "
         "in Markdown (under 200 words). Only state facts directly supported by the module list and README."
     )
 
-    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, 0)
-    req_headers = {
-        "Authorization": f"Bearer {llm_key}",
-        "Content-Type": "application/json",
-        **extra_headers,
-    }
     messages = [
         {
             "role": "system",
-            "content": "You write crisp, factual repository architecture documentation grounded strictly in indexed repo files.",
+            "content": llm_router.with_untrusted_policy(
+                "You write crisp, factual repository architecture documentation grounded strictly in indexed repo files."
+            ),
         },
         {"role": "user", "content": prompt},
     ]
-
-    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=45.0)
     try:
-        async with client_cm as http:
-            resp = await http.post(
-                llm_url,
-                headers=req_headers,
-                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
-            )
-            text = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
-            if (
-                llm_provider == "openrouter"
-                and send_model != OPENROUTER_FALLBACK_MODEL
-                and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not text))
-            ):
-                resp = await http.post(
-                    llm_url,
-                    headers=req_headers,
-                    json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
-                )
-                if resp.status_code == 200:
-                    text = _extract_choice_content(resp.json())
-            return text.strip() if text and text.strip() else None
+        result = await llm_router.chat_completion(
+            messages, repo=repo, pr_number=0, client=client, timeout_s=40.0, routes=chain
+        )
     except Exception as exc:
         log.warning("wiki.index: LLM overview synthesis skipped (%s)", type(exc).__name__)
         return None
+    text = result.content.strip()
+    return text or None
 
 
 async def index_repo(
@@ -744,19 +699,11 @@ async def ask_wiki(
     top_refs = [{k: v for k, v in r.items() if k != "score"} for r in references[:6]]
 
     # Try LLM synthesis when configured
-    llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
-    llm_key, _ = llm_key_for(llm_provider)
+    chain = llm_router.route_chain()
     answer_text = ""
     used_llm = False
 
-    if llm_key:
-        configured_model = os.environ.get("LLM_MODEL", "").strip()
-        if not configured_model or (
-            llm_provider != "openrouter"
-            and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
-        ):
-            configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
-
+    if any(llm_key_for(r.provider)[0] for r in chain):
         ctx_parts = [f"Repository: {repo}"]
         if index:
             ov = (index.get("pages") or {}).get("overview") or {}
@@ -775,35 +722,24 @@ async def ask_wiki(
             ctx_parts.append(
                 "Matched References:\n" + "\n".join(f"- [{r['label']}] {r['detail']}" for r in top_refs)
             )
-        ctx_parts.append(f"Question: {q_clean}")
+        ctx_parts.append("Question: " + llm_router.untrusted_block("question", q_clean))
 
-        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, 0)
-        req_headers = {
-            "Authorization": f"Bearer {llm_key}",
-            "Content-Type": "application/json",
-            **extra_headers,
-        }
         messages = [
             {
                 "role": "system",
-                "content": (
+                "content": llm_router.with_untrusted_policy(
                     "You are PR Agent's Repo Wiki assistant. Answer concisely (under 200 words) "
                     "using ONLY the provided indexed repository structure, modules, and memories."
                 ),
             },
             {"role": "user", "content": "\n\n".join(ctx_parts)},
         ]
-        client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=45.0)
         try:
-            async with client_cm as http:
-                resp = await http.post(
-                    llm_url,
-                    headers=req_headers,
-                    json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
-                )
-                if resp.status_code == 200:
-                    answer_text = _extract_choice_content(resp.json()).strip()
-                    used_llm = bool(answer_text)
+            result = await llm_router.chat_completion(
+                messages, repo=repo, pr_number=0, client=client, timeout_s=40.0, routes=chain
+            )
+            answer_text = result.content.strip()
+            used_llm = bool(answer_text)
         except Exception as exc:
             log.warning("wiki.ask: LLM call failed (%s)", type(exc).__name__)
 

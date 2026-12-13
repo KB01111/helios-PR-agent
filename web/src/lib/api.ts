@@ -533,6 +533,20 @@ export interface Analytics {
     queued: number;
     running: number;
   };
+  /** Daily snapshots, oldest first (empty for tenant-restricted org-wide views). */
+  history?: AnalyticsDay[];
+}
+
+export interface AnalyticsDay {
+  date: string;
+  prs_open: number | null;
+  prs_merged: number | null;
+  avg_score: number | null;
+  findings_total: number | null;
+  signal_rate: number | null;
+  memory_total: number | null;
+  runs_completed: number | null;
+  runs_failed: number | null;
 }
 
 export interface ManualReview {
@@ -821,9 +835,20 @@ export interface WorkflowIntelligence {
   external_providers?: WorkflowExternalProvider[];
   unified_findings?: WorkflowUnifiedFinding[];
   gate?: WorkflowGate | null;
+  /** Backend-wide gate mode; a repo's `.pragent.yaml` `workflow_gate` may override it. */
+  gate_mode?: "shadow" | "enforce" | string;
+  collection?: WorkflowCollection | null;
   events?: WorkflowEvent[];
   budget?: WorkflowBudget | null;
   [k: string]: unknown;
+}
+
+export interface WorkflowCollection {
+  state: "collected" | "pending" | "not_scheduled" | "disabled" | string;
+  complete?: boolean;
+  decided_by?: string;
+  finding_count?: number;
+  providers?: Record<string, string>;
 }
 
 /* ---------------------------------------------------------------- tenancy */

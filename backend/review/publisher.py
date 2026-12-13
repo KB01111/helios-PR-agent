@@ -81,6 +81,7 @@ from .pipeline import (
     resolve_llm_runtime,
     verify_and_filter_findings,
 )
+from .external_scanners import EXTERNAL_TOOLS, run_external_scanners
 from .scanner import SCAN_RULES, _file_allowed, scan_diff_file, scan_parsed_diff
 
 log = logging.getLogger("pr-agent.review.publisher")
@@ -652,6 +653,7 @@ def render_summary_comment(
     incremental_from: str | None = None,
     applied_learnings: Sequence[dict[str, Any] | str] | None = None,
     fallback_findings: Sequence[dict[str, Any]] | None = None,
+    config_warnings: Sequence[str] | None = None,
     cut_notes: Sequence[str] | None = None,
     pre_merge_checks: Sequence[dict[str, Any]] | None = None,
     linked_issues: Sequence[dict[str, Any]] | None = None,
@@ -745,8 +747,13 @@ def render_summary_comment(
                 continue
             cname = _escape_md_cell(str(chk.get("name") or "Check"))
             cmode = f"`{_escape_md_cell(str(chk.get('mode') or 'warning'))}`"
-            passed = bool(chk.get("passed", True))
-            cstatus = "\u2705 Pass" if passed else ("\u274c Fail" if chk.get("mode") == "error" else "\u26a0\ufe0f Warn")
+            passed = chk.get("passed", True)
+            if passed is None:
+                cstatus = "\u2754 Not evaluated"
+            elif passed is True:
+                cstatus = "\u2705 Pass"
+            else:
+                cstatus = "\u274c Fail" if chk.get("mode") == "error" else "\u26a0\ufe0f Warn"
             cdetail = _escape_md_cell(str(chk.get("detail") or "—"))
             chk_rows.append(f"| {cname} | {cmode} | {cstatus} | {cdetail} |")
         if len(chk_rows) > 2:
@@ -780,6 +787,13 @@ def render_summary_comment(
                 mem_lines.append(f"- {entry.strip()}")
         if mem_lines:
             sections.append("### Applied repo learnings\n" + "\n".join(mem_lines))
+
+    if config_warnings:
+        warn_lines = "\n".join(f"- {w}" for w in list(config_warnings)[:15])
+        sections.append(
+            "<details>\n<summary>\u26a0\ufe0f Repository config notes</summary>\n\n"
+            f"{warn_lines}\n</details>"
+        )
 
     if cut_notes:
         note_lines = "\n".join(f"- {n}" for n in cut_notes[:15])
@@ -893,6 +907,7 @@ async def publish_review(
     github_token: str,
     incremental_from: str | None = None,
     applied_learnings: Sequence[dict[str, Any] | str] | None = None,
+    config_warnings: Sequence[str] | None = None,
     cut_notes: Sequence[str] | None = None,
     all_open_findings: Sequence[dict[str, Any]] | None = None,
     persist_comment_ids: bool = True,
@@ -1080,6 +1095,7 @@ async def publish_review(
                 applied_learnings=applied_learnings,
                 fallback_findings=fallback_findings,
                 cut_notes=cut_notes,
+                config_warnings=config_warnings,
                 pre_merge_checks=pre_merge_checks,
                 linked_issues=linked_issues,
                 review_history=_render_review_history(
@@ -1359,6 +1375,96 @@ async def _fetch_linked_issues(
     return out
 
 
+_BLOCKING_SEVERITIES = frozenset({"critical", "major"})
+
+
+def decide_review_event(
+    merged_cfg: dict[str, Any],
+    open_findings: Sequence[dict[str, Any]],
+    pre_merge_checks: Sequence[dict[str, Any]],
+    *,
+    partial: bool,
+) -> str | None:
+    """Pick an opt-in GitHub review decision (``APPROVE``/``REQUEST_CHANGES``).
+
+    Returns ``None`` (stay ``COMMENT``-only) unless `.pragent.yaml` opts in via
+    ``review_decision``. A partial review never approves or requests changes:
+    unreviewed code is not evidence either way. Unevaluated blocking checks
+    count as blocking (fail closed).
+    """
+    cfg = merged_cfg.get("review_decision") if isinstance(merged_cfg.get("review_decision"), dict) else {}
+    approve = bool(cfg.get("approve_when_clean"))
+    request_changes = bool(cfg.get("request_changes_on_blocking"))
+    if partial or not (approve or request_changes):
+        return None
+    blocking = any(
+        str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
+        and str(f.get("state") or "open").lower() == "open"
+        for f in open_findings
+    ) or any(
+        isinstance(c, dict) and c.get("mode") == "error" and c.get("passed") is False
+        for c in pre_merge_checks
+    )
+    if blocking:
+        return "REQUEST_CHANGES" if request_changes else None
+    return "APPROVE" if approve else None
+
+
+async def _post_review_decision(
+    client: Any,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    github_token: str,
+    *,
+    event: str,
+    agent_name: str,
+    reason: str,
+) -> bool:
+    """Post one body-only decision review per (head, event); never raises.
+
+    Kept separate from the inline COMMENT review so its delivery journal and
+    422 fallbacks stay unchanged. GitHub refuses APPROVE/REQUEST_CHANGES on a
+    PR authored by the same identity (HTTP 422); that is logged, not retried.
+    """
+    if not github_token or not head_sha or event not in ("APPROVE", "REQUEST_CHANGES"):
+        return False
+    claim_key = f"review-decision:{_norm_repo(repo)}#{int(pr_number)}@{head_sha}:{event}"
+    try:
+        if not await store.arset(claim_key, "1", ex=dm.FINDING_TTL_S, nx=True):
+            return False
+    except Exception as exc:
+        log.warning("review.publisher: could not claim review decision (%s)", type(exc).__name__)
+        return False
+    marker = f"<!-- pr-agent-decision:{head_sha}:{event} -->"
+    verb = "Approved" if event == "APPROVE" else "Changes requested"
+    payload = {
+        "event": event,
+        "commit_id": head_sha,
+        "body": f"\U0001f916 {agent_name}: {verb} \u2014 {reason}\n\n{marker}",
+    }
+    try:
+        resp = await client.post(
+            f"{GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/reviews",
+            headers={
+                "Authorization": f"Bearer {github_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json=payload,
+        )
+    except Exception as exc:
+        log.warning("review.publisher: review decision post raised %s", type(exc).__name__)
+        await asyncio.to_thread(store.rdelete, claim_key)
+        return False
+    if resp.status_code in (200, 201):
+        return True
+    if resp.status_code != 422:  # 422 is permanent for this head; keep the claim.
+        await asyncio.to_thread(store.rdelete, claim_key)
+    log.info("review.publisher: %s review for %s#%s returned HTTP %s", event, repo, pr_number, resp.status_code)
+    return False
+
+
 async def _apply_auto_labels(
     client: Any,
     repo: str,
@@ -1559,6 +1665,8 @@ async def run_structured_review(
         else:
             repo_cfg = RepoConfig()
         merged_cfg = merge_agent_and_repo_config(agent_config, repo_cfg)
+        for warning in merged_cfg.get("config_warnings") or []:
+            logs.append(f"review_only: config warning: {warning}")
 
         pr_meta = {
             "repo": repo,
@@ -1876,6 +1984,27 @@ async def run_structured_review(
         )
         if tool_findings:
             logs.append(f"review_only: built-in static scanner detected {len(tool_findings)} issue(s).")
+        # Config names `gitleaks`/`semgrep` run the real binaries when installed
+        # (SARIF in, anchored to added lines). Absent binaries are reported as
+        # unavailable — the built-in regex rules above are never relabelled.
+        external_requested = [
+            t for t in (str(x).strip().lower() for x in (merged_cfg.get("tools") or [])) if t in EXTERNAL_TOOLS
+        ]
+        if external_requested:
+            try:
+                ext_findings, ext_status = await asyncio.to_thread(
+                    run_external_scanners, parsed_diff, external_requested, logs=logs
+                )
+            except Exception as exc:  # never let a scanner break the review
+                ext_findings, ext_status = [], {t: "failed" for t in external_requested}
+                logs.append(f"scanner: external scanners failed ({type(exc).__name__}).")
+            merged_cfg["scanner_status"] = ext_status
+            seen_tool = {(f.file, f.start_line) for f in tool_findings}
+            for ef in ext_findings:
+                if not _file_allowed(ef.file, path_filters) or (ef.file, ef.start_line) in seen_tool:
+                    continue
+                seen_tool.add((ef.file, ef.start_line))
+                tool_findings.append(ef)
 
         pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])
         linked_issue_nums = extract_linked_issue_numbers(title, description)
@@ -2003,7 +2132,7 @@ async def run_structured_review(
             evaluated_pre_merge = list(pm_out.get("checks") or [])
             evaluated_linked_issues = list(pm_out.get("linked_issues") or [])
             if evaluated_pre_merge:
-                failed_n = sum(1 for c in evaluated_pre_merge if not c.get("passed", True))
+                failed_n = sum(1 for c in evaluated_pre_merge if c.get("passed") is False)
                 logs.append(
                     f"review_only: evaluated {len(evaluated_pre_merge)} custom pre-merge check(s) ({failed_n} failed)."
                 )
@@ -2143,6 +2272,7 @@ async def run_structured_review(
             incremental_from=fetched.incremental_from if fetched.is_incremental else None,
             applied_learnings=applied_learnings,
             cut_notes=cut_notes,
+            config_warnings=merged_cfg.get("config_warnings") or None,
             all_open_findings=all_open_preview,
             persist_comment_ids=False,
             allow_inline=not anchor_diff_unavailable,
@@ -2186,7 +2316,9 @@ async def run_structured_review(
                     linked_issues=evaluated_linked_issues,
                 )
             labels_cfg = merged_cfg.get("labels") if isinstance(merged_cfg.get("labels"), dict) else {}
-            if labels_cfg.get("enabled") and labels_cfg.get("auto_apply"):
+            # Single opt-in: `labels.auto_apply: true` is enough; an explicit
+            # `labels.enabled: false` still wins (see LabelsConfig).
+            if labels_cfg.get("auto_apply") and labels_cfg.get("enabled", True):
                 applied_lbls = await _apply_auto_labels(
                     gh,
                     repo,
@@ -2205,6 +2337,23 @@ async def run_structured_review(
                     final_sha = head_sha
                 else:
                     final_sha = get_last_reviewed_sha(repo, pr_number)
+            decision = decide_review_event(
+                merged_cfg, all_open_preview, evaluated_pre_merge, partial=partial
+            )
+            if decision:
+                blocking_n = sum(
+                    1 for f in all_open_preview if str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
+                )
+                reason = (
+                    "no open critical/major findings and all blocking pre-merge checks passed."
+                    if decision == "APPROVE"
+                    else f"{blocking_n} open critical/major finding(s) or failing blocking checks."
+                )
+                if await _post_review_decision(
+                    gh, repo, pr_number, head_sha, github_token,
+                    event=decision, agent_name=agent_name, reason=reason,
+                ):
+                    logs.append(f"review_only: submitted {decision} review.")
         else:
             logs.append("review_only: both GitHub writes failed; keeping findings unpublished for retry.")
 

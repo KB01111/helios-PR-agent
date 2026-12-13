@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
 
 log = logging.getLogger("pr-agent.events")
 
-CONFIG_FILES = (".pragent.yaml", ".pragent.yml")
+CONFIG_FILES = (".pragent.yaml", ".pragent.yml", ".coderabbit.yaml", ".coderabbit.yml")
 OWN_CHECK_RUN_NAME = "PR Agent · Merge readiness"
 OWN_STATUS_CONTEXT = "pr-agent/merge-readiness"
 # Bot senders are ignored for conversational events (no reply loops), but not

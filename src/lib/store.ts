@@ -70,6 +70,7 @@ export type TabId =
   | "review"
   | "agents"
   | "runs"
+  | "intelligence"
   | "autonomy"
   | "quota"
   | "providers"
@@ -84,6 +85,7 @@ export const TAB_IDS: TabId[] = [
   "review",
   "agents",
   "runs",
+  "intelligence",
   "autonomy",
   "quota",
   "providers",

@@ -1322,8 +1322,14 @@ async def publish_readiness(
     dirty_token: Any = _UNSET,
     snapshot_at: str | None = None,
     incomplete_signals: list[str] | None = None,
+    workflow_gate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist ``report`` + PR Inbox entry and optionally publish Check Run/Status + comment."""
+    """Persist ``report`` + PR Inbox entry and optionally publish Check Run/Status + comment.
+
+    ``workflow_gate`` (``{"mode": "enforce", "status": ..., "blockers": [...]}``)
+    is only passed when Helios gate enforcement is opted in; the published
+    conclusion then also requires ``MERGE_READY`` (stricter, never looser).
+    """
     if not dm.valid_repo(repo):
         raise ValueError("invalid repository name")
     pr_num = int(pr_number)
@@ -1407,6 +1413,15 @@ async def publish_readiness(
                     and report.band != "blocked"
                     and not incomplete
                 )
+                if (
+                    isinstance(workflow_gate, dict)
+                    and workflow_gate.get("mode") == "enforce"
+                    and workflow_gate.get("status") != "MERGE_READY"
+                ):
+                    passes_gate = False
+                    gate_reason = f"workflow_gate:{workflow_gate.get('status') or 'unknown'}"
+                    if gate_reason not in incomplete:
+                        incomplete = [*incomplete, gate_reason]
 
                 own_client = client is None
                 http = client or gh_http.client(timeout=20.0)
@@ -1596,10 +1611,15 @@ async def recompute_pr_readiness(
     if cfg.get("_policy_incomplete") and "repo_policy" not in combined_incomplete:
         combined_incomplete.append("repo_policy")
 
+    workflow_gate = await asyncio.to_thread(
+        _enforced_workflow_gate, repo, pr_num, head_sha, signals, cfg, effective_require_approval
+    )
+
     result = await publish_readiness(
         repo,
         pr_num,
         report,
+        workflow_gate=workflow_gate,
         merge_gate=merge_gate if publish else "off",
         score_threshold=score_threshold,
         github_token=token,
@@ -1612,4 +1632,80 @@ async def recompute_pr_readiness(
         incomplete_signals=combined_incomplete,
     )
     result["signals"] = signals.model_dump()
+    if workflow_gate is not None:
+        result["workflow_gate"] = workflow_gate
     return result
+
+
+def _manifest_complete(repo: str, pr_num: int, head_sha: str) -> bool:
+    """True only when a stored, hash-valid manifest for ``head_sha`` reports no gaps."""
+    try:
+        try:
+            from workflow.context import Ledger, StoreAdapter, manifest_key
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.context import Ledger, StoreAdapter, manifest_key  # type: ignore[no-redef]
+        manifest = Ledger(StoreAdapter(store)).load_manifest(repo, pr_num, head_sha)
+    except Exception:
+        return False
+    if list(getattr(manifest, "coverage_gaps", None) or []):
+        return False
+    coverage = getattr(manifest, "coverage", None)
+    if coverage is not None:
+        return bool(getattr(coverage, "complete", False))
+    raw = store.rget_json(manifest_key(repo, pr_num, head_sha))
+    if isinstance(raw, dict) and isinstance(raw.get("coverage"), dict):
+        return bool(raw["coverage"].get("complete"))
+    return True
+
+
+def _enforced_workflow_gate(
+    repo: str,
+    pr_num: int,
+    head_sha: str,
+    signals: Any,
+    cfg: dict[str, Any],
+    require_approval: bool,
+) -> dict[str, Any] | None:
+    """Evaluate the Helios gate when enforcement is opted in; ``None`` in shadow mode.
+
+    Any evaluation error fails closed (status ``ERROR`` never equals
+    ``MERGE_READY``), so enforcement cannot be bypassed by a crash.
+    """
+    try:
+        from workflow.gate import gate_from_merge_signals, gate_mode
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.gate import gate_from_merge_signals, gate_mode  # type: ignore[no-redef]
+    if gate_mode(cfg.get("workflow_gate")) != "enforce" or not head_sha:
+        return None
+    try:
+        review_complete = _reviewed_head_matches(repo, pr_num, head_sha)
+        decision = gate_from_merge_signals(
+            signals,
+            head_sha=head_sha,
+            manifest_complete=_manifest_complete(repo, pr_num, head_sha),
+            review_complete=review_complete,
+            require_approval=require_approval,
+        )
+        return {
+            "mode": "enforce",
+            "status": str(getattr(decision.status, "value", decision.status)),
+            "blockers": [{"code": b.code, "text": b.text} for b in decision.blockers],
+            "incomplete": list(decision.incomplete),
+            "policy_version": decision.policy_version,
+        }
+    except Exception as exc:
+        log.warning("merge.publisher: enforced workflow gate failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+        return {"mode": "enforce", "status": "ERROR", "blockers": [], "incomplete": ["workflow_gate_error"]}
+
+
+def _reviewed_head_matches(repo: str, pr_num: int, head_sha: str) -> bool:
+    """PR Agent's own review is recorded for exactly ``head_sha`` (and not partial)."""
+    try:
+        try:
+            from review.publisher import _review_checkpoint
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.review.publisher import _review_checkpoint  # type: ignore[no-redef]
+        reviewed, partial, _base_ref, _base_sha = _review_checkpoint(repo, pr_num)
+    except Exception:
+        return False
+    return bool(reviewed) and not partial and str(reviewed).lower() == head_sha.lower()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import logging
 import re
 import uuid
@@ -22,7 +23,7 @@ try:  # cwd=backend
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
@@ -38,6 +39,9 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
 log = logging.getLogger("pr-agent.review.config")
 
 CONFIG_FILENAMES: tuple[str, ...] = (".pragent.yaml", ".pragent.yml")
+# CodeRabbit configs are ingested (translated) only when no `.pragent.*` exists.
+CODERABBIT_FILENAMES: tuple[str, ...] = (".coderabbit.yaml", ".coderabbit.yml")
+ALL_CONFIG_FILENAMES: tuple[str, ...] = CONFIG_FILENAMES + CODERABBIT_FILENAMES
 REPO_CONFIG_TTL_S = 7 * 24 * 3600
 # Most repos have no config file. Remember that briefly so every readiness pass,
 # review and draft check does not re-probe both filenames (2 x HTTP 404).
@@ -116,6 +120,23 @@ class LabelsConfig(BaseModel):
     enabled: bool = False
     auto_apply: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def _auto_apply_implies_enabled(cls, data: Any) -> Any:
+        """`auto_apply: true` alone opts in; only an explicit `enabled: false` vetoes it."""
+        if isinstance(data, dict) and data.get("auto_apply") is True and "enabled" not in data:
+            return {**data, "enabled": True}
+        return data
+
+
+class ReviewDecisionConfig(BaseModel):
+    """Opt-in GitHub review decisions (default: COMMENT-only reviews)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    approve_when_clean: bool = False
+    request_changes_on_blocking: bool = False
+
 
 class PreMergeCheck(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -152,13 +173,28 @@ class RepoConfig(BaseModel):
     path_instructions: list[PathInstruction] = Field(default_factory=list, max_length=50)
     auto_review: AutoReviewConfig = Field(default_factory=AutoReviewConfig)
     merge_gate: Literal["off", "advisory", "required"] = "advisory"
+    # Helios workflow gate: "shadow" (advisory, default) or "enforce" (published
+    # readiness additionally requires MERGE_READY). Unset inherits HELIOS_GATE_MODE.
+    workflow_gate: Literal["shadow", "enforce"] | None = None
     score_threshold: int = Field(default=85, ge=0, le=100)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     chat: ChatConfig = Field(default_factory=ChatConfig)
     labels: LabelsConfig = Field(default_factory=LabelsConfig)
+    review_decision: ReviewDecisionConfig = Field(default_factory=ReviewDecisionConfig)
     pre_merge_checks: list[PreMergeCheck] = Field(default_factory=list, max_length=30)
     tools: list[str] = Field(default_factory=list, max_length=20)
     weights: dict[str, int] = Field(default_factory=dict)
+    # Not part of the schema: human-readable problems found while parsing
+    # (unknown/misspelled keys, CodeRabbit keys that have no equivalent).
+    _warnings: list[str] = PrivateAttr(default_factory=list)
+
+    @property
+    def warnings(self) -> list[str]:
+        return list(self._warnings)
+
+    def with_warnings(self, warnings: list[str]) -> "RepoConfig":
+        self._warnings = [str(w)[:300] for w in warnings][:20]
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -182,6 +218,125 @@ class RepoConfig(BaseModel):
                 if isinstance(t, str) and _TOOL_RE.fullmatch(t.strip().lower())
             ]
         return out
+
+
+# Keys accepted at the top level besides RepoConfig fields (CodeRabbit-style
+# nesting hoisted by `_hoist_nested_reviews`, plus harmless metadata).
+_EXTRA_TOP_LEVEL_KEYS = frozenset({"reviews", "version", "language", "$schema", "yaml-language-server"})
+
+
+def _suggest(key: str, candidates: list[str]) -> str:
+    close = difflib.get_close_matches(key, candidates, n=1, cutoff=0.75)
+    return f" (did you mean `{close[0]}`?)" if close else ""
+
+
+def config_warnings(data: Any) -> list[str]:
+    """Report keys `RepoConfig` would silently drop (``extra="ignore"``).
+
+    The schema stays lenient so one typo never discards a whole config, but
+    every unknown key is surfaced to the maintainer instead of vanishing.
+    """
+    if not isinstance(data, dict):
+        return []
+    out: list[str] = []
+    fields = RepoConfig.model_fields
+    top_known = sorted(set(fields) | _EXTRA_TOP_LEVEL_KEYS)
+    for key, value in data.items():
+        key_s = str(key)
+        if key_s not in fields and key_s not in _EXTRA_TOP_LEVEL_KEYS:
+            out.append(f"Unknown config key `{key_s}` was ignored{_suggest(key_s, top_known)}.")
+            continue
+        if key_s not in fields or not isinstance(value, dict):
+            continue
+        annotation = fields[key_s].annotation
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            sub_known = sorted(annotation.model_fields)
+            for sub_key in value:
+                sub_s = str(sub_key)
+                if sub_s not in annotation.model_fields:
+                    out.append(
+                        f"Unknown key `{key_s}.{sub_s}` was ignored{_suggest(sub_s, sub_known)}."
+                    )
+    checks = data.get("pre_merge_checks")
+    if isinstance(checks, list):
+        known = sorted(set(PreMergeCheck.model_fields) | {"title", "description"})
+        for idx, item in enumerate(checks):
+            if isinstance(item, dict):
+                for sub in item:
+                    if str(sub) not in known:
+                        out.append(
+                            f"Unknown key `pre_merge_checks[{idx}].{sub}` was ignored{_suggest(str(sub), known)}."
+                        )
+    return out[:20]
+
+
+def translate_coderabbit(data: Any) -> tuple[dict[str, Any], list[str]]:
+    """Translate a `.coderabbit.yaml` mapping into `.pragent.yaml` shape.
+
+    Supported: ``reviews.profile``, ``reviews.path_filters``,
+    ``reviews.path_instructions``, ``reviews.auto_review`` (``enabled``,
+    ``drafts``, ``base_branches``, ``ignore_title_keywords``),
+    ``reviews.pre_merge_checks.custom_checks`` (``mode: off`` dropped),
+    ``reviews.auto_apply_labels``, ``reviews.request_changes_workflow`` and
+    ``chat.auto_reply``. Anything else is reported, never silently dropped.
+    """
+    if not isinstance(data, dict):
+        return {}, ["`.coderabbit.yaml` root is not a mapping; ignored."]
+    out: dict[str, Any] = {}
+    notes: list[str] = []
+    reviews = data.get("reviews") if isinstance(data.get("reviews"), dict) else {}
+    profile = reviews.get("profile")
+    if profile in ("chill", "assertive"):
+        out["profile"] = profile
+    if "path_filters" in reviews:
+        out["path_filters"] = reviews["path_filters"]
+    if isinstance(reviews.get("path_instructions"), list):
+        out["path_instructions"] = reviews["path_instructions"]
+    auto = reviews.get("auto_review")
+    if isinstance(auto, dict):
+        out["auto_review"] = {
+            k: auto[k] for k in ("enabled", "drafts", "base_branches", "ignore_title_keywords") if k in auto
+        }
+    pmc = reviews.get("pre_merge_checks")
+    if isinstance(pmc, dict) and isinstance(pmc.get("custom_checks"), list):
+        checks: list[dict[str, Any]] = []
+        for item in pmc["custom_checks"]:
+            if not isinstance(item, dict):
+                continue
+            mode = str(item.get("mode") or "warning").strip().lower()
+            if mode == "off":
+                continue
+            checks.append({
+                "name": item.get("name"),
+                "instructions": item.get("instructions") or item.get("name"),
+                "mode": "error" if mode == "error" else "warning",
+            })
+        out["pre_merge_checks"] = checks
+    if isinstance(pmc, dict):
+        builtin = sorted(k for k in pmc if k != "custom_checks")
+        if builtin:
+            notes.append(
+                "CodeRabbit built-in pre-merge checks are not supported and were ignored: "
+                + ", ".join(f"`{k}`" for k in builtin) + "."
+            )
+    if isinstance(reviews.get("auto_apply_labels"), bool):
+        out["labels"] = {"enabled": True, "auto_apply": reviews["auto_apply_labels"]}
+    if reviews.get("request_changes_workflow") is True:
+        out["review_decision"] = {"approve_when_clean": True, "request_changes_on_blocking": True}
+    chat = data.get("chat")
+    if isinstance(chat, dict) and isinstance(chat.get("auto_reply"), bool):
+        out["chat"] = {"enabled": chat["auto_reply"]}
+    handled = {
+        "profile", "path_filters", "path_instructions", "auto_review", "pre_merge_checks",
+        "auto_apply_labels", "request_changes_workflow",
+    }
+    ignored = sorted(str(k) for k in reviews if str(k) not in handled)
+    if ignored:
+        notes.append(
+            "CodeRabbit `reviews` keys with no PR Agent equivalent were ignored: "
+            + ", ".join(f"`{k}`" for k in ignored[:15]) + "."
+        )
+    return out, notes
 
 
 # ---------------------------------------------------------------------------
@@ -580,8 +735,11 @@ def _load_with_pyyaml(text: str) -> Any:
     return yaml.load(text, Loader=_StrictConfigLoader)  # nosec B506 - SafeLoader subclass
 
 
-def parse_pragent_yaml(text: str, *, use_pyyaml: bool = True) -> RepoConfig:
+def parse_pragent_yaml(text: str, *, use_pyyaml: bool = True, coderabbit: bool = False) -> RepoConfig:
     """Parse `.pragent.yaml` text into a validated `RepoConfig`.
+
+    With ``coderabbit=True`` the text is a `.coderabbit.yaml` and is translated
+    first. Unknown keys are reported on ``RepoConfig.warnings``.
 
     Uses a strict `yaml.SafeLoader` subclass (YAML 1.2 booleans + duplicate-key
     rejection) when PyYAML is available and `use_pyyaml=True`, falling back to
@@ -603,7 +761,12 @@ def parse_pragent_yaml(text: str, *, use_pyyaml: bool = True) -> RepoConfig:
         return RepoConfig()
     if not isinstance(data, dict):
         raise ValueError("`.pragent.yaml` root must be a YAML mapping")
-    return RepoConfig.model_validate(data)
+    if coderabbit:
+        translated, notes = translate_coderabbit(data)
+        return RepoConfig.model_validate(translated).with_warnings(
+            ["Configuration translated from `.coderabbit.yaml`.", *notes]
+        )
+    return RepoConfig.model_validate(data).with_warnings(config_warnings(data))
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +875,7 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
     field_order = (
         "profile",
         "merge_gate",
+        "workflow_gate",
         "score_threshold",
         "auto_review",
         "path_filters",
@@ -719,6 +883,7 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
         "memory",
         "chat",
         "labels",
+        "review_decision",
         "pre_merge_checks",
         "tools",
         "weights",
@@ -733,6 +898,11 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
 # ---------------------------------------------------------------------------
 # GitHub base-branch loader with Redis blob-SHA caching
 # ---------------------------------------------------------------------------
+
+
+def _cached_config(cached: dict[str, Any]) -> RepoConfig:
+    warnings = cached.get("warnings") if isinstance(cached.get("warnings"), list) else []
+    return RepoConfig.model_validate(cached["config"]).with_warnings([str(w) for w in warnings])
 
 
 async def load_repo_config_with_source(
@@ -791,7 +961,7 @@ async def load_repo_config_with_source(
     own = client is None
     client = client or gh_http.client(timeout=15.0)
     try:
-        for filename in CONFIG_FILENAMES:
+        for filename in ALL_CONFIG_FILENAMES:
             req_headers = dict(headers)
             if (
                 cached_dict.get("path") == filename
@@ -817,7 +987,7 @@ async def load_repo_config_with_source(
 
             if resp.status_code == 304 and isinstance(cached_dict.get("config"), dict):
                 try:
-                    return RepoConfig.model_validate(cached_dict["config"]), "repo"
+                    return _cached_config(cached_dict), "repo"
                 except Exception:
                     return RepoConfig(), "default"
 
@@ -839,7 +1009,7 @@ async def load_repo_config_with_source(
                 and isinstance(cached_dict.get("config"), dict)
             ):
                 try:
-                    return RepoConfig.model_validate(cached_dict["config"]), "repo"
+                    return _cached_config(cached_dict), "repo"
                 except Exception as exc:
                     log.debug("review.config: cached config invalid for %s (%s); reloading", repo, type(exc).__name__)
 
@@ -852,7 +1022,7 @@ async def load_repo_config_with_source(
                     log.warning("review.config: %s in %s exceeds size limit; ignoring", filename, repo)
                     return RepoConfig(), "default"
                 yaml_text = raw_bytes.decode("utf-8")
-                parsed = parse_pragent_yaml(yaml_text)
+                parsed = parse_pragent_yaml(yaml_text, coderabbit=filename in CODERABBIT_FILENAMES)
             except Exception as exc:
                 log.warning("review.config: invalid %s in %s@%s (%s); using defaults", filename, repo, base_ref, exc)
                 return RepoConfig(), "default"
@@ -864,6 +1034,7 @@ async def load_repo_config_with_source(
                 "path": filename,
                 "ref": base_ref,
                 "config": parsed.model_dump(exclude_unset=True),
+                "warnings": parsed.warnings,
             }
             try:
                 store.rset_json(cache_key, stored, ex=REPO_CONFIG_TTL_S)
@@ -1004,6 +1175,7 @@ def merge_agent_and_repo_config(
         "autofix": str(agent.get("autofix") or "suggest"),
         "profile": profile,
         "merge_gate": merge_gate,
+        "workflow_gate": rc.workflow_gate if "workflow_gate" in repo_set else agent.get("workflow_gate"),
         "score_threshold": score_threshold,
         "memory_enabled": bool(memory_enabled),
         "memory": {
@@ -1013,6 +1185,8 @@ def merge_agent_and_repo_config(
         "chat_enabled": bool(chat_enabled),
         "chat": {"enabled": bool(chat_enabled)},
         "labels": rc.labels.model_dump(),
+        "review_decision": rc.review_decision.model_dump(),
+        "config_warnings": rc.warnings,
         "auto_review": rc.auto_review.model_dump(),
         "path_filters": rc.path_filters.model_dump(),
         "path_instructions": combined_instructions[:50],

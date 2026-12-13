@@ -1801,6 +1801,18 @@ async def _reap_loop() -> None:
             await _sweep_pending_wiki_refreshes()
         except Exception as exc:
             log.warning("wiki pending refresh sweep failed: %s", exc)
+        try:  # one global analytics snapshot per day (trend history)
+            await asyncio.to_thread(_record_daily_global_analytics)
+        except Exception as exc:
+            log.warning("analytics daily snapshot failed: %s", exc)
+        try:  # Helios: drive external-review collection for queued PR heads
+            try:
+                from workflow import scheduler as wf_scheduler
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+            await wf_scheduler.sweep(github_app.token_for_repo)
+        except Exception as exc:
+            log.warning("workflow collector sweep failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1954,9 +1966,20 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
     )
     if _event_at:
         try:
-            store.rset(_order_key, _event_at)
+            store.rset(_order_key, _event_at, ex=30 * 24 * 3600)
         except Exception as exc:
             log.debug("workflow shadow: ordering-state write failed: %s", exc)
+    # Queue external-review collection for this head (driven by _reap_loop).
+    try:
+        try:
+            from workflow import scheduler as wf_scheduler
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        wf_scheduler.mark_pending(
+            repo, int(pr_number), head_sha, risk=str(getattr(manifest, "risk_band", "") or "normal")
+        )
+    except Exception as exc:
+        log.debug("workflow shadow: collector scheduling failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -3880,6 +3903,16 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
     gate_out: dict[str, Any] | None = None
     # Gate only for the chosen (task/pointer) head: a stale report for an
     # older head must not produce a current-head gate verdict.
+    _stored_collection: dict[str, Any] | None = None
+    if head_sha:
+        try:
+            try:
+                from workflow import scheduler as _wf_sched
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow import scheduler as _wf_sched  # type: ignore[no-redef]
+            _stored_collection = _wf_sched.load_result(repo, pr_num, head_sha)
+        except Exception:
+            _stored_collection = None
     if report is not None and report_head and head_sha and report_head == head_sha:
         try:
             try:
@@ -3914,7 +3947,9 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 safety_approved=report.get("safety_approved") is True,
                 incomplete_signals=incomplete_signals,
                 manifest_complete=bool(coverage_complete) if coverage_complete is not None else False,
-                collection_complete=bool(external_providers),
+                collection_complete=bool(external_providers) or bool(
+                    isinstance(_stored_collection, dict) and _stored_collection.get("complete")
+                ),
                 verification_level=None,
             )
             gate_out = {
@@ -3951,6 +3986,26 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             raise HTTPException(status_code=503, detail="storage unavailable")
         raise HTTPException(status_code=404, detail="workflow state not available")
 
+    collection: dict[str, Any] | None = None
+    if head_sha:
+        try:
+            try:
+                from workflow import scheduler as wf_scheduler
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+            collection = wf_scheduler.describe(repo, pr_num, head_sha)
+        except Exception as exc:
+            log.debug("workflow: collection state read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    try:
+        try:
+            from workflow.gate import gate_mode
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow.gate import gate_mode  # type: ignore[no-redef]
+        gate_mode_value = gate_mode()
+    except Exception:
+        gate_mode_value = "shadow"
+
     risk_band = None
     for source in (report, task, manifest_obj):
         if source is None:
@@ -3976,6 +4031,9 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         "external_providers": external_providers,
         "unified_findings": unified_findings,
         "gate": gate_out,
+        # Global mode only: repo `.pragent.yaml` `workflow_gate` may override per repo.
+        "gate_mode": gate_mode_value,
+        "collection": collection,
         "events": events_out,
         "budget": (
             {"mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None), "remaining": None}
@@ -4170,6 +4228,22 @@ def get_pull_findings(
         "pr_number": pr_num,
         "findings": review_mod.list_pr_findings(repo, pr_num, state=state or None),
     }
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/findings.sarif")
+def get_pull_findings_sarif(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    state: str | None = Query(default="open"),
+) -> dict[str, Any]:
+    """Stored findings as a SARIF 2.1.0 log (GitHub code-scanning upload format)."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    return review_mod.findings_to_sarif(review_mod.list_pr_findings(repo, pr_num, state=state or None))
 
 
 @app.post("/repos/{owner}/{name}/pulls/{pr_number}/findings/{fingerprint}/state")
@@ -4373,21 +4447,97 @@ async def list_repo_pulls(
     return {"repo": repo, "items": items}
 
 
+ANALYTICS_HISTORY_TTL_S = 120 * 24 * 3600
+_ANALYTICS_HISTORY_MAX_DAYS = 90
+
+
+def _analytics_snapshot_key(scope: str, day: str) -> str:
+    return f"analytics:daily:{scope}:{day}"
+
+
+def _compact_analytics(payload: dict[str, Any], day: str) -> dict[str, Any]:
+    prs = payload.get("prs") or {}
+    findings = payload.get("findings") or {}
+    memory = payload.get("memory") or {}
+    runs = payload.get("runs") or {}
+    return {
+        "date": day,
+        "prs_open": prs.get("open"),
+        "prs_merged": prs.get("merged"),
+        "avg_score": prs.get("avg_score"),
+        "bands": prs.get("bands"),
+        "findings_total": findings.get("total"),
+        "findings_by_state": findings.get("by_state"),
+        "signal_rate": findings.get("signal_rate"),
+        "memory_total": memory.get("total"),
+        "runs_completed": runs.get("completed"),
+        "runs_failed": runs.get("failed"),
+    }
+
+
+def _record_analytics_snapshot(scope: str, payload: dict[str, Any]) -> None:
+    """Upsert today's compact snapshot for ``scope`` (last write of the day wins)."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    try:
+        store.rset_json(_analytics_snapshot_key(scope, day), _compact_analytics(payload, day),
+                        ex=ANALYTICS_HISTORY_TTL_S)
+    except Exception as exc:
+        log.debug("analytics snapshot write failed for %s (%s)", scope, type(exc).__name__)
+
+
+def _analytics_history(scope: str, days: int) -> list[dict[str, Any]]:
+    """Daily snapshots for the last ``days`` days, oldest first (missing days omitted)."""
+    today = datetime.now(timezone.utc).date()
+    keys = [
+        _analytics_snapshot_key(scope, (today - timedelta(days=offset)).isoformat())
+        for offset in range(max(1, min(days, _ANALYTICS_HISTORY_MAX_DAYS)) - 1, -1, -1)
+    ]
+    try:
+        return [rec for rec in store.rget_json_many(keys) if isinstance(rec, dict)]
+    except Exception:
+        return []
+
+
+def _record_daily_global_analytics() -> None:
+    """Reaper hook: capture one global snapshot per day even if nobody opens the page."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    if not store.rset(f"analytics:daily-lock:{day}", "1", ex=26 * 3600, nx=True):
+        return
+    _record_analytics_snapshot("all", _compute_analytics(None, None))
+
+
 @app.get("/analytics")
 def get_analytics(
     request: Request,
     repo: str | None = Query(default=None),
+    history_days: int = Query(default=30, ge=0, le=_ANALYTICS_HISTORY_MAX_DAYS),
 ) -> dict[str, Any]:
-    """Aggregate PR readiness, review findings quality, memory, and run telemetry from Redis."""
+    """Aggregate PR readiness, review findings quality, memory, and run telemetry from Redis.
+
+    ``history`` carries up to ``history_days`` daily snapshots (oldest first)
+    so the dashboard can show trends, not just the current snapshot. Tenant-
+    restricted org-wide views get no history (snapshots are per repo/global).
+    """
     _require_auth(request)
     clean_repo = (repo or "").strip() or None
     if clean_repo is not None and not dm.valid_repo(clean_repo):
         raise HTTPException(status_code=400, detail="invalid repository name")
+    _actx = _tenant_ctx(request)
+    payload = _compute_analytics(clean_repo, _actx)
+    if clean_repo or not _tenant_restricted(_actx):
+        scope = clean_repo.lower() if clean_repo else "all"
+        _record_analytics_snapshot(scope, payload)
+        payload["history"] = _analytics_history(scope, history_days) if history_days else []
+    else:
+        payload["history"] = []
+    return payload
+
+
+def _compute_analytics(clean_repo: str | None, _actx: tenancy.TenantContext | None) -> dict[str, Any]:
     repo_low = clean_repo.lower() if clean_repo else None
 
     # Restricted tenants only ever see their enabled repositories' data.
-    _actx = _tenant_ctx(request)
-    _restricted = _tenant_restricted(_actx)
+    _restricted = _actx is not None and _tenant_restricted(_actx)
     _visible_agents: list[dict[str, Any]] = []
     _allowed_repos: set[str] = set()
     if _restricted:
@@ -4490,7 +4640,7 @@ def get_analytics(
             continue
         if repo_low and str(rec.get("repo") or "").lower() != repo_low:
             continue
-        if _restricted and not _run_visible(_actx, rec, _visible_agents):
+        if _restricted and _actx is not None and not _run_visible(_actx, rec, _visible_agents):
             continue
         run_counts["total"] += 1
         rst = str(rec.get("status") or "").lower()

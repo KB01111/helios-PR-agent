@@ -7,6 +7,7 @@ import {
   Gauge,
   Inbox,
   KeyRound,
+  Lightbulb,
   Monitor,
   Moon,
   Plug,
@@ -61,6 +62,7 @@ import { PrInboxPage } from "@/pages/pr-inbox";
 import { ProvidersPage } from "@/pages/providers";
 import { QuotaPage } from "@/pages/quota";
 import { ReviewPage } from "@/pages/review";
+import { IntelligencePage } from "@/pages/intelligence";
 import { RunsPage } from "@/pages/runs";
 import { SettingsPage } from "@/pages/settings";
 
@@ -133,6 +135,14 @@ const TABS: TabDef[] = [
     icon: Activity,
     group: "Workspace",
     sub: "Runs recorded by the backend while this PC was offline.",
+  },
+  {
+    id: "intelligence",
+    label: "Workflow & wiki",
+    title: "Workflow intelligence & Repo Wiki",
+    icon: Lightbulb,
+    group: "Workspace",
+    sub: "Helios workflow state and merge gate for a PR, plus Repo Wiki questions — same backend as the web dashboard.",
   },
   {
     id: "autonomy",
@@ -475,6 +485,7 @@ export function App() {
     { id: "review", label: "Review", node: <ReviewPage active={tab === "review"} /> },
     { id: "agents", label: "Agents & sync", node: <AgentsPage active={tab === "agents"} /> },
     { id: "runs", label: "Runs", node: <RunsPage active={tab === "runs"} /> },
+    { id: "intelligence", label: "Workflow & wiki", node: <IntelligencePage active={tab === "intelligence"} /> },
     { id: "autonomy", label: "Autonomy", node: <AutonomyPage active={tab === "autonomy"} /> },
     { id: "quota", label: "Quota", node: <QuotaPage active={tab === "quota"} /> },
     { id: "providers", label: "Providers", node: <ProvidersPage active={tab === "providers"} /> },

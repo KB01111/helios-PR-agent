@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import logging
 import threading
 import uuid
@@ -246,7 +247,9 @@ class StoreTaskBackend:
     def set(self, key: str, value: str) -> bool:
         store = self._resolve()
         if hasattr(store, "rset"):
-            return bool(store.rset(key, value))
+            # Every wf* write refreshes a bounded TTL so abandoned PRs'
+            # task records, head pointers and delivery markers expire.
+            return bool(store.rset(key, value, ex=WORKFLOW_TTL_S))
         if hasattr(store, "set"):
             result = store.set(key, value)
             return True if result is None else bool(result)
@@ -257,7 +260,7 @@ class StoreTaskBackend:
         if hasattr(store, "nx_set"):
             return bool(store.nx_set(key, value))
         if hasattr(store, "rset"):
-            return bool(store.rset(key, value, nx=True))
+            return bool(store.rset(key, value, ex=WORKFLOW_TTL_S, nx=True))
         if hasattr(store, "set"):
             try:
                 return bool(store.set(key, value, nx=True))
@@ -301,6 +304,20 @@ class StoreTaskBackend:
             yield uuid.uuid4().hex
         finally:
             local.release()
+
+
+# Task records, head pointers and delivery markers expire after this long
+# without a write (each write refreshes it). Default 30 days; override with
+# HELIOS_WORKFLOW_TTL_S (minimum 1 day so an active PR never loses state).
+def _workflow_ttl() -> int:
+    try:
+        raw = int(os.environ.get("HELIOS_WORKFLOW_TTL_S", "") or 30 * 24 * 3600)
+    except ValueError:
+        raw = 30 * 24 * 3600
+    return max(24 * 3600, raw)
+
+
+WORKFLOW_TTL_S = _workflow_ttl()
 
 
 def _task_key(task_id: str) -> str:

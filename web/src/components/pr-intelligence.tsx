@@ -292,7 +292,22 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
 
         {/* Gate */}
         <section aria-label="Merge gate">
-          <h3 className="text-sm font-semibold text-foreground">Merge gate</h3>
+          <h3 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-foreground">
+            Merge gate
+            {data.gate_mode ? (
+              <span className="rounded border border-border/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                {data.gate_mode === "enforce" ? "enforced" : "shadow (advisory)"}
+              </span>
+            ) : null}
+          </h3>
+          {data.collection ? (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              External review collection: {data.collection.state.replace(/_/g, " ")}
+              {data.collection.state === "collected"
+                ? ` · ${data.collection.complete ? "complete" : "incomplete"} · ${data.collection.finding_count ?? 0} finding(s)`
+                : ""}
+            </p>
+          ) : null}
           {!gateStatus && blockers.length === 0 && incomplete.length === 0 ? (
             <p className="mt-2 text-xs text-muted-foreground">Gate status unknown — no gate reported for this PR.</p>
           ) : (

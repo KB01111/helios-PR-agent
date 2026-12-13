@@ -18,18 +18,17 @@ import httpx
 
 try:  # cwd=backend
     import gh_http
+    import llm_router
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
+    from backend import llm_router  # type: ignore[no-redef]
 
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
     import redaction
     from sandboxes.providers_review import (
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
-        LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
@@ -44,10 +43,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import redaction  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
         DEFAULT_SYSTEM_PROMPT,
-        LLM_PROVIDERS,
         OPENROUTER_FALLBACK_MODEL,
         _OPENROUTER_RETRY_STATUSES,
         _extract_choice_content,
@@ -304,13 +300,7 @@ def resolve_llm_runtime(
     """Return `(provider, model, api_key, api_key_env)` using existing backend env conventions."""
     llm_provider = resolve_llm_provider(provider if provider is not None else os.environ.get("LLM_PROVIDER"))
     llm_key, llm_key_env = llm_key_for(llm_provider)
-    configured_model = (model if model is not None else os.environ.get("LLM_MODEL", "")).strip()
-    if not configured_model or (
-        llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
-    ):
-        configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
-    return llm_provider, configured_model, llm_key, llm_key_env
+    return llm_provider, llm_router.resolve_model(llm_provider, model), llm_key, llm_key_env
 
 
 def _redact_message_content(content: Any) -> Any:
@@ -367,7 +357,44 @@ async def call_llm(
     ]
     if llm_call is not None:
         return await llm_call(messages, json_mode)
+    try:
+        return await _call_primary_route(
+            messages, repo=repo, pr_number=pr_number, json_mode=json_mode,
+            provider=provider, model=model, client=client, logs=logs,
+        )
+    except LLMCallError as primary_exc:
+        # Ordered fallback (LLM_FALLBACK_CHAIN / LLM_ROUTING) shared with
+        # chat, wiki and autofix. The primary keeps its review-specific
+        # retries above; only routes after it are tried here.
+        fallbacks = llm_router.route_chain(provider=provider, model=model)[1:]
+        if not fallbacks:
+            raise
+        try:
+            result = await llm_router.chat_completion(
+                messages, repo=repo, pr_number=pr_number, json_mode=json_mode,
+                client=client, routes=fallbacks, logs=logs,
+            )
+        except llm_router.LLMRouteError:
+            raise primary_exc from None
+        if logs is not None:
+            logs.append(
+                f"review: primary LLM route failed ({primary_exc}); answered by fallback {result.provider}:{result.model}."
+            )
+        return result.content
 
+
+async def _call_primary_route(
+    messages: list[dict[str, Any]],
+    *,
+    repo: str,
+    pr_number: int,
+    json_mode: bool,
+    provider: str | None,
+    model: str | None,
+    client: Any,
+    logs: list[str] | None,
+) -> str:
+    """The configured primary provider, with JSON-mode and OpenRouter retries."""
     llm_provider, llm_model, llm_key, llm_key_env = resolve_llm_runtime(provider=provider, model=model)
     if not llm_key:
         raise LLMCallError(f"{llm_key_env} missing — cannot call LLM")
@@ -575,6 +602,7 @@ async def generate_walkthrough(
     )
 
     system_msg = (
+        f"{llm_router.UNTRUSTED_INPUT_POLICY}\n"
         "You are a senior software architect writing a concise PR walkthrough. "
         "Respond ONLY with valid JSON matching this exact schema:\n"
         '{"summary": string, "effort": integer 1..5, '
@@ -587,12 +615,12 @@ async def generate_walkthrough(
         "- `sequence_diagram`: valid Mermaid `sequenceDiagram` ONLY when control flow across components changed meaningfully; otherwise null."
     )
     user_msg = (
-        f"PR: {repo} #{pr_number} — {title}\n"
-        + (f"Description:\n{description}\n\n" if description else "\n")
+        f"PR: {repo} #{pr_number} — {llm_router.untrusted_block('pr-title', title)}\n"
+        + (f"Description:\n{llm_router.untrusted_block('pr-description', description)}\n\n" if description else "\n")
         + f"Changed files ({len(parsed_diff.files)}, +{parsed_diff.total_additions}/-{parsed_diff.total_deletions}): "
         + ", ".join(parsed_diff.paths[:30])
         + notes_block
-        + f"\n\nDiff:\n{diff_text}"
+        + f"\n\nDiff:\n{llm_router.untrusted_block('pr-diff', diff_text)}"
     )
 
     messages = [
@@ -880,6 +908,7 @@ async def generate_findings(
 
     sections: list[str] = [
         base_prompt,
+        llm_router.UNTRUSTED_INPUT_POLICY,
         profile_guidance,
         (
             "Respond ONLY with valid JSON matching this strict schema:\n"
@@ -926,16 +955,17 @@ async def generate_findings(
 
     description = str(pr_meta.get("body") or pr_meta.get("description") or "").strip()[:1500]
     intent_block = (
-        f"\nPR description (the author's stated intent; flag code that contradicts it):\n{description}\n"
+        "\nPR description (the author's stated intent; flag code that contradicts it):\n"
+        f"{llm_router.untrusted_block('pr-description', description)}\n"
         if description
         else ""
     )
     user_msg = (
-        f"Review pull request '{title}' in {repo} #{pr_number}.\n"
+        f"Review pull request {llm_router.untrusted_block('pr-title', title)} in {repo} #{pr_number}.\n"
         f"sha={pr_meta.get('sha', '')} action={pr_meta.get('action', '')}"
         + intent_block
         + notes_block
-        + f"\n\nLine-numbered diff:\n{diff_for_prompt}"
+        + f"\n\nLine-numbered diff:\n{llm_router.untrusted_block('pr-diff', diff_for_prompt)}"
     )
 
     messages = [
@@ -1352,6 +1382,34 @@ def extract_linked_issue_numbers(title: str = "", body: str = "", *, limit: int 
     return seen
 
 
+def _coerce_passed(value: Any) -> bool | None:
+    """Strictly parse an evaluator ``passed`` value; ``None`` means unusable."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "pass", "passed", "yes"):
+            return True
+        if lowered in ("false", "fail", "failed", "no"):
+            return False
+    return None
+
+
+def _unevaluated_check(check: dict[str, str], reason: str) -> dict[str, Any]:
+    """Result row for a configured check the evaluator could not decide.
+
+    Blocking (``mode: error``) checks fail closed; warnings stay unknown.
+    """
+    blocking = check.get("mode") == "error"
+    return {
+        "name": check["name"],
+        "mode": check["mode"],
+        "passed": False if blocking else None,
+        "evaluated": False,
+        "detail": (f"Not evaluated: {reason}." + (" Blocking until re-evaluated." if blocking else ""))[:240],
+    }
+
+
 async def evaluate_pre_merge_checks(
     parsed_diff: ParsedDiff,
     pr_meta: dict[str, Any],
@@ -1365,7 +1423,14 @@ async def evaluate_pre_merge_checks(
 ) -> dict[str, Any]:
     """Evaluate `.pragent.yaml` custom `pre_merge_checks` and linked GitHub issues against the diff.
 
-    Returns `{"checks": [...], "linked_issues": [...]}` and fails open on LLM/JSON errors.
+    Returns `{"checks": [...], "linked_issues": [...]}`.
+
+    Fails *closed* for blocking checks: when the evaluator errors, returns
+    non-JSON, omits a configured check, or returns an unparseable ``passed``
+    value, every ``mode: error`` check is reported ``passed: False`` with
+    ``evaluated: False`` so merge readiness cannot turn green on an evaluator
+    outage. ``mode: warning`` checks are reported ``passed: None`` (unknown,
+    non-blocking) in the same situations.
     """
     norm_checks: list[dict[str, str]] = []
     for raw in checks:
@@ -1404,11 +1469,11 @@ async def evaluate_pre_merge_checks(
     diff_snippet = (budgeted_diff or parsed_diff.raw)[:18000]
 
     prompt_sections: list[str] = [
-        f"PR: {repo} #{pr_number} — {title}",
+        f"PR: {repo} #{pr_number} — {llm_router.untrusted_block('pr-title', title)}",
         f"Changed files: {', '.join(parsed_diff.paths[:40])}",
     ]
     if description:
-        prompt_sections.append(f"PR description:\n{description}")
+        prompt_sections.append(f"PR description:\n{llm_router.untrusted_block('pr-description', description)}")
     if norm_checks:
         check_lines = [
             f"- name={c['name']!r} (mode={c['mode']}): {c['instructions']}"
@@ -1417,13 +1482,15 @@ async def evaluate_pre_merge_checks(
         prompt_sections.append("Custom pre-merge checks to evaluate:\n" + "\n".join(check_lines))
     if norm_issues:
         iss_lines = [
-            f"- Issue #{i['number']}: {i['title']}\n  {i['body'] or '(no body)'}"
+            f"- Issue #{i['number']}: "
+            + llm_router.untrusted_block("issue", f"{i['title']}\n{i['body'] or '(no body)'}")
             for i in norm_issues
         ]
         prompt_sections.append("Linked issues to verify:\n" + "\n".join(iss_lines))
-    prompt_sections.append(f"Diff:\n{diff_snippet}")
+    prompt_sections.append(f"Diff:\n{llm_router.untrusted_block('pr-diff', diff_snippet)}")
 
     system_msg = (
+        f"{llm_router.UNTRUSTED_INPUT_POLICY}\n"
         "You are a strict, fair release gate evaluator for a pull request. "
         "Respond ONLY with valid JSON matching this schema:\n"
         '{"checks": [{"name": string, "passed": boolean, "detail": string}], '
@@ -1449,14 +1516,26 @@ async def evaluate_pre_merge_checks(
         )
     except Exception as exc:
         if logs is not None:
-            logs.append(f"review: pre-merge check evaluation skipped ({type(exc).__name__}).")
-        return {"checks": [], "linked_issues": []}
+            logs.append(
+                f"review: pre-merge check evaluation failed ({type(exc).__name__}); "
+                "blocking checks reported as not evaluated (fail closed)."
+            )
+        return {
+            "checks": [_unevaluated_check(c, f"evaluator unavailable ({type(exc).__name__})") for c in norm_checks],
+            "linked_issues": [],
+        }
 
     extracted = extract_json(raw)
     if not isinstance(extracted, dict):
         if logs is not None:
-            logs.append("review: pre-merge check evaluator returned non-JSON; skipping.")
-        return {"checks": [], "linked_issues": []}
+            logs.append(
+                "review: pre-merge check evaluator returned non-JSON; "
+                "blocking checks reported as not evaluated (fail closed)."
+            )
+        return {
+            "checks": [_unevaluated_check(c, "evaluator returned invalid JSON") for c in norm_checks],
+            "linked_issues": [],
+        }
 
     check_meta = {c["name"].lower(): c for c in norm_checks}
     eval_checks: list[dict[str, Any]] = []
@@ -1471,13 +1550,22 @@ async def evaluate_pre_merge_checks(
         key = meta["name"].lower()
         if key in seen_checks:
             continue
+        passed = _coerce_passed(row.get("passed"))
+        if passed is None:
+            eval_checks.append(_unevaluated_check(meta, "evaluator returned no usable pass/fail verdict"))
+            seen_checks.add(key)
+            continue
         seen_checks.add(key)
         eval_checks.append({
             "name": meta["name"],
             "mode": meta["mode"],
-            "passed": bool(row.get("passed", True)),
+            "passed": passed,
+            "evaluated": True,
             "detail": str(row.get("detail") or "").strip()[:240],
         })
+    for meta in norm_checks:
+        if meta["name"].lower() not in seen_checks:
+            eval_checks.append(_unevaluated_check(meta, "evaluator did not report on this check"))
 
     issue_meta = {i["number"]: i for i in norm_issues}
     eval_issues: list[dict[str, Any]] = []

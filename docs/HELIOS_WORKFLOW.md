@@ -71,9 +71,28 @@ additive; the existing readiness score/check publication is unchanged
   computed from the stored readiness report, ledger timeline, budget mode).
   Returns 404 when no workflow state exists; coverage is `null` (unknown),
   never fabricated, when no manifest is stored.
-- The gate is **advisory/shadow only in this change**: `passes_gate` and
-  published check conclusions are unchanged. Enforcement is a follow-up
-  behind explicit opt-in.
+- The gate is **shadow (advisory) by default**. Enforcement is opt-in per
+  repo (`.pragent.yaml` `workflow_gate: enforce`) or backend-wide
+  (`HELIOS_GATE_MODE=enforce`; a repo value wins). When enforced,
+  `recompute_pr_readiness` evaluates the gate from the *live* merge signals
+  (`workflow.gate.gate_from_merge_signals`) and the published Check Run /
+  commit status additionally requires `MERGE_READY` — the legacy score gate
+  still applies, so enforcement can only make a conclusion stricter. Inputs:
+  critical findings, failing `mode: error` checks and blocking memory
+  violations are critical blockers; `collection_complete` = PR Agent's own
+  non-partial review is recorded for this head; verification = `targeted`
+  only when at least one external check succeeded on head and none are
+  failing/pending; the stored manifest must exist with no coverage gaps.
+  Evaluation errors fail closed (`status: ERROR`). The reason surfaces in
+  the check summary as `workflow_gate:<STATUS>`.
+- External review collection is scheduled: the shadow hook queues the head
+  (`wfcollect-pending:*`), the backend reaper loop (`_reap_loop`) leases it
+  and runs `collector.collect()` against GitHub reviews + review comments
+  (`workflow/scheduler.py`, 30 s poll, ≤3 in flight), persists a summary at
+  `wfcollect:{repo}:{pr}:{head}` (14 d TTL) and appends an
+  `external_review_collected` ledger event. The workflow endpoint returns it
+  as `collection`, and a complete collection counts as collected evidence
+  for the shadow gate.
 
 ## Execution backends (`backend/sandboxes/execution.py`)
 
@@ -107,14 +126,20 @@ and unavailable/timed-out executions can never satisfy
   (`web/src/components/pr-intelligence.tsx`, `api.workflow`). Honest
   unavailable/partial states; success styling only for literal
   `MERGE_READY`.
-- Desktop (Tauri `src/`): intentionally unchanged in this change — web and
-  the live backend are the supported surfaces; desktop parity is a follow-up.
+- Desktop (Tauri `src/`): "Workflow & wiki" page (`src/pages/intelligence.tsx`)
+  reads the same `/workflow` and `/wiki/ask` endpoints (stage, gate + mode,
+  coverage, collection, blockers; Repo Wiki answers with references).
 
 ## Configuration summary
 
 | Env | Meaning |
 |---|---|
-| `HELIOS_WORKFLOW_ENABLED` | `0` disables the webhook shadow hook (endpoint reads remain) |
+| `HELIOS_WORKFLOW_ENABLED` | `0` disables the webhook shadow hook and collector scheduling (endpoint reads remain) |
+| `HELIOS_GATE_MODE` | `shadow` (default) or `enforce`; `.pragent.yaml` `workflow_gate` overrides per repo |
+| `HELIOS_COLLECTOR_ENABLED` | `0` disables only collector scheduling |
+| `HELIOS_COLLECTOR_POLL_S`, `HELIOS_COLLECTOR_MAX_IN_FLIGHT` | Collector poll interval (default 30) and concurrency (default 3) |
+| `HELIOS_WORKFLOW_TTL_S` | TTL for `wf*` task/pointer/delivery keys, refreshed on write (default 30 d, min 1 d) |
+| `HELIOS_LOCAL_SANDBOX` | `bwrap` runs local execution inside bubblewrap (no network, read-only root); refuses to run if bwrap is missing |
 | `HELIOS_CODESANDBOX_EXEC` | `1` enables real CodeSandbox execution in the codesandbox provider |
 | `CSB_API_KEY` / `CODESANDBOX_API_TOKEN` | CodeSandbox API token (secret; runtime-settings recognized) |
 | `HELIOS_CODESANDBOX_HELPER`, `HELIOS_NODE_BIN` | Overrides for helper path / node binary |
@@ -127,11 +152,11 @@ and unavailable/timed-out executions can never satisfy
 2. Impact analysis is heuristic (AST/regex over provided texts), not
    SCIP/LSP-precise; dynamic dispatch/reflection gaps surface as coverage
    warnings, and escalation to broader review is the caller's job.
-3. Collector `collect()` is a library function with injected fetcher/clock;
-   production scheduling (Pi Durable timers/sweeper driving it per PR) is
-   not wired in this change.
-4. Redaction covers the review pipeline's `call_llm` only; autofix LLM calls
-   still send unredacted file content.
+3. Collector scheduling runs in-process from the backend reaper loop
+   (lease-protected, so multiple workers are safe). It reads only the first
+   page (100) of reviews and review comments per poll to protect API quota.
+4. Redaction runs for every LLM call through `llm_router.chat_completion`
+   (chat, wiki, autofix) and the review pipeline's `call_llm`.
 5. `Finding.confidence` remains a float; unknown confidence is a 0.0
    sentinel that now fails profile floors. A `float | None` model change is
    the cleaner follow-up.
@@ -141,13 +166,20 @@ and unavailable/timed-out executions can never satisfy
    this change; the evaluator and synthetic seeded catalog are.
 8. Full installation→tenant mapping for webhook-driven sync is incomplete
    (see Phase 0 notes).
-9. `wf*` task/pointer/delivery keys currently have no TTL (growth is
-   bounded by PR/workflow volume; a retention policy is a follow-up), and
-   ledger sequence numbers are computed from a read (concurrent appends to
-   the same head may race numbering; NX dedupe still prevents duplicates).
-10. `LocalExecutionBackend` is trusted-caller only: child env is scrubbed
-    and credential-reading snippets are rejected, but workspace scripts
-    still execute as the current user. Untrusted PR code belongs in the
-    CodeSandbox cloud backend (or platform CI), not the local backend.
+9. `wf*` task/pointer/delivery keys now carry a TTL refreshed on every
+   write (`HELIOS_WORKFLOW_TTL_S`). Ledger sequence numbers are still
+   computed from a read (concurrent appends to the same head may race
+   numbering; NX dedupe still prevents duplicates).
+10. `LocalExecutionBackend` defaults to same-user process execution with a
+    scrubbed env, a private `HOME` (no dotfile credentials), no global git
+    config, and POSIX CPU/memory/file-size rlimits with process-group kill.
+    That is still not an OS sandbox: untrusted PR code needs
+    `HELIOS_LOCAL_SANDBOX=bwrap` (Linux), the CodeSandbox cloud backend, or
+    platform CI. Windows has no equivalent wrapper here.
+12. Impact analysis remains heuristic (no SCIP/LSP index), and HeliosBench
+    still ships synthetic fixtures only; both are tracked follow-ups.
+13. The CodeSandbox cloud backend stays opt-in (`HELIOS_CODESANDBOX_EXEC=1`)
+    and the maintainer workspace is still frozen; execution falls back to
+    review-only until the spending limit is raised (account action, not code).
 11. The edge worker's own-bot default (`pr-agent[bot]`) must be overridden
     via `HELIOS_BOT_LOGINS` if the deployed GitHub App login differs.
