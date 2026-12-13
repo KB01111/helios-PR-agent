@@ -245,7 +245,7 @@ export function RepoPicker({ value, options, loading, disabled, installUrl, onSe
               <div className="grid gap-0.5">
                 {groups.map((g) => (
                   <div key={g.label} role="group" aria-label={g.label}>
-                    <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-muted-foreground/80">{g.label}</div>
+                    <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-muted-foreground">{g.label}</div>
                     <div className="grid gap-0.5">
                       {g.entries.map(({ option, flatIndex }) => {
                         const active = flatIndex === activeIndex;
@@ -332,9 +332,9 @@ export function RepoPicker({ value, options, loading, disabled, installUrl, onSe
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-surface-subtle/60 px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-border/70 bg-surface-subtle/60 px-3 py-2">
             <span className="text-xs text-muted-foreground">{options.length} repositories</span>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center justify-end gap-1">
               <Button
                 type="button"
                 variant="ghost"
