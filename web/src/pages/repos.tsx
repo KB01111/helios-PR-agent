@@ -72,6 +72,8 @@ interface ConfigDraft {
   drafts: boolean;
   auto_labels: boolean;
   static_security: boolean;
+  /** Opt-in focused review passes (extra LLM calls per review). */
+  deep_specialists: boolean;
   pre_merge_checks: { name: string; instructions: string; mode: "warning" | "error" }[];
 }
 
@@ -101,6 +103,11 @@ export function renderStarterYaml(c: ConfigDraft): string {
     "",
     `tools: [${c.static_security ? '"security"' : ""}]`,
     "",
+    "specialists:",
+    "  # Focused security/performance/regression/architecture passes (extra LLM calls)",
+    `  enabled: ${c.deep_specialists}`,
+    "  max_passes: 2",
+    "",
     "memory:",
     "  enabled: true",
     "  auto_approve: false",
@@ -128,6 +135,7 @@ export function starterConfig(profile: "chill" | "assertive" = "chill") {
     drafts: false,
     auto_labels: false,
     static_security: true,
+    deep_specialists: false,
     pre_merge_checks: [],
   });
 }
@@ -612,6 +620,7 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
     drafts: false,
     auto_labels: true,
     static_security: true,
+    deep_specialists: false,
     pre_merge_checks: [{ name: "Tests or verification included", instructions: "Non-trivial logic changes include unit tests or clear verification notes.", mode: "warning" }],
   });
 
@@ -705,6 +714,15 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
                 <label className="flex cursor-pointer items-center gap-2 text-foreground">
                   <Switch checked={draft.drafts} onChange={(v) => setDraft((d) => ({ ...d, drafts: v }))} label="Review draft PRs" />
                   Review draft PRs
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-foreground">
+                  <Switch
+                    checked={draft.deep_specialists}
+                    onChange={(v) => setDraft((d) => ({ ...d, deep_specialists: v }))}
+                    label="Deep specialist passes"
+                  />
+                  Deep specialist passes
+                  <span className="text-muted-foreground">(security, performance, regression)</span>
                 </label>
               </div>
 

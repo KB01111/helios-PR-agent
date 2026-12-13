@@ -33,6 +33,11 @@ const ADMIN_ONLY: { method: string; re: RegExp }[] = [
   { method: "POST", re: /\/memory\/decay$/ },
   { method: "DELETE", re: /\/wiki\/index$/ },
   { method: "POST", re: /^\/runs\/[^/]+\/approve$/ },
+  { method: "POST", re: /^\/sandboxes\/smoke-test$/ },
+  { method: "POST", re: /^\/workflow\/learning\/[^/]+\/approve$/ },
+  { method: "POST", re: /^\/workflow\/learning\/[^/]+\/rollback$/ },
+  { method: "POST", re: /^\/tenancy\/installations\/bind$/ },
+  { method: "POST", re: /^\/tenancy\/migrate-legacy$/ },
 ];
 
 export function canAccess(role: Role, method: string, path: string): boolean {
@@ -92,8 +97,22 @@ const RULES: [Method, string][] = [
   ["GET", "/tenancy/me"],
   ["GET", "/tenancy/members"],
   ["GET", "/tenancy/audit"],
+  ["GET", "/tenancy/installations"],
+  ["POST", "/tenancy/installations/bind"],
+  ["POST", "/tenancy/migrate-legacy"],
+  ["GET", `${REPO}/merge-gate/enforcement`],
+  ["POST", "/sandboxes/smoke-test"],
+  ["GET", "/workflow/reputation"],
+  ["GET", "/workflow/learning"],
+  ["POST", `/workflow/learning/${MEM_ID}/approve`],
+  ["POST", `/workflow/learning/${MEM_ID}/rollback`],
   ["GET", `${PR}/readiness`],
   ["GET", `${PR}/workflow`],
+  ["POST", `${PR}/workflow/reconcile`],
+  ["POST", `${PR}/workflow/retry`],
+  ["POST", `${PR}/workflow/cancel`],
+  ["POST", `${PR}/workflow/verify`],
+  ["POST", `${PR}/workflow/budget`],
   ["POST", `${PR}/readiness/recompute`],
   ["GET", `${PR}/findings`],
   ["POST", `${PR}/findings/${FP}/state`],
@@ -112,7 +131,9 @@ export function isAllowedRoute(method: string, path: string): boolean {
   return COMPILED.some((r) => r.method === method && r.re.test(path));
 }
 
-/** Calls that run an LLM review, wiki indexing, or AI fix can take a while. */
+/** Calls that run an LLM review, wiki indexing, AI fix, workflow reconciliation/verification, or sandbox smoke test can take a while. */
 export function timeoutFor(path: string): number {
-  return /\/(review|bootstrap|recompute|wiki\/index|wiki\/ask|fix)$/.test(path) ? 120_000 : 30_000;
+  return /\/(review|bootstrap|recompute|wiki\/index|wiki\/ask|fix|workflow\/(reconcile|retry|verify)|sandboxes\/smoke-test)$/.test(path)
+    ? 120_000
+    : 30_000;
 }

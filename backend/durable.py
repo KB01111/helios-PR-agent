@@ -18,6 +18,7 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -31,6 +32,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
 log = logging.getLogger("pr-agent.durable")
 
 JOB_TTL_S = 7 * 24 * 3600
+DLQ_TTL_S = 14 * 24 * 3600
 SUBMIT_TIMEOUT_S = 5.0
 # A staged job that was never accepted by the worker (process died in between) is re-submitted after this long.
 ORPHAN_AFTER_S = 60
@@ -227,8 +229,48 @@ def lease_alive(run_id: str) -> bool:
     return bool(store.rget(_lease_key(run_id)))
 
 
+def resubmit_orphan_workflows() -> int:
+    """Re-submit staged workflow handoffs the durable worker never accepted."""
+    if not enabled():
+        return 0
+    if os.getenv("HELIOS_WORKFLOW_SHADOW_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return 0
+    count = 0
+    try:
+        keys = store.rkeys("durablewf:*")
+    except Exception as exc:
+        log.warning("orphan workflow scan failed: %s", exc)
+        return 0
+    if not keys:
+        return 0
+    try:
+        from workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+    tm = TaskMaster(StoreTaskBackend(store))
+    now = time.time()
+    for key in keys:
+        task_id = key.split(":", 1)[1]
+        staged = store.rget_json(key)
+        if not isinstance(staged, dict) or store.rget(_workflow_submitted_key(task_id)):
+            continue
+        if now - float(staged.get("staged_at") or 0) < ORPHAN_AFTER_S:
+            continue
+        rec = tm.get_task(task_id)
+        if rec is None or rec.cancelled or rec.stage in TERMINAL_STAGES:
+            store.rdelete(key)
+            continue
+        current = tm.current_task(rec.repo, rec.pr_number)
+        if current is not None and current.task_id != rec.task_id:
+            store.rdelete(key)
+            continue
+        if submit_workflow(task_id):
+            count += 1
+    return count
+
+
 def resubmit_orphans() -> int:
-    """Re-submit staged jobs the worker never accepted (the process died between staging and submitting)."""
+    """Re-submit staged jobs and workflows the worker never accepted (the process died between staging and submitting)."""
     if not enabled():
         return 0
     count = 0
@@ -236,7 +278,7 @@ def resubmit_orphans() -> int:
         keys = store.rkeys("durablejob:*")
     except Exception as exc:
         log.warning("orphan scan failed: %s", exc)
-        return 0
+        keys = []
     for key in keys:
         run_id = key.split(":", 1)[1]
         job = store.rget_json(key)
@@ -250,4 +292,139 @@ def resubmit_orphans() -> int:
             continue
         if submit(run_id):
             count += 1
+    count += resubmit_orphan_workflows()
     return count
+
+
+# ---------------------------------------------------------------------------
+# Durable workflow staging, submission, cancellation, and DLQ
+# ---------------------------------------------------------------------------
+
+
+def workflow_key(task_id: str) -> str:
+    return f"durablewf:{task_id}"
+
+
+def _workflow_submitted_key(task_id: str) -> str:
+    return f"durablewfsub:{task_id}"
+
+
+def dlq_key(kind: str, item_id: str) -> str:
+    safe_kind = str(kind or "unknown").strip() or "unknown"
+    safe_id = str(item_id or "").strip()
+    return f"durabledlq:{safe_kind}:{safe_id}"
+
+
+def stage_workflow(task_id: str, payload: dict[str, Any]) -> None:
+    """Persist workflow tick payload so the backend can resume/tick after restart."""
+    store.rset_json(
+        workflow_key(task_id),
+        {"task_id": task_id, "payload": dict(payload), "staged_at": time.time()},
+        ex=JOB_TTL_S,
+    )
+
+
+def load_staged_workflow(task_id: str) -> dict[str, Any] | None:
+    """Load the staged payload for a durable workflow task, or None if missing."""
+    raw = store.rget_json(workflow_key(task_id))
+    if not isinstance(raw, dict):
+        return None
+    payload = raw.get("payload")
+    if isinstance(payload, dict):
+        return payload
+    return raw
+
+
+def discard_workflow(task_id: str, *, raise_on_error: bool = False) -> None:
+    """Clear staged workflow payload and submitted marker."""
+    first_exc: Exception | None = None
+    for key in (workflow_key(task_id), _workflow_submitted_key(task_id)):
+        try:
+            store.rdelete(key)
+        except Exception as exc:
+            log.warning("could not clear %s: %s", key, exc)
+            if first_exc is None:
+                first_exc = exc
+    if raise_on_error and first_exc is not None:
+        raise first_exc
+
+
+def submit_workflow(task_id: str, max_age_s: int | None = None) -> bool:
+    """Submit a workflow task to the Pi Durable worker (POST /v1/workflows)."""
+    if not enabled():
+        return False
+    age = int(max_age_s) if max_age_s is not None else max_age_seconds()
+    try:
+        resp = httpx.post(
+            f"{_url()}/v1/workflows",
+            json={"task_id": task_id, "max_age_s": age},
+            headers={"Authorization": f"Bearer {_token()}"},
+            timeout=SUBMIT_TIMEOUT_S,
+        )
+        resp.raise_for_status()
+    except Exception as exc:
+        log.warning("durable worker did not accept workflow=%s: %s", task_id, exc)
+        return False
+    store.rset(_workflow_submitted_key(task_id), "1", ex=JOB_TTL_S)
+    return True
+
+
+def cancel_workflow(task_id: str) -> bool:
+    """Request cancellation of a live durable workflow tick task (POST /v1/workflows/{id}/cancel)."""
+    if not enabled():
+        return False
+    encoded = urllib.parse.quote(str(task_id), safe="")
+    try:
+        resp = httpx.post(
+            f"{_url()}/v1/workflows/{encoded}/cancel",
+            headers={"Authorization": f"Bearer {_token()}"},
+            timeout=SUBMIT_TIMEOUT_S,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and "cancelled" in data:
+            return bool(data["cancelled"])
+        return True
+    except Exception as exc:
+        log.warning("durable worker could not cancel workflow=%s: %s", task_id, exc)
+        return False
+
+
+def record_durable_dlq(
+    kind: str,
+    item_id: str,
+    reason: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a dead-lettered durable run or workflow item with a bounded TTL."""
+    safe_kind = str(kind or "unknown").strip() or "unknown"
+    safe_id = str(item_id or uuid.uuid4().hex).strip()
+    entry: dict[str, Any] = {
+        "kind": safe_kind,
+        "item_id": safe_id,
+        "reason": str(reason or "unknown"),
+        "payload": dict(payload) if isinstance(payload, dict) else (payload if payload is not None else None),
+        "recorded_at": time.time(),
+    }
+    store.rset_json(dlq_key(safe_kind, safe_id), entry, ex=DLQ_TTL_S)
+    return entry
+
+
+def list_durable_dlq(limit: int = 50, *, kind: str | None = None) -> list[dict[str, Any]]:
+    """Return dead-lettered durable entries (newest first), capped at ``limit``."""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return []
+    pattern = f"durabledlq:{str(kind).strip()}:*" if kind else "durabledlq:*"
+    try:
+        keys = store.rkeys(pattern)
+    except Exception as exc:
+        log.warning("durable DLQ scan failed: %s", exc)
+        return []
+    items: list[dict[str, Any]] = []
+    for key in keys:
+        entry = store.rget_json(key)
+        if isinstance(entry, dict):
+            items.append(entry)
+    items.sort(key=lambda item: float(item.get("recorded_at") or 0.0), reverse=True)
+    return items[:cap]

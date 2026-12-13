@@ -50,8 +50,10 @@ except ImportError:  # pragma: no cover - repo-root import layout
 
 try:  # cwd=backend
     import store
+    import tenancy
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import store  # type: ignore[no-redef]
+    from backend import tenancy  # type: ignore[no-redef]
 
 log = logging.getLogger("pr-agent.github-app")
 
@@ -71,6 +73,10 @@ HOSTED_SLUG_ENV = "HOSTED_GITHUB_APP_SLUG"
 
 class GitHubAppError(RuntimeError):
     """The App is configured but a token could not be obtained."""
+
+
+class _TokenDeniedError(GitHubAppError):
+    """Access was explicitly denied by tenancy/installation policy (fail closed)."""
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +260,95 @@ def _parse_expiry(stamp: Any) -> float:
         return time.time() + 50 * 60  # GitHub issues 60-minute tokens
 
 
+def evict_installation_token(installation_id: int | None = None) -> int:
+    """Evict cached token(s) from process memory.
+
+    When ``installation_id`` is ``None``, clears all cached installation tokens.
+    Returns the number of evicted entries.
+    """
+    if installation_id is None:
+        with _token_lock:
+            count = len(_token_cache)
+            _token_cache.clear()
+            return count
+    if isinstance(installation_id, bool):
+        return 0
+    try:
+        inst = int(installation_id)
+    except (TypeError, ValueError):
+        return 0
+    with _token_lock:
+        return 1 if _token_cache.pop(inst, None) is not None else 0
+
+
+def _check_installation_access(installation_id: int, tenant_id: str | None = None) -> None:
+    """Enforce installation status, tenant revocation, and tenant ownership (fail-closed)."""
+    rec = tenancy.get_installation(installation_id)
+    if rec is not None:
+        if rec.status != "active":
+            evict_installation_token(installation_id)
+            raise _TokenDeniedError(f"installation {installation_id} is {rec.status}")
+        if tenancy.is_tenant_revoked(rec.tenant_id):
+            evict_installation_token(installation_id)
+            raise _TokenDeniedError(f"tenant {rec.tenant_id} is revoked")
+        if tenant_id is not None:
+            expected = tenancy.sanitize_tenant_id(tenant_id)
+            if expected != tenancy.DEFAULT_TENANT and rec.tenant_id != expected:
+                raise _TokenDeniedError(
+                    f"installation {installation_id} belongs to {rec.tenant_id}, not {expected}"
+                )
+    elif tenant_id is not None:
+        expected = tenancy.sanitize_tenant_id(tenant_id)
+        if expected != tenancy.DEFAULT_TENANT:
+            raise _TokenDeniedError(f"installation {installation_id} is not bound to tenant {expected}")
+
+
+def _check_repo_mapping_access(repo: str, tenant_id: str | None = None) -> None:
+    """Check stored repo-to-tenant mappings when no live installation id was cached."""
+    if tenant_id is not None:
+        expected = tenancy.sanitize_tenant_id(tenant_id)
+        if tenancy.is_tenant_revoked(expected):
+            raise _TokenDeniedError(f"tenant {expected} is revoked")
+    repo_low = str(repo or "").strip().lower()
+    if not repo_low:
+        return
+    mapping = store.rget_json(f"ghrepo-tenant:{repo_low}")
+    if not isinstance(mapping, dict):
+        return
+    if mapping.get("orphaned"):
+        raise _TokenDeniedError(f"repository {repo_low} is orphaned/revoked")
+    raw_iid = mapping.get("installation_id")
+    if raw_iid is not None and not isinstance(raw_iid, bool):
+        try:
+            iid = int(raw_iid)
+        except (TypeError, ValueError):
+            iid = 0
+        if iid > 0:
+            _check_installation_access(iid, tenant_id=tenant_id)
+            return
+    if tenant_id is not None:
+        expected = tenancy.sanitize_tenant_id(tenant_id)
+        m_tid = str(mapping.get("tenant_id") or "")
+        if expected != tenancy.DEFAULT_TENANT and m_tid != expected:
+            raise _TokenDeniedError(f"repository {repo_low} does not belong to tenant {expected}")
+
+
 async def installation_token(installation_id: int, client: httpx.AsyncClient | None = None) -> str:
+    try:
+        rec = await asyncio.to_thread(tenancy.get_installation, installation_id)
+        if rec is not None and (
+            rec.status != "active" or await asyncio.to_thread(tenancy.is_tenant_revoked, rec.tenant_id)
+        ):
+            evict_installation_token(installation_id)
+            raise _TokenDeniedError(f"installation {installation_id} is not active or tenant is revoked")
+    except _TokenDeniedError:
+        raise
+    except Exception as exc:
+        # Fail closed when installation policy cannot be read (distinct from rec is None / unbound).
+        evict_installation_token(installation_id)
+        raise _TokenDeniedError(
+            f"installation {installation_id} policy check failed ({type(exc).__name__})"
+        ) from exc
     cached = _cached_token(installation_id)
     if cached:
         return cached
@@ -279,22 +373,63 @@ async def installation_token(installation_id: int, client: httpx.AsyncClient | N
             await client.aclose()
 
 
-async def token_for_repo(repo: str) -> tuple[str, str]:
+async def token_for_repo(repo: str, *, tenant_id: str | None = None) -> tuple[str, str]:
     """``(token, kind)`` for API calls against ``repo``; kind is ``app``/``pat``/``none``.
 
     App mode falls back to the PAT when the App is not installed on the repo or
-    GitHub refuses a token, so enabling the App never breaks existing setups.
+    GitHub refuses a token, so enabling the App never breaks existing single-tenant
+    setups. When an installation record exists and is suspended/deleted, its tenant
+    is revoked, the repo is orphaned, or a caller-supplied ``tenant_id`` does not
+    own the installation, this fails closed (never falls back to global PAT).
     """
+    strict_tenant = (
+        tenant_id is not None and tenancy.sanitize_tenant_id(tenant_id) != tenancy.DEFAULT_TENANT
+    )
+    if tenant_id is not None:
+        try:
+            if await asyncio.to_thread(tenancy.is_tenant_revoked, tenant_id):
+                log.warning("github_app: tenant %s is revoked; failing closed for %s", tenant_id, repo)
+                return "", "none"
+        except Exception as exc:
+            if strict_tenant:
+                log.warning("github_app: tenant check failed (%s) for %s; failing closed", type(exc).__name__, repo)
+                return "", "none"
+
     if app_configured() and repo:
         try:
+            await asyncio.to_thread(_check_repo_mapping_access, repo, tenant_id)
             inst = await installation_id_for(repo)
             if inst:
+                await asyncio.to_thread(_check_installation_access, inst, tenant_id)
                 return await installation_token(inst), "app"
+            if strict_tenant:
+                log.warning("github_app: no active installation for %s (tenant=%s); failing closed", repo, tenant_id)
+                return "", "none"
             log.info("github_app: not installed on %s; using PAT fallback", repo)
+        except _TokenDeniedError as exc:
+            log.warning("github_app: access denied for %s (%s); failing closed", repo, exc)
+            return "", "none"
         except GitHubAppError as exc:
+            if strict_tenant:
+                log.warning("github_app: %s for %s (tenant=%s); failing closed", exc, repo, tenant_id)
+                return "", "none"
             log.warning("github_app: %s for %s; using PAT fallback", exc, repo)
         except Exception as exc:  # network errors, or the installation cache (Redis) failing
+            if strict_tenant:
+                log.warning("github_app: %s for %s (tenant=%s); failing closed", type(exc).__name__, repo, tenant_id)
+                return "", "none"
             log.warning("github_app: %s for %s; using PAT fallback", type(exc).__name__, repo)
+    elif repo:
+        try:
+            await asyncio.to_thread(_check_repo_mapping_access, repo, tenant_id)
+        except _TokenDeniedError as exc:
+            log.warning("github_app: access denied for %s (%s); failing closed", repo, exc)
+            return "", "none"
+        except Exception:
+            if strict_tenant:
+                return "", "none"
+    if strict_tenant:
+        return "", "none"
     pat = pat_token()
     return (pat, "pat") if pat else ("", "none")
 
@@ -516,15 +651,35 @@ def _repo_summary(repo: dict[str, Any], installation: dict[str, Any]) -> dict[st
     }
 
 
-async def list_repositories(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
-    """Every repository the App can access, across all of its installations.
+async def list_repositories(
+    client: httpx.AsyncClient | None = None,
+    *,
+    allowed_installation_ids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Every repository the App can access, across all (or allowed) installations.
 
+    When ``allowed_installation_ids`` is provided, only installations whose numeric
+    id is in that set are queried (preventing cross-tenant repository discovery).
     Never raises; per-installation failures are reported in ``problems`` so one
     suspended installation does not hide the rest.
     """
     if not app_configured():
         return {"configured": False, "install_url": None, "repositories": [], "problems": [
             "GitHub App credentials are not set on the backend"]}
+    allowed_ids: set[int] | None = None
+    if allowed_installation_ids is not None:
+        allowed_ids = set()
+        for raw_id in allowed_installation_ids:
+            if isinstance(raw_id, bool):
+                continue
+            try:
+                iid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if iid > 0:
+                allowed_ids.add(iid)
+        if not allowed_ids:
+            return {"configured": True, "install_url": install_url(), "repositories": [], "problems": []}
     own = client is None
     client = client or gh_http.client(timeout=15.0)
     repos: list[dict[str, Any]] = []
@@ -535,12 +690,47 @@ async def list_repositories(client: httpx.AsyncClient | None = None) -> dict[str
             info = await client.get(f"{GITHUB_API}/app", headers=headers)
             if info.status_code == 200:
                 remember_app_slug((info.json() or {}).get("slug"))
-        resp = await client.get(f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}", headers=headers)
-        if resp.status_code != 200:
-            problems.append(f"could not list installations (HTTP {resp.status_code})")
-            installs: list[dict[str, Any]] = []
-        else:
-            installs = [i for i in (resp.json() or []) if isinstance(i, dict)]
+        installs: list[dict[str, Any]] = []
+        seen_iids: set[int] = set()
+        max_inst_pages = 20
+        for inst_page in range(1, max_inst_pages + 1):
+            inst_url = (
+                f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}"
+                if inst_page == 1
+                else f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}&page={inst_page}"
+            )
+            resp = await client.get(inst_url, headers=headers)
+            if resp.status_code != 200:
+                if inst_page == 1:
+                    problems.append(f"could not list installations (HTTP {resp.status_code})")
+                break
+            batch = [i for i in (resp.json() or []) if isinstance(i, dict)]
+            for inst in batch:
+                raw_iid = inst.get("id")
+                if isinstance(raw_iid, bool):
+                    continue
+                try:
+                    iid = int(raw_iid)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if iid in seen_iids:
+                    continue
+                seen_iids.add(iid)
+                if allowed_ids is None or iid in allowed_ids:
+                    installs.append(inst)
+            if allowed_ids is not None and allowed_ids.issubset(seen_iids):
+                break
+            if len(batch) < _MAX_INSTALLATIONS:
+                break
+        if allowed_ids is not None:
+            missing_ids = sorted(allowed_ids - seen_iids)
+            for iid in missing_ids:
+                r_one = await client.get(f"{GITHUB_API}/app/installations/{iid}", headers=headers)
+                if r_one.status_code == 200:
+                    one_obj = r_one.json()
+                    if isinstance(one_obj, dict):
+                        installs.append(one_obj)
+                        seen_iids.add(iid)
         for inst in installs:
             login = (inst.get("account") or {}).get("login") or inst.get("id")
             if inst.get("suspended_at"):
@@ -580,3 +770,11 @@ async def list_repositories(client: httpx.AsyncClient | None = None) -> dict[str
             await client.aclose()
     repos.sort(key=lambda r: str(r["full_name"]).lower())
     return {"configured": True, "install_url": install_url(), "repositories": repos, "problems": problems}
+
+
+async def list_repositories_for_installations(
+    allowed_installation_ids: set[int] | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """List repositories restricted to ``allowed_installation_ids`` (tenant-scoped discovery)."""
+    return await list_repositories(client=client, allowed_installation_ids=allowed_installation_ids)

@@ -1395,6 +1395,7 @@ async def publish_readiness(
         comment_result: dict[str, Any] | None = None
         resolved_kind = auth_kind or "none"
         token = ""
+        effective_publish_gate = gate
 
         # 2. Publish to GitHub when enabled, head SHA is verified, and credentials exist.
         if gate != "off" and report.head_sha:
@@ -1419,6 +1420,15 @@ async def publish_readiness(
                     and report.band != "blocked"
                     and not incomplete
                 )
+                workflow_gate_enforced_fail = (
+                    isinstance(workflow_gate, dict)
+                    and workflow_gate.get("mode") == "enforce"
+                    and workflow_gate.get("status") != "MERGE_READY"
+                )
+                if workflow_gate_enforced_fail:
+                    passes_gate = False
+                effective_publish_gate = "required" if workflow_gate_enforced_fail else gate
+
                 own_client = client is None
                 http = client or gh_http.client(timeout=20.0)
                 try:
@@ -1430,7 +1440,7 @@ async def publish_readiness(
                             report,
                             headers=headers,
                             passes_gate=passes_gate,
-                            merge_gate=gate,
+                            merge_gate=effective_publish_gate,
                             score_threshold=threshold,
                             incomplete_signals=incomplete or None,
                         )
@@ -1442,7 +1452,7 @@ async def publish_readiness(
                             report,
                             headers=headers,
                             passes_gate=passes_gate,
-                            merge_gate=gate,
+                            merge_gate=effective_publish_gate,
                             score_threshold=threshold,
                             target_url=inbox_record.get("url") if isinstance(inbox_record, dict) else None,
                             incomplete_signals=incomplete or None,
@@ -1469,10 +1479,10 @@ async def publish_readiness(
             "updated",
         )
 
-        if gate == "off":
+        if effective_publish_gate == "off":
             published = False
             retry_needed = False
-        elif gate == "required":
+        elif effective_publish_gate == "required":
             # A required gate is only considered published when the Check Run / Commit Status succeeded.
             published = gate_published
             retry_needed = bool(token and (not gate_published or bool(incomplete)))
@@ -1523,10 +1533,21 @@ async def recompute_pr_readiness(
     raw_threshold = cfg.get("score_threshold")
     score_threshold = 85 if raw_threshold is None else effective_score_threshold(raw_threshold)
     effective_weights = weights if weights is not None else cfg.get("merge_weights")
+    policy_cfg = cfg.get("merge_gate_policy") if isinstance(cfg.get("merge_gate_policy"), dict) else {}
+    raw_req_approvals = policy_cfg.get("require_approvals")
+    if raw_req_approvals is None:
+        raw_req_approvals = cfg.get("required_approvals")
+    try:
+        configured_req_approvals = max(0, int(raw_req_approvals)) if raw_req_approvals is not None and not isinstance(raw_req_approvals, bool) else 0
+    except (TypeError, ValueError):
+        configured_req_approvals = 0
     effective_require_approval = (
-        bool(cfg.get("require_approval", False))
+        bool(cfg.get("require_approval", False) or configured_req_approvals > 0)
         if require_approval is None
         else bool(require_approval)
+    )
+    effective_required_approvals = (
+        max(configured_req_approvals, 1 if effective_require_approval else 0)
     )
 
     # Capture dirty token & snapshot timestamp BEFORE collecting signals so concurrent
@@ -1608,7 +1629,14 @@ async def recompute_pr_readiness(
         combined_incomplete.append("repo_policy")
 
     workflow_gate = await asyncio.to_thread(
-        _enforced_workflow_gate, repo, pr_num, head_sha, signals, cfg, effective_require_approval
+        _enforced_workflow_gate,
+        repo,
+        pr_num,
+        head_sha,
+        signals,
+        cfg,
+        effective_require_approval,
+        effective_required_approvals,
     )
 
     result = await publish_readiness(
@@ -1648,7 +1676,13 @@ def _persist_enumerated_manifest(repo: str, pr_num: int, head_sha: str, signals:
     if raw is not None:
         # File enumeration repairs only the webhook placeholder, never other gaps.
         previous = ledger.load_manifest(repo, pr_num, head_sha)
-        if previous.coverage_gaps != [SHADOW_FILES_GAP] or "coverage" in raw:
+        prev_cov = getattr(previous, "coverage", None)
+        is_shadow_cov = prev_cov is None or (
+            not getattr(prev_cov, "truncated", False)
+            and getattr(prev_cov, "indexed_files", 0) == 0
+            and list(getattr(prev_cov, "omitted", None) or []) in ([], [SHADOW_FILES_GAP])
+        )
+        if previous.coverage_gaps != [SHADOW_FILES_GAP] or not is_shadow_cov:
             return
         base_sha = base_sha or previous.base_sha
     ledger.persist_manifest(build_manifest(
@@ -1681,6 +1715,76 @@ def _manifest_complete(repo: str, pr_num: int, head_sha: str) -> bool:
     return True
 
 
+def _resolve_workflow_gate_context(
+    repo: str,
+    pr_num: int,
+    head_sha: str,
+    cfg: dict[str, Any],
+) -> tuple[str, bool | None, bool, bool]:
+    """Best-effort resolution of ``(risk_band, external_collection_complete, required_threads_resolved, sandbox_verification_passed)``."""
+    risk_band = str(cfg.get("risk_band") or "").strip().lower()
+    if not risk_band:
+        try:
+            try:
+                from workflow.context import Ledger, StoreAdapter
+                from workflow.specialists import classify_paths
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow.context import Ledger, StoreAdapter  # type: ignore[no-redef]
+                from backend.workflow.specialists import classify_paths  # type: ignore[no-redef]
+            manifest = Ledger(StoreAdapter(store)).load_manifest(repo, pr_num, head_sha)
+            risk_band = str(getattr(manifest, "risk_band", "") or "").strip().lower()
+            if not risk_band and manifest is not None:
+                m_files = [
+                    str(getattr(f, "path", f) if not isinstance(f, dict) else f.get("path") or "")
+                    for f in (getattr(manifest, "changed_files", None) or [])
+                ]
+                m_files = [p for p in m_files if p]
+                if m_files:
+                    risk_band, _ = classify_paths(m_files)
+        except Exception:
+            risk_band = ""
+    if not risk_band:
+        risk_band = "normal"
+
+    policy_cfg = cfg.get("merge_gate_policy") if isinstance(cfg.get("merge_gate_policy"), dict) else {}
+    require_ext = bool(policy_cfg.get("require_external_reviews"))
+    external_collection_complete: bool | None = None
+    try:
+        try:
+            from workflow import scheduler as wf_scheduler
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        ext_required = require_ext or wf_scheduler.enabled()
+        coll = wf_scheduler.load_result(repo, pr_num, head_sha)
+        if isinstance(coll, dict):
+            external_collection_complete = bool(coll.get("complete"))
+        elif ext_required:
+            # Fail closed when external review collection is enabled or required by policy
+            # and no completed result exists (including after pending-key TTL expiry).
+            external_collection_complete = False
+    except Exception:
+        external_collection_complete = False if require_ext else False
+
+    sandbox_verification_passed = False
+    try:
+        raw_sb = store.rget_json(f"wfsandbox:{repo.lower()}:{pr_num}:{head_sha.lower()}")
+        if isinstance(raw_sb, dict):
+            sandbox_verification_passed = bool(
+                raw_sb.get("ok")
+                and raw_sb.get("execution_gate_satisfied") is True
+                and not raw_sb.get("smoke_test")
+            )
+    except Exception:
+        sandbox_verification_passed = False
+
+    required_threads_resolved = bool(
+        cfg.get("required_threads_resolved")
+        or cfg.get("require_conversation_resolution")
+        or policy_cfg.get("require_all_threads_resolved")
+    )
+    return risk_band, external_collection_complete, required_threads_resolved, sandbox_verification_passed
+
+
 def _enforced_workflow_gate(
     repo: str,
     pr_num: int,
@@ -1688,11 +1792,12 @@ def _enforced_workflow_gate(
     signals: Any,
     cfg: dict[str, Any],
     require_approval: bool,
+    required_approvals: int | None = None,
 ) -> dict[str, Any] | None:
     """Evaluate the Helios gate when enforcement is opted in; ``None`` in shadow mode.
 
-    Any evaluation error fails closed (status ``ERROR`` never equals
-    ``MERGE_READY``), so enforcement cannot be bypassed by a crash.
+    Any evaluation error fails closed with canonical ``BLOCKED`` status (never
+    inventing an unlisted status), so enforcement cannot be bypassed by a crash.
     """
     try:
         from workflow.gate import gate_from_merge_signals, gate_mode
@@ -1703,13 +1808,38 @@ def _enforced_workflow_gate(
             return None
         _persist_enumerated_manifest(repo, pr_num, head_sha, signals)
         review_complete = _reviewed_head_matches(repo, pr_num, head_sha)
-        decision = gate_from_merge_signals(
-            signals,
+        (
+            risk_band,
+            external_collection_complete,
+            required_threads_resolved,
+            sandbox_verification_passed,
+        ) = _resolve_workflow_gate_context(repo, pr_num, head_sha, cfg)
+        policy_cfg = cfg.get("merge_gate_policy") if isinstance(cfg.get("merge_gate_policy"), dict) else {}
+        if required_approvals is None:
+            raw_ra = policy_cfg.get("require_approvals")
+            if raw_ra is None:
+                raw_ra = cfg.get("required_approvals")
+            try:
+                parsed_ra = max(0, int(raw_ra)) if raw_ra is not None and not isinstance(raw_ra, bool) else 0
+            except (TypeError, ValueError):
+                parsed_ra = 0
+            eff_req_approvals = max(parsed_ra, 1 if require_approval else 0)
+        else:
+            eff_req_approvals = max(0, int(required_approvals))
+        gate_kwargs: dict[str, Any] = dict(
             head_sha=head_sha,
             manifest_complete=_manifest_complete(repo, pr_num, head_sha),
             review_complete=review_complete,
-            require_approval=require_approval,
+            require_approval=bool(require_approval or eff_req_approvals > 0),
+            required_threads_resolved=required_threads_resolved,
+            risk_band=risk_band,
+            external_collection_complete=external_collection_complete,
+            sandbox_verification_passed=sandbox_verification_passed,
         )
+        try:
+            decision = gate_from_merge_signals(signals, required_approvals=eff_req_approvals, **gate_kwargs)
+        except TypeError:
+            decision = gate_from_merge_signals(signals, **gate_kwargs)
         return {
             "mode": "enforce",
             "status": str(getattr(decision.status, "value", decision.status)),
@@ -1719,7 +1849,17 @@ def _enforced_workflow_gate(
         }
     except Exception as exc:
         log.warning("merge.publisher: enforced workflow gate failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
-        return {"mode": "enforce", "status": "ERROR", "blockers": [], "incomplete": ["workflow_gate_error"]}
+        return {
+            "mode": "enforce",
+            "status": "BLOCKED",
+            "blockers": [
+                {
+                    "code": "gate_evaluation_error",
+                    "text": f"Workflow gate evaluation failed ({type(exc).__name__})",
+                }
+            ],
+            "incomplete": ["gate_evaluation_error"],
+        }
 
 
 def _reviewed_head_matches(repo: str, pr_num: int, head_sha: str) -> bool:

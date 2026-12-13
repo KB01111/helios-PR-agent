@@ -8,7 +8,7 @@ import hashlib
 import math
 import re
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,9 +32,21 @@ __all__ = [
     "SEVERITY_ORDER",
 ]
 
-EvidenceKind = Literal[
-    "llm", "tool", "external_review", "check", "test_run", "perf", "human", "scanner"
-]
+class EvidenceKind(StrEnum):
+    LLM = "llm"
+    TOOL = "tool"
+    EXTERNAL_REVIEW = "external_review"
+    CHECK = "check"
+    TEST_RUN = "test_run"
+    PERF = "perf"
+    HUMAN = "human"
+    SCANNER = "scanner"
+    # Canonical Helios validator evidence kinds
+    STATIC_ANALYSIS = "static_analysis"
+    EXECUTION = "execution"
+    CI = "ci"
+    TEST = "test"
+    LLM_REVIEW = "llm_review"
 
 
 class Evidence(BaseModel):
@@ -56,6 +68,9 @@ class ValidationState(StrEnum):
     CORROBORATED = "CORROBORATED"
     CONFIRMED = "CONFIRMED"
     REJECTED = "REJECTED"
+    FALSE_POSITIVE = "FALSE_POSITIVE"
+    NEEDS_EXECUTION = "NEEDS_EXECUTION"
+    NEEDS_HUMAN_REVIEW = "NEEDS_HUMAN_REVIEW"
     UNCERTAIN = "UNCERTAIN"
     DUPLICATE = "DUPLICATE"
     STALE = "STALE"
@@ -207,7 +222,7 @@ class UnifiedFinding(BaseModel):
     stale_evidence_ids: list[str] = Field(default_factory=list)
 
 
-_EVIDENCE_KINDS = {"llm", "tool", "external_review", "check", "test_run", "perf", "human", "scanner"}
+_EVIDENCE_KINDS = {k.value for k in EvidenceKind}
 
 
 def _to_dict(item: Any) -> dict:
@@ -253,7 +268,11 @@ def _evidence_match_strength(ev: Evidence, key: str, file: str) -> str | None:
     return None
 
 
-_POSITIVE_OUTCOMES = {"passed", "pass", "success", "succeeded", "ok"}
+_POSITIVE_OUTCOMES = {
+    "passed", "pass", "success", "succeeded", "ok",
+    "confirmed", "reproduced", "detected",
+}
+_LEGACY_ABSENT_OUTCOME_KINDS = frozenset({"check", "test_run"})
 
 
 def _evidence_confirms(ev: Evidence) -> bool:
@@ -261,13 +280,18 @@ def _evidence_confirms(ev: Evidence) -> bool:
 
     A check/test_run whose ``outcome`` is present but not a positive pass
     (not_executed/not_run/skipped/unknown/failed/...) corroborates at
-    most; it never confirms. Absent outcome keeps the legacy behaviour.
+    most; it never confirms. Absent outcome keeps legacy behaviour ONLY for
+    ``check`` and ``test_run``; newer confirmation kinds (``static_analysis``,
+    ``execution``, ``ci``, ``test``) require an explicit supporting outcome.
     """
     outcome = getattr(ev, "outcome", None)
     if outcome is None and isinstance(ev, dict):
         outcome = ev.get("outcome")
     if outcome is None:
-        return True
+        kind = getattr(ev, "kind", None)
+        if kind is None and isinstance(ev, dict):
+            kind = ev.get("kind")
+        return str(getattr(kind, "value", kind) or "").strip().lower() in _LEGACY_ABSENT_OUTCOME_KINDS
     return str(getattr(outcome, "value", outcome)).strip().lower() in _POSITIVE_OUTCOMES
 
 
@@ -375,7 +399,15 @@ def unify(
 
         corroborating = fresh if head_known else matched
         kinds: set[str] = {str(ev.kind) for ev in corroborating}
-        for d in members:
+        corroborating_members = (
+            [
+                d for d in members
+                if d.get("head_sha") is None or str(d.get("head_sha")) == str(effective_head)
+            ]
+            if head_known
+            else members
+        )
+        for d in corroborating_members:
             s = str(d.get("source") or "")
             if s in _EVIDENCE_KINDS:
                 kinds.add(s)
@@ -385,8 +417,11 @@ def unify(
         ]
         if conflict:
             state = ValidationState.UNCERTAIN
-        elif any(ev.kind in ("test_run", "check") and _evidence_confirms(ev)
-                 for ev in fresh_exact):
+        elif any(
+            ev.kind in ("test_run", "check", "static_analysis", "execution", "ci", "test")
+            and _evidence_confirms(ev)
+            for ev in fresh_exact
+        ):
             state = ValidationState.CONFIRMED
         elif len(kinds) >= 2:
             state = ValidationState.CORROBORATED

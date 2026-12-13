@@ -1,0 +1,507 @@
+{
+  "schema_version": "1",
+  "repository": "KB01111/PR-Agent",
+  "curation_policy": "Ground truth is independently verified from repository git commits, unit/integration tests, and CI runs. External bot/reviewer comments are NEVER treated as ground truth without independent verification.",
+  "fixtures": [
+    {
+      "fixture_id": "pr-38-impeccable-ui-scan",
+      "pr_number": 38,
+      "title": "Add Impeccable UI scan agent kind (#38)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "c3670ca62e16db950bc9fce819b845d84ad40b69",
+      "head_sha": "ec40d16b5187c42de08da210e0e888e186239e60",
+      "files": [
+        "backend/datamodel.py",
+        "backend/decision_flow.py",
+        "backend/events.py",
+        "backend/impeccable/provider.py",
+        "backend/impeccable/report.py",
+        "backend/impeccable/runner.py",
+        "backend/main.py",
+        "backend/sandboxes/router.py",
+        "src/App.tsx",
+        "src/components/error-boundary.tsx"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "impeccable_provider_unconfigured_sandbox_fallback",
+          "severity": "major",
+          "file": "backend/impeccable/provider.py",
+          "description": "Impeccable UI scan provider must surface explicit unavailable/fallback status instead of failing silently when sandbox routing is unconfigured.",
+          "evidence": "Verified by follow-up hardening in commit 6048a9ff (backend/impeccable/provider.py) and test_impeccable_agent.py."
+        }
+      ],
+      "known_false_positives": [
+        "fp_react_field_context_unused_export",
+        "fp_css_custom_property_lint"
+      ],
+      "expected_verification_outcome": "passed",
+      "severity": "major",
+      "evidence": [
+        "git:ec40d16b5187c42de08da210e0e888e186239e60",
+        "test:backend/tests/test_impeccable_agent.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-40-hosted-app-tenancy",
+      "pr_number": 40,
+      "title": "feat: hosted GitHub App mode, multi-tenancy RBAC/audit, external sandboxes, web PR-detail page (#40)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "e16296f2d0a1eea37e6d3a384b2bdb1458c64f4a",
+      "head_sha": "6048a9ff2aa6be79f7bf96f7f4dca863040633f8",
+      "files": [
+        "backend/github_app.py",
+        "backend/main.py",
+        "backend/runtime_settings.py",
+        "backend/sandboxes/providers_codesandbox.py",
+        "backend/sandboxes/router.py",
+        "backend/tenancy.py",
+        "web/src/App.tsx"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "tenant_scope_guard_deny_by_default",
+          "severity": "critical",
+          "file": "backend/tenancy.py",
+          "description": "Tenant RBAC must deny by default when no agents are configured and prevent cross-tenant installation sync.",
+          "evidence": "Independently verified by commit 6048a9ff review fixes and backend/tests/test_tenancy.py + test_tenancy_endpoints.py."
+        },
+        {
+          "defect_key": "sandbox_auto_fallback_codesandbox_routing",
+          "severity": "major",
+          "file": "backend/sandboxes/router.py",
+          "description": "Auto ephemeral sandbox routing must fall back to configured CodeSandbox when Vercel token is absent.",
+          "evidence": "Independently verified by backend/tests/test_sandbox_routing.py."
+        },
+        {
+          "defect_key": "hosted_install_url_shared_slug",
+          "severity": "minor",
+          "file": "backend/github_app.py",
+          "description": "Hosted GitHub App install URL should prefer shared app slug when configured.",
+          "evidence": "Independently verified by backend/tests/test_hosted_app.py."
+        }
+      ],
+      "known_false_positives": [
+        "fp_empty_tenant_agents_not_a_bug",
+        "fp_single_anchor_button_style_preference"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:6048a9ff2aa6be79f7bf96f7f4dca863040633f8",
+        "test:backend/tests/test_tenancy.py",
+        "test:backend/tests/test_sandbox_routing.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-42-helios-workflow-phase0",
+      "pr_number": 42,
+      "title": "feat: Helios autonomous merge-intelligence workflow (shadow) + Phase-0 fixes (#42)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "6048a9ff2aa6be79f7bf96f7f4dca863040633f8",
+      "head_sha": "346514a1cd0b7b62f99a629f2594ad1f73dcae6a",
+      "files": [
+        "backend/autofix/service.py",
+        "backend/redaction.py",
+        "backend/review/pipeline.py",
+        "backend/sandboxes/execution.py",
+        "backend/workflow/collector.py",
+        "backend/workflow/context.py",
+        "backend/workflow/findings.py",
+        "backend/workflow/gate.py",
+        "web/worker/routes.ts"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "short_credential_redaction_bypass",
+          "severity": "critical",
+          "file": "backend/redaction.py",
+          "description": "Quoted credential assignments shorter than 8 characters bypassed redaction threshold.",
+          "evidence": "Verified via regression tests in backend/tests/test_review_engine.py."
+        },
+        {
+          "defect_key": "secret_scan_cap_starvation",
+          "severity": "major",
+          "file": "backend/review/pipeline.py",
+          "description": "25-hit full-scan cap in file order could starve secret findings in later files unless secret scan merges first.",
+          "evidence": "Verified by 3-file yaml.load + 4th-file AWS key regression test."
+        },
+        {
+          "defect_key": "worker_workflow_route_missing",
+          "severity": "major",
+          "file": "web/worker/routes.ts",
+          "description": "Cloudflare Worker allowlist omitted GET /repos/{o}/{r}/pulls/{n}/workflow causing 404 in hosted dashboard.",
+          "evidence": "Verified by web/worker/worker.test.ts."
+        },
+        {
+          "defect_key": "collector_line_number_overflow",
+          "severity": "major",
+          "file": "backend/workflow/collector.py",
+          "description": "Unbounded digit sequences in review body line numbers triggered int() ValueError during collection.",
+          "evidence": "Verified by collector huge-digit line regression test."
+        }
+      ],
+      "known_false_positives": [
+        "fp_pytest_bandit_b101_assert",
+        "fp_fake_aws_test_fixture_secret",
+        "fp_redundant_docstring_wording"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:346514a1cd0b7b62f99a629f2594ad1f73dcae6a",
+        "test:backend/tests/test_execution_backend.py",
+        "test:backend/tests/test_workflow_context_hardening.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-49-sandbox-execution-routing",
+      "pr_number": 49,
+      "title": "fix(sandbox): make external sandbox execution reachable and honest (#49)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "2b4b1ef62e8717752664109cfd99ab9b7ab5cca5",
+      "head_sha": "c1c77c23cbbe3d4c6396756886e1a1773bd4dbe5",
+      "files": [
+        "backend/main.py",
+        "backend/sandboxes/providers_box.py",
+        "backend/sandboxes/providers_vercel.py",
+        "backend/sandboxes/router.py",
+        "backend/sandboxes/safety.py",
+        "web/worker/index.ts"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "sandbox_evidence_unbound_head_sha",
+          "severity": "critical",
+          "file": "backend/main.py",
+          "description": "Sandbox review evidence must be explicitly bound to the queued head revision SHA.",
+          "evidence": "Verified by commit 2e57aee7 ('Bind sandbox review evidence to the queued revision') and test_sandbox_execution_routing.py."
+        },
+        {
+          "defect_key": "sandbox_exit_code_swallowed",
+          "severity": "major",
+          "file": "backend/sandboxes/providers_box.py",
+          "description": "External sandbox runner must preserve command exit codes rather than collapsing failures into success.",
+          "evidence": "Verified by commit 3aa1741 ('preserve command exit codes and run PR reviews after successful execution')."
+        }
+      ],
+      "known_false_positives": [
+        "fp_worker_env_test_override_typing",
+        "fp_sandbox_test_fixture_quality_warning"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:c1c77c23cbbe3d4c6396756886e1a1773bd4dbe5",
+        "git:2e57aee788c79dc64809f322fadfd303b1043d5a",
+        "test:backend/tests/test_sandbox_execution_routing.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-52-github-api-efficiency",
+      "pr_number": 52,
+      "title": "Stop wasting GitHub API quota; make Repo Wiki and Memory cheaper (#52)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "c1c77c23cbbe3d4c6396756886e1a1773bd4dbe5",
+      "head_sha": "c2c9f372b4eec9aa2014f3af8f170c97a3ada49c",
+      "files": [
+        "backend/gh_http.py",
+        "backend/github_app.py",
+        "backend/main.py",
+        "backend/memory/service.py",
+        "backend/review/config.py",
+        "backend/wiki/service.py"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "github_proxy_routing_dropped",
+          "severity": "major",
+          "file": "backend/gh_http.py",
+          "description": "Shared GitHub HTTP client must preserve proxy routing and conditional ETag headers cleanly.",
+          "evidence": "Verified by commit 015e86be and backend/tests/test_gh_http.py."
+        },
+        {
+          "defect_key": "branch_write_permission_recheck_missing",
+          "severity": "critical",
+          "file": "backend/main.py",
+          "description": "Cached PR metadata must not bypass branch write permission recheck before mutating branch state.",
+          "evidence": "Verified by commit 015e86be ('recheck branch write permissions')."
+        }
+      ],
+      "known_false_positives": [
+        "fp_etag_cache_miss_nonfatal",
+        "fp_wiki_budget_skip_info_log"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:c2c9f372b4eec9aa2014f3af8f170c97a3ada49c",
+        "git:015e86beca1b3e746c8e1faae89e6de5c1783c42",
+        "test:backend/tests/test_gh_http.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-55-live-workflow-safety",
+      "pr_number": 55,
+      "title": "Make Helios workflow live (opt-in), fail closed, and close safety gaps (#55)",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "8b752030393b782eb53fddbc42c50e37296321d7",
+      "head_sha": "044827ce7cdc6ce4da7438b08ea8e87246967595",
+      "files": [
+        "backend/llm_router.py",
+        "backend/main.py",
+        "backend/review/config.py",
+        "backend/review/external_scanners.py",
+        "backend/sandboxes/execution.py",
+        "backend/workflow/gate.py",
+        "backend/workflow/scheduler.py"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "premerge_error_mode_fail_open",
+          "severity": "critical",
+          "file": "backend/review/config.py",
+          "description": "Pre-merge checks configured with mode=error must fail closed when evaluator errors, returns bad JSON, or yields no verdict.",
+          "evidence": "Verified by commit 218642a8 / 044827ce and backend/tests/test_live_safety_fixes.py."
+        },
+        {
+          "defect_key": "local_exec_missing_binary_unpack_crash",
+          "severity": "major",
+          "file": "backend/sandboxes/execution.py",
+          "description": "Local execution backend raised an unpack crash when a configured executable vanished at launch.",
+          "evidence": "Verified by commit 218642a8 and backend/tests/test_live_safety_fixes.py."
+        },
+        {
+          "defect_key": "scheduler_lease_contended_retry",
+          "severity": "major",
+          "file": "backend/workflow/scheduler.py",
+          "description": "Collector scheduler loop must guard lease contention and preserve TTL bounds on wf* keys.",
+          "evidence": "Verified by commit 044827ce review follow-up tests in test_live_safety_fixes.py."
+        }
+      ],
+      "known_false_positives": [
+        "fp_fail_closed_unknown_verdict_too_strict",
+        "fp_scanner_missing_binary_warning_only"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:218642a8c303f5bae0e795e457ed015368080a19",
+        "git:044827ce7cdc6ce4da7438b08ea8e87246967595",
+        "test:backend/tests/test_live_safety_fixes.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "pr-56-specialist-passes-autofix-verify",
+      "pr_number": 56,
+      "title": "Merge PR #56 (specialist review passes and independent autofix verification) onto PR #55",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "ad33c3d0e39cee1e86ed4af22cb94745e4c4c05e",
+      "head_sha": "9ba1ffd073060f801a73ff192d3fbd17ac90baf1",
+      "files": [
+        "backend/autofix/service.py",
+        "backend/autofix/verify.py",
+        "backend/review/pipeline.py",
+        "backend/review/specialists.py",
+        "backend/workflow/repair.py",
+        "backend/workflow/specialists.py"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "autofix_unverified_resolution_claim",
+          "severity": "critical",
+          "file": "backend/autofix/verify.py",
+          "description": "Independent fix verifier must block claiming a finding resolved when CI or independent verification fails or is unavailable.",
+          "evidence": "Verified by backend/tests/test_autofix_verification.py and test_workflow_repair_memory_eval.py."
+        },
+        {
+          "defect_key": "specialist_pass_budget_partial_cap",
+          "severity": "minor",
+          "file": "backend/workflow/specialists.py",
+          "description": "Partial review runs must cap specialist passes at 1 and preserve priority ordering.",
+          "evidence": "Verified by test_plan_specialist_passes_is_capped_and_prioritised."
+        }
+      ],
+      "known_false_positives": [
+        "fp_blank_line_before_pydantic_validator",
+        "fp_specialist_pass_opt_in_default_off"
+      ],
+      "expected_verification_outcome": "passed",
+      "severity": "critical",
+      "evidence": [
+        "git:9ba1ffd073060f801a73ff192d3fbd17ac90baf1",
+        "test:backend/tests/test_autofix_verification.py",
+        "test:backend/tests/test_workflow_repair_memory_eval.py"
+      ],
+      "split": "dev",
+      "holdout": false,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "holdout-pr-44-opencode-zen-provider",
+      "pr_number": 44,
+      "title": "Merge pull request #44 from KB01111/feat/opencode-zen-ember",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "cd7f65e805549b7af8a662ebd4ebb80ae55c7bcb",
+      "head_sha": "beca797ee318b9f39b2b5d748c5db1c5a7b548fc",
+      "files": [
+        "backend/autofix/service.py",
+        "backend/chat.py",
+        "backend/main.py",
+        "backend/review/pipeline.py",
+        "backend/sandboxes/providers_review.py",
+        "web/src/pages/settings.tsx"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "responses_api_provider_model_resolution",
+          "severity": "major",
+          "file": "backend/sandboxes/providers_review.py",
+          "description": "OpenCode Zen Responses API provider must resolve model identifiers cleanly without silently falling back to an invalid legacy default.",
+          "evidence": "Verified by backend/tests/test_llm_providers.py and follow-up commit 31222a3."
+        }
+      ],
+      "known_false_positives": [
+        "fp_free_model_default_label_style"
+      ],
+      "expected_verification_outcome": "passed",
+      "severity": "major",
+      "evidence": [
+        "git:beca797ee318b9f39b2b5d748c5db1c5a7b548fc",
+        "test:backend/tests/test_llm_providers.py"
+      ],
+      "split": "holdout",
+      "holdout": true,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "holdout-pr-46-readiness-comment-model-label",
+      "pr_number": 46,
+      "title": "Merge pull request #46 from KB01111/t3/bot-pr-comment-and-model-label",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "0706eea231783648158f326de33d11515c6c6135",
+      "head_sha": "7d139fdd18565e4c8de040d33e236f3aa2071b6a",
+      "files": [
+        "backend/merge/publisher.py",
+        "backend/merge/score.py",
+        "backend/merge/signals.py",
+        "backend/sandboxes/providers_review.py"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "readiness_comment_verdict_edge_case",
+          "severity": "major",
+          "file": "backend/merge/publisher.py",
+          "description": "Merge readiness comment publisher must sanitize file paths and handle edge-case verdict states accurately.",
+          "evidence": "Verified by commit 31222a3ca9193066704f2c28b369a4d8eeccac8c and backend/tests/test_merge_readiness.py."
+        },
+        {
+          "defect_key": "legacy_model_resolver_mismatch",
+          "severity": "minor",
+          "file": "backend/sandboxes/providers_review.py",
+          "description": "Legacy model aliases must resolve deterministically across review, chat, wiki, and autofix.",
+          "evidence": "Verified by commit 31222a3ca9193066704f2c28b369a4d8eeccac8c."
+        }
+      ],
+      "known_false_positives": [
+        "fp_kpi_strip_layout_preference"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "major",
+      "evidence": [
+        "git:7d139fdd18565e4c8de040d33e236f3aa2071b6a",
+        "git:31222a3ca9193066704f2c28b369a4d8eeccac8c",
+        "test:backend/tests/test_merge_readiness.py"
+      ],
+      "split": "holdout",
+      "holdout": true,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "holdout-pr-50-runtime-settings-stale-model",
+      "pr_number": 50,
+      "title": "Merge pull request #50 from KB01111/t3/refresh-icon-ui-animations",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "cb49fb02322442cf28bfa9b9d67109b19534d622",
+      "head_sha": "2b4b1ef62e8717752664109cfd99ab9b7ab5cca5",
+      "files": [
+        "backend/main.py",
+        "backend/runtime_settings.py",
+        "backend/tests/test_runtime_settings.py",
+        "web/src/App.tsx"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "health_endpoint_stale_model_blocking_refresh",
+          "severity": "major",
+          "file": "backend/main.py",
+          "description": "/health returned a stale model label and runtime settings refresh needed background execution to keep health checks responsive.",
+          "evidence": "Verified by commit ec1b9b35b80b35c5b26311e0b32b9b41d4c0b617 and backend/tests/test_runtime_settings.py."
+        }
+      ],
+      "known_false_positives": [
+        "fp_svg_favicon_inline_style"
+      ],
+      "expected_verification_outcome": "passed",
+      "severity": "major",
+      "evidence": [
+        "git:2b4b1ef62e8717752664109cfd99ab9b7ab5cca5",
+        "git:ec1b9b35b80b35c5b26311e0b32b9b41d4c0b617",
+        "test:backend/tests/test_runtime_settings.py"
+      ],
+      "split": "holdout",
+      "holdout": true,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    },
+    {
+      "fixture_id": "holdout-pr-53-auto-deploy-dashboard-workflow",
+      "pr_number": 53,
+      "title": "Merge pull request #53 from KB01111/t3/auto-deploy-main-live",
+      "repo": "KB01111/PR-Agent",
+      "base_sha": "c2c9f372b4eec9aa2014f3af8f170c97a3ada49c",
+      "head_sha": "8b752030393b782eb53fddbc42c50e37296321d7",
+      "files": [
+        ".github/workflows/deploy-dashboard.yml"
+      ],
+      "expected_defects": [
+        {
+          "defect_key": "deploy_workflow_unscoped_concurrency_group",
+          "severity": "critical",
+          "file": ".github/workflows/deploy-dashboard.yml",
+          "description": "Dashboard deploy workflow concurrency group was not scoped by ref, risking cross-branch deployment cancellation/collisions.",
+          "evidence": "Independently verified by follow-up fix commit ad33c3d0e39cee1e86ed4af22cb94745e4c4c05e ('Scope dashboard deploy concurrency by ref')."
+        }
+      ],
+      "known_false_positives": [
+        "fp_workflow_permissions_read_only_hint"
+      ],
+      "expected_verification_outcome": "blocked_until_fixed",
+      "severity": "critical",
+      "evidence": [
+        "git:8b752030393b782eb53fddbc42c50e37296321d7",
+        "git:ad33c3d0e39cee1e86ed4af22cb94745e4c4c05e"
+      ],
+      "split": "holdout",
+      "holdout": true,
+      "ground_truth_source": "independently_verified_git_and_tests"
+    }
+  ]
+}

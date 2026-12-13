@@ -7,7 +7,9 @@ machinery -- no store/redis/LLM calls happen here.
 
 Fail-closed rules: unavailable CI never counts as success, a stale head
 stops the loop, a repeated failure signature stops the loop, and the loop
-can never exceed ``max_iterations``.
+can never exceed ``max_iterations``. An independent verifier's verdict is
+evidence in its own right: ``False`` retries while budget remains, never
+counts as success, and ``None`` keeps the CI rules unchanged.
 """
 
 from __future__ import annotations
@@ -42,7 +44,13 @@ class RepairOutcome(BaseModel):
     failure_signature: str | None = None  # normalized test/failure id
     progress: bool = False  # verified findings count decreased
     ci_state: str = "unavailable"  # passed | failed | pending | unavailable
+    #: Independent verifier verdict for this iteration: ``True`` verified,
+    #: ``False`` rejected, ``None`` not run (CI rules apply as before). A fix is
+    #: never called verified on the fixer's own say-so, so ``False`` is a real
+    #: failure signal, not an absence of evidence.
+    independent_verification: bool | None = None
     human_required: bool = False
+    human_reason: str | None = None
     budget_exhausted: bool = False
     remaining_open: int = 0  # confirmed findings still open after this iteration
 
@@ -168,9 +176,10 @@ class RepairLoop:
         """Record one iteration outcome and decide what happens next.
 
         Precedence (first match wins): human escalation, stale head,
-        unavailable CI, pending CI, repeated failure signature, budget
-        exhausted, verified-with-progress completion/continuation,
-        max-iterations, no-progress; otherwise CONTINUE.
+        unavailable CI (unless an independent verifier reported), pending CI,
+        verifier rejection, repeated failure signature, budget exhausted,
+        verified-with-progress completion/continuation, max-iterations,
+        no-progress; otherwise CONTINUE.
         """
         if not self._started:
             raise ValueError("repair loop not started; call start(head_sha) first")
@@ -188,19 +197,37 @@ class RepairLoop:
 
         # 1. Human escalation beats everything.
         if outcome.human_required:
-            return self._decision(LoopAction.ESCALATE_HUMAN, "human_required", iteration)
+            reason = str(outcome.human_reason or "").strip() or "human_required"
+            return self._decision(LoopAction.ESCALATE_HUMAN, reason, iteration)
 
         # 2. Outcome was produced against a head that is no longer current.
         if self._current_head is not None and str(outcome.head_sha) != self._current_head:
             return self._decision(LoopAction.STOP, "stale_head", iteration)
 
-        # 3. CI unavailable: verification cannot be claimed, so stop.
-        if ci_state == "unavailable":
+        # 3. CI unavailable: verification cannot be claimed, so stop -- unless an
+        #    independent verifier answered this iteration, in which case its
+        #    verdict is evidence of its own (True proceeds, False retries).
+        if ci_state == "unavailable" and outcome.independent_verification is None:
             return self._decision(LoopAction.STOP, "verification_unavailable", iteration)
 
-        # 4. CI still pending: wait, do not advance or conclude.
+        # 4. CI still pending: wait, do not advance or conclude (takes precedence
+        #    over verifier rejection so pending CI is never abandoned prematurely).
         if ci_state == "pending":
             return self._decision(LoopAction.WAIT_CI, "ci_pending", iteration)
+
+        # 4b. Independent verifier rejected the fix: retry while budget remains,
+        #     report the repeated signature first so a loop cannot spin.
+        if outcome.independent_verification is False:
+            sig = _norm_signature(outcome.failure_signature)
+            if sig is not None and previous is not None and (
+                _norm_signature(previous.failure_signature) == sig
+            ):
+                return self._decision(LoopAction.STOP, "repeated_failure", iteration)
+            if outcome.budget_exhausted:
+                return self._decision(LoopAction.STOP, "budget_exhausted", iteration)
+            if iteration >= self.max_iterations:
+                return self._decision(LoopAction.STOP, "max_iterations", iteration)
+            return self._decision(LoopAction.CONTINUE, "verifier_rejected", nxt)
 
         # 5. Same normalized failure signature as the previous iteration.
         sig = _norm_signature(outcome.failure_signature)

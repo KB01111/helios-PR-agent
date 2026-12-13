@@ -21,9 +21,10 @@ Repository names are lower-cased in keys: GitHub treats them case-insensitively.
 """
 from __future__ import annotations
 
+from enum import Enum
 import hashlib
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -45,9 +46,32 @@ MEMORY_TEXT_MAX = 2000
 
 _ORG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,200}$")
 _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _DELIVERY_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _FIX_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_tenant(tenant_id: object) -> bool:
+    if not isinstance(tenant_id, str) or not _TENANT_RE.fullmatch(tenant_id):
+        return False
+    return tenant_id not in (".", "..")
+
+
+def _t(tenant_id: str) -> str:
+    if not valid_tenant(tenant_id):
+        raise ValueError("invalid tenant_id")
+    return tenant_id.lower()
+
+
+def _scope_id_norm(scope: str, scope_id: str) -> str:
+    if scope == "repository":
+        return _r(scope_id)
+    raw = str(scope_id or "").strip()
+    if not raw or not _SCOPE_ID_RE.fullmatch(raw) or ".." in raw.split("/"):
+        raise ValueError("invalid scope_id")
+    return raw.lower()
 
 
 def valid_org(org: object) -> bool:
@@ -111,6 +135,39 @@ def org_memory_key(org: str, mem_id: str) -> str:
 
 def org_memory_prefix(org: str) -> str:
     return f"orgmem:{_o(org)}:"
+
+
+def scoped_memory_prefix(
+    scope: str | MemoryScope,
+    scope_id: str,
+    *,
+    tenant_id: str = "default",
+) -> str:
+    scope_val = scope.value if isinstance(scope, MemoryScope) else str(scope or "").strip().lower()
+    valid_scopes = {s.value for s in MemoryScope}
+    if scope_val not in valid_scopes:
+        raise ValueError(f"invalid memory scope: {scope!r}")
+    if scope_val == MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value:
+        sid = _scope_id_norm(scope_val, scope_id or "global")
+        return f"scmem:global:{scope_val}:{sid}:"
+    tenant = _t(tenant_id)
+    if scope_val == MemoryScope.TENANT.value:
+        sid = _t(scope_id or tenant)
+        if sid != tenant:
+            raise ValueError("tenant scope_id must match tenant_id")
+        return f"scmem:{tenant}:{scope_val}:{sid}:"
+    sid = _scope_id_norm(scope_val, scope_id)
+    return f"scmem:{tenant}:{scope_val}:{sid}:"
+
+
+def scoped_memory_key(
+    scope: str | MemoryScope,
+    scope_id: str,
+    mem_id: str,
+    *,
+    tenant_id: str = "default",
+) -> str:
+    return f"{scoped_memory_prefix(scope, scope_id, tenant_id=tenant_id)}{mem_id}"
 
 
 def wiki_settings_key(repo: str) -> str:
@@ -356,12 +413,20 @@ def finding_fingerprint(file: str, code_span: str, category: str, title: str) ->
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
 
 
+class MemoryScope(str, Enum):
+    WORKFLOW = "workflow"
+    REPOSITORY = "repository"
+    PROJECT = "project"
+    TENANT = "tenant"
+    APPROVED_GENERAL_KNOWLEDGE = "approved_general_knowledge"
+
+
 MemoryKind = Literal["learning", "dismissed_pattern", "repo_fact", "incident"]
 MemorySource = Literal["chat", "dismissal", "manual", "merged_outcome", "bootstrap"]
 
 
 class MemoryEntry(BaseModel):
-    """One unit of repo-specific memory (P2)."""
+    """One unit of repo-specific or scoped memory (P2)."""
 
     id: str = ""
     kind: MemoryKind = "learning"
@@ -375,6 +440,15 @@ class MemoryEntry(BaseModel):
     hits: int = 0
     created_at: str = ""
     last_used: str | None = None
+    # Scoped cross-repository memory metadata (optional, backward-compatible defaults)
+    scope: str = "repository"
+    tenant_id: str = "default"
+    project_id: str | None = None
+    version: int = 1
+    supersedes_id: str | None = None
+    provenance: dict[str, Any] = Field(default_factory=dict)
+    expires_at: str | None = None
+    sanitized: bool = False
 
 
 ReadinessBand = Literal["ready", "ready_with_nits", "needs_work", "blocked"]
@@ -453,3 +527,9 @@ class FixRun(BaseModel):
     error: str | None = None
     author: str | None = None
     created_at: str = ""
+    #: Independent verifier evidence per edited file:
+    #: ``{file, verdict, confidence, objections, attempts, available, reason}``.
+    #: ``verdict`` is ``fixed`` / ``partial`` / ``not_fixed`` / ``unverified``.
+    verification: list[dict[str, Any]] = Field(default_factory=list)
+    #: Highest generate->verify attempt count across the run's files.
+    iterations: int = 0

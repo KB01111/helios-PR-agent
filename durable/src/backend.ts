@@ -7,11 +7,28 @@ export type EnsureState =
   | "failed" // the run is terminal and failed (the backend already recorded why)
   | "missing"; // no such run or no stored job payload: nothing to execute
 
+/** What the Python backend says when asked to advance a durable workflow task. */
+export type WorkflowTickState =
+  | "started"
+  | "running"
+  | "busy"
+  | "waiting"
+  | "done"
+  | "stopped"
+  | "failed"
+  | "missing"
+  | "superseded"
+  | "cancelled";
+
 export interface BackendClient {
   /** Idempotent. Throws on a transport error or a non-2xx reply, which the task treats as transient. */
   ensure(runId: string): Promise<EnsureState>;
   /** Tell the backend this job was abandoned so it marks the run failed instead of leaving it queued. */
   giveUp(runId: string, reason: string): Promise<void>;
+  /** Advance a durable workflow task by one tick. Throws on transport or non-2xx error. */
+  tickWorkflow?(taskId: string): Promise<WorkflowTickState>;
+  /** Tell the backend a durable workflow task was abandoned after deadline or repeated transport errors. */
+  giveUpWorkflow?(taskId: string, reason: string): Promise<void>;
   /** Can this worker reach the backend and authenticate? Never throws. */
   check(): Promise<BackendStatus>;
 }
@@ -19,6 +36,18 @@ export interface BackendClient {
 export type BackendStatus = "ok" | "unauthorized" | "unreachable";
 
 const STATES: ReadonlySet<string> = new Set(["started", "running", "busy", "done", "failed", "missing"]);
+const WORKFLOW_STATES: ReadonlySet<string> = new Set([
+  "started",
+  "running",
+  "busy",
+  "waiting",
+  "done",
+  "stopped",
+  "failed",
+  "missing",
+  "superseded",
+  "cancelled",
+]);
 
 export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000): BackendClient {
   const base = baseUrl.replace(/\/+$/, "");
@@ -40,6 +69,13 @@ export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000):
       }
       return data.state as EnsureState;
     },
+    async tickWorkflow(taskId) {
+      const data = (await post(`/internal/durable/workflows/${encodeURIComponent(taskId)}/tick`)) as { state?: unknown };
+      if (typeof data?.state !== "string" || !WORKFLOW_STATES.has(data.state)) {
+        throw new Error(`backend returned an unknown workflow state: ${String(data?.state)}`);
+      }
+      return data.state as WorkflowTickState;
+    },
     async check() {
       try {
         // An unknown run id is answered "missing" once the token is accepted, so this has no side effects.
@@ -56,6 +92,9 @@ export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000):
     },
     async giveUp(runId, reason) {
       await post(`/internal/durable/runs/${encodeURIComponent(runId)}/give-up`, { reason });
+    },
+    async giveUpWorkflow(taskId, reason) {
+      await post(`/internal/durable/workflows/${encodeURIComponent(taskId)}/give-up`, { reason });
     },
   };
 }

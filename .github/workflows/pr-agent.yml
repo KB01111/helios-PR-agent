@@ -11,8 +11,12 @@ permissions:
   issues: write
   pull-requests: write
 
+# One trigger predicate, in one place: an /review comment on a PR from an
+# owner/member/collaborator. The concurrency group and the job condition must
+# agree, so both use the same `startsWith` test (which already covers
+# "/review", "/review ", "/review\n", "/review\r" and "/review\t").
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.sender.type != 'Bot' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ') || startsWith(github.event.comment.body, fromJSON('"/review\n"')) || startsWith(github.event.comment.body, fromJSON('"/review\r"')) || startsWith(github.event.comment.body, fromJSON('"/review\t"'))) && format('pr-{0}', github.event.issue.number)) || format('run-{0}', github.run_id) }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && startsWith(github.event.comment.body, '/review') && format('pr-{0}', github.event.issue.number)) || format('run-{0}', github.run_id) }}
   queue: max
   cancel-in-progress: false
 
@@ -22,7 +26,7 @@ jobs:
       ${{ github.event.sender.type != 'Bot' &&
           (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
           (github.event_name != 'issue_comment' ||
-           (github.event.issue.pull_request && github.event.sender.type != 'Bot' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ') || startsWith(github.event.comment.body, fromJSON('"/review\n"')) || startsWith(github.event.comment.body, fromJSON('"/review\r"')) || startsWith(github.event.comment.body, fromJSON('"/review\t"'))))) }}
+           (github.event.issue.pull_request && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && startsWith(github.event.comment.body, '/review'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -45,18 +49,12 @@ jobs:
           # Get free key at https://openrouter.ai/settings/keys
           # Add as repo secret: Settings -> Secrets and variables -> Actions -> OPENROUTER_API_KEY
           OPENROUTER__KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Pin model via env (overrides .pr_agent.toml if both set - keep in sync)
-          CONFIG__MODEL: "openrouter/meta/muse-ember-1.1:free"
-          CONFIG__FALLBACK_MODELS: '["openrouter/thinkingmachines/inkling-2-small:free"]'
-          CONFIG__MAX_MODEL_TOKENS: "200000"
-          CONFIG__CUSTOM_MODEL_MAX_TOKENS: "200000"
-          CONFIG__REASONING_EFFORT: "low"
-          OPENROUTER__REASONING_EFFORT: "low"
+          # Model, fallback chain, token budget, reasoning effort and the
+          # [pr_reviewer] behaviour live in .pr_agent.toml only: one source of
+          # truth, so the hosted path and this workflow cannot drift apart.
           CONFIG__AI_TIMEOUT: "180"
           CONFIG__PROPAGATE_TOOL_ERRORS: "true"
           GITHUB_ACTION_CONFIG__FAIL_ON_COMMAND_ERRORS: "true"
-          PR_REVIEWER__PERSISTENT_COMMENT: "true"
-          PR_REVIEWER__INLINE_CODE_COMMENTS: "true"
           github_action_config.pr_actions: '["opened","reopened","ready_for_review","synchronize"]'
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: ${{ github.event.action == 'opened' || github.event.action == 'ready_for_review' }}

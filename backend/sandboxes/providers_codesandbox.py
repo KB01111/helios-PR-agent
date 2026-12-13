@@ -145,15 +145,27 @@ class CodeSandboxProvider:
 
         from .execution import ExecutionStatus, execution_gate_satisfied
 
+        github_token = str(pr_context.get("github_token") or "").strip() or None
+
         def _scrub(text: object, limit: int | None = 200) -> str:
             out = str(text or "")
-            if token:
-                out = out.replace(token, "[redacted]")
+            for secret in (token, github_token):
+                if secret:
+                    out = out.replace(secret, "[redacted]")
             return out[:limit] if limit is not None else out
+
+        def _scrub_obj(val: Any) -> Any:
+            if isinstance(val, str):
+                return _scrub(val, limit=None)
+            if isinstance(val, dict):
+                return {k: _scrub_obj(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_scrub_obj(v) for v in val]
+            return val
 
         repo = str(pr_context.get("repo", ""))
         sha = str(pr_context.get("sha", ""))
-        backend = CodeSandboxCloudBackend(repo=repo)
+        backend = CodeSandboxCloudBackend(repo=repo, git_access_token=github_token)
         started = time.monotonic()
         # Tracked so the finally block can append the deletion-unconfirmed
         # log line to the exact dict being returned (fallback dicts copy the
@@ -177,7 +189,7 @@ class CodeSandboxProvider:
                 except (TypeError, ValueError):
                     timeout_s = 120.0
                 result = await backend.run_command(test_command, timeout_s=timeout_s)
-                execution = result.to_dict()
+                execution = _scrub_obj(result.to_dict())
                 # Capture output before destroy removes the local artifact dir.
                 stdout_ref = result.stdout_reference
                 if stdout_ref:
@@ -210,7 +222,7 @@ class CodeSandboxProvider:
                     "codesandbox: cloud test command finished "
                     f"exit_code={result.exit_code} status={result.execution_status.value}."
                 )
-                if result.exit_code != 0 or not execution_gate_satisfied(result):
+                if result.exit_code != 0 or not execution_gate_satisfied(result, expected_sha=sha or None):
                     # A completed cloud run with failing/unverified tests is
                     # NOT a completed review: never suppress the review (or
                     # claim success) on exit_code != 0 / unverified evidence.
@@ -265,7 +277,15 @@ class CodeSandboxProvider:
             destroyed = False
             had_workspace = bool(getattr(backend, "workspace_id", "") or "")
             try:
-                destroyed = await backend.destroy_workspace()
+                import asyncio as _asyncio
+
+                destroy_task = _asyncio.ensure_future(backend.destroy_workspace())
+                try:
+                    destroyed = bool(await _asyncio.shield(destroy_task))
+                except _asyncio.CancelledError:
+                    await _asyncio.wait({destroy_task}, timeout=15)
+                    destroyed = bool(destroy_task.done() and not destroy_task.cancelled() and destroy_task.exception() is None and destroy_task.result())
+                    raise
             except Exception:  # noqa: BLE001 - teardown must never mask the result
                 destroyed = False
             if not destroyed and had_workspace:

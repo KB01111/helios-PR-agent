@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from workflow import specialists
 from workflow.context import (
     InMemoryLedgerBackend,
     Ledger,
@@ -12,7 +13,6 @@ from workflow.context import (
     build_manifest,
     load_manifest,
     persist_manifest,
-    select_specialists,
 )
 from workflow.findings import (
     Evidence,
@@ -246,18 +246,28 @@ def test_impact_coverage_incomplete_when_total_exceeds_indexed():
 
 
 # -- specialists --------------------------------------------------------------
+# Role selection is owned by ``workflow.specialists.select_roles``; its cases
+# live in test_workflow_repair_memory_eval.py. Here we cover the context-side
+# helpers that the pipeline calls: path classification + pass planning.
 
-def test_select_specialists_low_risk_only_primary():
-    assert select_specialists("low", set()) == ["primary_reviewer"]  # nosec B101
-    assert select_specialists("normal", []) == ["primary_reviewer"]  # nosec B101
+def test_classify_paths_docs_and_tests_stay_low():
+    assert specialists.classify_paths(["docs/readme.md", "tests/test_a.py"]) == ("low", {"docs", "test"})  # nosec B101
+    assert specialists.classify_paths([]) == ("low", set())  # nosec B101
 
 
-def test_select_specialists_high_risk_triggers_independent_verifier():
-    roles = select_specialists("critical", {"security_sensitive", "db_change"})
-    assert roles[0] == "primary_reviewer"  # nosec B101
-    assert "independent_verifier" in roles  # nosec B101
-    assert "security" in roles and "data" in roles  # nosec B101
-    assert select_specialists("high", set()) == ["primary_reviewer", "independent_verifier"]  # nosec B101
+def test_classify_paths_security_source_is_high_and_flags_carry_public_api():
+    band, flags = specialists.classify_paths(["backend/auth.py"])
+    assert band == "high"  # nosec B101
+    assert {"auth", "security_sensitive", "public_api"} <= flags  # nosec B101
+
+
+def test_classify_paths_workflow_and_db_combine_to_critical():
+    band, flags = specialists.classify_paths([
+        ".github/workflows/ci.yml",
+        "backend/db/migrations/001_init.sql",
+    ])
+    assert band == "critical"  # nosec B101
+    assert {"workflow", "db"} <= flags  # nosec B101
 
 
 # -- CodeRabbit follow-ups: findings ------------------------------------------

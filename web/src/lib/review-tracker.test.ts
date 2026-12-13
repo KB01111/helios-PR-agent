@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api, Run } from "./api";
-import { describeRun, trackReviewRun } from "./review-tracker";
-
+import { activeReviewLabels, describeRun, trackReviewRun } from "./review-tracker";
 const run = (over: Partial<Run>): Run => ({
   run_id: "rev-1", agent_id: "a", repo: "o/r", pr_number: 3, sha: "", action: "manual", status: "completed", created_at: "", ...over,
 });
@@ -88,5 +87,22 @@ describe("trackReviewRun", () => {
     expect(api.run).toHaveBeenCalledTimes(3);
     expect(toast).toHaveBeenCalledTimes(1);
     expect(settled).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("active review labels", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("exposes the label while a review is watched and drops it when it settles", async () => {
+    vi.useFakeTimers();
+    let finish!: (value: Run) => void;
+    const api = { run: vi.fn(() => new Promise<Run>((resolve) => { finish = resolve; })) } as unknown as Api;
+    trackReviewRun(api, "rev-active", "o/r#12", vi.fn(), vi.fn());
+    expect(activeReviewLabels()).toEqual(["o/r#12"]);
+    await vi.advanceTimersByTimeAsync(2000);
+    finish(run({ status: "completed", findings_count: 0 }));
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(activeReviewLabels()).toEqual([]);
   });
 });

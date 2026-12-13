@@ -79,14 +79,32 @@ def _safe_rel_path(path: str) -> PurePosixPath | None:
     return rel
 
 
-def materialize_diff(parsed_diff: ParsedDiff, root: Path) -> dict[str, set[int]]:
+_MAX_FILE_LINES = 50_000
+_MAX_TOTAL_LINES = 200_000
+
+
+def materialize_diff(
+    parsed_diff: ParsedDiff,
+    root: Path,
+    *,
+    path_filter: Any = None,
+    logs: list[str] | None = None,
+) -> dict[str, set[int]]:
     """Write each changed file's new-side lines at their real line numbers.
 
     Returns ``{path: added_line_numbers}`` for the files written.
+    Applies optional ``path_filter(path) -> bool`` before file caps, and enforces
+    per-file and total line reconstruction caps before allocating output.
     """
     written: dict[str, set[int]] = {}
-    for df in parsed_diff.files[:_MAX_FILES]:
+    total_lines = 0
+    skipped_large: list[str] = []
+    for df in parsed_diff.files:
+        if len(written) >= _MAX_FILES:
+            break
         if df.is_binary or df.status == "deleted" or not df.added_lines:
+            continue
+        if callable(path_filter) and not path_filter(df.path):
             continue
         rel = _safe_rel_path(df.path)
         if rel is None:
@@ -98,11 +116,20 @@ def materialize_diff(parsed_diff: ParsedDiff, root: Path) -> dict[str, set[int]]
                     lines[dl.new_line] = dl.content
         if not lines:
             continue
+        top = max(lines)
+        if top > _MAX_FILE_LINES or (total_lines + top) > _MAX_TOTAL_LINES:
+            skipped_large.append(f"{df.path} (line {top})")
+            continue
+        total_lines += top
         target = root.joinpath(*rel.parts)
         target.parent.mkdir(parents=True, exist_ok=True)
-        top = max(lines)
         target.write_text("\n".join(lines.get(n, "") for n in range(1, top + 1)) + "\n", encoding="utf-8")
         written[str(rel)] = set(df.added_lines)
+    if skipped_large and logs is not None:
+        logs.append(
+            f"scanner: skipped {len(skipped_large)} file(s) exceeding line reconstruction cap "
+            f"({', '.join(skipped_large[:5])})."
+        )
     return written
 
 
@@ -228,6 +255,7 @@ def run_external_scanners(
     logs: list[str] | None = None,
     timeout_s: int | None = None,
     runner: Any = None,
+    path_filter: Any = None,
 ) -> tuple[list[dm.Finding], dict[str, str]]:
     """Run requested external scanners over the diff.
 
@@ -245,7 +273,7 @@ def run_external_scanners(
     with tempfile.TemporaryDirectory(prefix="helios-scan-") as tmp:
         src = Path(tmp) / "src"
         src.mkdir()
-        added = materialize_diff(parsed_diff, src)
+        added = materialize_diff(parsed_diff, src, path_filter=path_filter, logs=logs)
         for tool in requested:
             binary = tool_binary(tool)
             if binary is None:
@@ -276,26 +304,56 @@ def run_external_scanners(
                 if logs is not None:
                     logs.append(f"scanner: `{tool}` could not start ({type(exc).__name__}).")
                 continue
+            returncode = getattr(proc, "returncode", 0)
+            allowed_rcs = (0,) if tool == "gitleaks" else (0, 1)
+            if isinstance(returncode, int) and returncode not in allowed_rcs:
+                status[tool] = "failed"
+                if logs is not None:
+                    logs.append(
+                        f"scanner: `{tool}` scan incomplete (fatal exit status {returncode}); ignoring its output."
+                    )
+                continue
             try:
                 sarif = json.loads(report.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 status[tool] = "failed"
                 if logs is not None:
                     logs.append(
-                        f"scanner: `{tool}` exited {getattr(proc, 'returncode', '?')} without a readable SARIF report."
+                        f"scanner: `{tool}` exited {returncode} without a readable SARIF report."
                     )
                 continue
-            if tool == "semgrep" and (proc.returncode != 0 or any(
-                invocation.get("executionSuccessful") is False
-                or any(n.get("level") == "error" for n in invocation.get("toolExecutionNotifications", []))
-                for run_data in sarif.get("runs", [])
-                for invocation in run_data.get("invocations", [])
-            )):
+            if not isinstance(sarif, dict):
                 status[tool] = "failed"
                 if logs is not None:
-                    logs.append(f"scanner: `semgrep` scan incomplete (exit {proc.returncode}); results omitted.")
+                    logs.append(f"scanner: `{tool}` emitted a malformed non-object SARIF report.")
                 continue
-            tool_hits = findings_from_sarif(sarif, tool=tool, added_lines=added, root=str(src))
+            if tool == "semgrep" and (
+                returncode != 0
+                or any(
+                    isinstance(invocation, dict)
+                    and (
+                        invocation.get("executionSuccessful") is False
+                        or any(
+                            isinstance(n, dict) and n.get("level") == "error"
+                            for n in (invocation.get("toolExecutionNotifications") or [])
+                        )
+                    )
+                    for run_data in (sarif.get("runs") or [])
+                    if isinstance(run_data, dict)
+                    for invocation in (run_data.get("invocations") or [])
+                )
+            ):
+                status[tool] = "failed"
+                if logs is not None:
+                    logs.append(f"scanner: `semgrep` scan incomplete (exit {returncode}); results omitted.")
+                continue
+            try:
+                tool_hits = findings_from_sarif(sarif, tool=tool, added_lines=added, root=str(src))
+            except Exception as exc:
+                status[tool] = "failed"
+                if logs is not None:
+                    logs.append(f"scanner: `{tool}` SARIF parse failed ({type(exc).__name__}).")
+                continue
             status[tool] = "ran"
             if logs is not None:
                 logs.append(f"scanner: `{tool}` ran on {len(added)} file(s); {len(tool_hits)} finding(s) on added lines.")
@@ -308,12 +366,15 @@ def findings_to_sarif(
     *,
     tool_name: str = "pr-agent",
     version: str = "1",
+    include_left: bool = False,
 ) -> dict[str, Any]:
     """Export findings as a SARIF 2.1.0 log (GitHub code-scanning compatible)."""
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     for item in findings:
         f = item.model_dump(mode="json") if isinstance(item, dm.Finding) else dict(item)
+        if not include_left and str(f.get("side") or "RIGHT").strip().upper() == "LEFT":
+            continue
         file = str(f.get("file") or "").strip()
         if not file:
             continue

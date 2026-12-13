@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { BackendClient, EnsureState } from "../src/backend.ts";
+import type { BackendClient, EnsureState, WorkflowTickState } from "../src/backend.ts";
 import { openRunner } from "../src/runner.ts";
 import { createApi } from "../src/server.ts";
 
@@ -182,4 +182,149 @@ test("the http api requires the bearer token and validates run ids", async () =>
     db.cleanup();
   }
   assert.throws(() => createApi(runner, ""), /PI_DURABLE_TOKEN/);
+});
+
+function fakeWorkflowBackend(
+  script: (taskId: string, call: number) => WorkflowTickState | Error,
+  giveUpFailures = 0,
+) {
+  const calls = new Map<string, number>();
+  const giveUps: Array<{ taskId: string; reason: string }> = [];
+  let failuresLeft = giveUpFailures;
+  const client: BackendClient = {
+    async ensure() {
+      return "done";
+    },
+    async giveUp() {},
+    async tickWorkflow(taskId) {
+      const n = (calls.get(taskId) ?? 0) + 1;
+      calls.set(taskId, n);
+      const out = script(taskId, n);
+      if (out instanceof Error) throw out;
+      return out;
+    },
+    async giveUpWorkflow(taskId, reason) {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error("backend still down");
+      }
+      giveUps.push({ taskId, reason });
+    },
+    async check() {
+      return "ok";
+    },
+  };
+  return { client, calls, giveUps };
+}
+
+test("workflow-tick polls through active states and terminates cleanly", async () => {
+  const db = tmpDb();
+  const sequence: WorkflowTickState[] = ["started", "running", "busy", "waiting", "done"];
+  const backend = fakeWorkflowBackend((_id, n) => sequence[Math.min(n - 1, sequence.length - 1)]!);
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  try {
+    const first = await runner.submitWorkflow("wf-1");
+    assert.equal(first.duplicate, false);
+    await until(async () => (await runner.stats()).live === 0);
+    assert.equal(backend.calls.get("wf-1"), 5);
+    assert.deepEqual(backend.giveUps, []);
+  } finally {
+    await runner.close();
+    db.cleanup();
+  }
+});
+
+test("workflow-tick terminates on superseded and cancelled states", async () => {
+  const db = tmpDb();
+  const backend = fakeWorkflowBackend((id, n) => {
+    if (id === "wf-sup") return n < 2 ? "waiting" : "superseded";
+    return n < 2 ? "running" : "cancelled";
+  });
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  try {
+    await runner.submitWorkflow("wf-sup");
+    await runner.submitWorkflow("wf-can");
+    await until(async () => (await runner.stats()).live === 0);
+    assert.equal(backend.calls.get("wf-sup"), 2);
+    assert.equal(backend.calls.get("wf-can"), 2);
+    assert.deepEqual(backend.giveUps, []);
+  } finally {
+    await runner.close();
+    db.cleanup();
+  }
+});
+
+test("workflow-tick survives worker restart and completes on reopened runner", async () => {
+  const db = tmpDb();
+  const firstBackend = fakeWorkflowBackend(() => "waiting");
+  const first = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: firstBackend.client, tuning });
+  await first.submitWorkflow("wf-restart");
+  await until(async () => (firstBackend.calls.get("wf-restart") ?? 0) >= 1);
+  await first.close();
+
+  const secondBackend = fakeWorkflowBackend(() => "done");
+  const second = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: secondBackend.client, tuning });
+  try {
+    await until(async () => (await second.stats()).live === 0);
+    assert.ok((secondBackend.calls.get("wf-restart") ?? 0) >= 1, "reopened worker resumed workflow-tick");
+  } finally {
+    await second.close();
+    db.cleanup();
+  }
+});
+
+test("workflow-tick gives up after repeated transport errors", async () => {
+  const db = tmpDb();
+  const backend = fakeWorkflowBackend(() => new Error("connection reset"));
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  try {
+    await runner.submitWorkflow("wf-down");
+    await until(async () => (await runner.stats()).live === 0);
+    assert.equal(backend.calls.get("wf-down"), 3);
+    assert.equal(backend.giveUps.length, 1);
+    assert.equal(backend.giveUps[0]?.taskId, "wf-down");
+  } finally {
+    await runner.close();
+    db.cleanup();
+  }
+});
+
+test("http workflow endpoints support submission, deduplication, validation, and cancellation", async () => {
+  const db = tmpDb();
+  const backend = fakeWorkflowBackend(() => "waiting");
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  const server = createApi(runner, "s3cret");
+  await new Promise<void>((r) => server.listen(0, r));
+  const { port } = server.address() as { port: number };
+  const headers = { authorization: "Bearer s3cret", "content-type": "application/json" };
+  const call = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${port}${path}`, init);
+  try {
+    assert.equal((await call("/v1/workflows", { method: "POST", body: JSON.stringify({ task_id: "wf-noauth" }) })).status, 401);
+    const bad = await call("/v1/workflows", { method: "POST", headers, body: JSON.stringify({ task_id: "../evil" }) });
+    assert.equal(bad.status, 400);
+
+    const firstRes = await call("/v1/workflows", { method: "POST", headers, body: JSON.stringify({ task_id: "wf-http-1", max_age_s: 120 }) });
+    assert.equal(firstRes.status, 202);
+    const firstBody = (await firstRes.json()) as { task_id: string; duplicate: boolean };
+    assert.equal(firstBody.duplicate, false);
+
+    const dupRes = await call("/v1/workflows", { method: "POST", headers, body: JSON.stringify({ task_id: "wf-http-1" }) });
+    assert.equal(dupRes.status, 202);
+    const dupBody = (await dupRes.json()) as { task_id: string; duplicate: boolean };
+    assert.equal(dupBody.duplicate, true);
+    assert.equal(dupBody.task_id, firstBody.task_id);
+
+    const cancelRes = await call("/v1/workflows/wf-http-1/cancel", { method: "POST", headers });
+    assert.equal(cancelRes.status, 200);
+    assert.deepEqual(await cancelRes.json(), { cancelled: true });
+    await until(async () => (await runner.stats()).live === 0);
+
+    const cancelAgain = await call("/v1/workflows/wf-http-1/cancel", { method: "POST", headers });
+    assert.equal(cancelAgain.status, 200);
+    assert.deepEqual(await cancelAgain.json(), { cancelled: false });
+  } finally {
+    server.close();
+    await runner.close();
+    db.cleanup();
+  }
 });

@@ -3386,10 +3386,16 @@ fn backend_mutate_blocking(
     }
     let url = format!("{}{}", base, p);
     require_secure_for_token(&url, api_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty()))?;
-    // Reviews, repo memory bootstrap, and readiness recomputes can invoke LLMs or
-    // wake a cold backend instance, so give POST requests a generous timeout.
+    // Reviews, repo memory bootstrap, readiness recomputes, and sandbox verification
+    // probes can invoke LLMs/sandboxes or wake a cold backend instance, so give those
+    // POST requests a generous timeout.
+    let path_no_query = p.split('?').next().unwrap_or(p);
     let timeout_secs = if m == "POST"
-        && (p.ends_with("/review") || p.ends_with("/bootstrap") || p.ends_with("/recompute"))
+        && (path_no_query.ends_with("/review")
+            || path_no_query.ends_with("/bootstrap")
+            || path_no_query.ends_with("/recompute")
+            || path_no_query.ends_with("/workflow/verify")
+            || path_no_query.ends_with("/sandboxes/smoke-test"))
     {
         120
     } else {

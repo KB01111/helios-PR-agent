@@ -194,6 +194,42 @@ def _consume_stream_ticket(ticket: str) -> bool:
     return store.rdelete(_stream_ticket_key(ticket)) > 0
 
 
+def _consume_stream_ticket_with_ctx(ticket: str) -> tuple[bool, tenancy.TenantContext | None]:
+    if not ticket or not _STREAM_TICKET_RE.fullmatch(ticket):
+        return False, None
+    key = _stream_ticket_key(ticket)
+    raw = store.rget(key)
+    if store.rdelete(key) <= 0:
+        return False, None
+    # Single-record ticket: must carry valid JSON tenant context (including explicit legacy scope).
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return False, None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("tenant_id"):
+            return False, None
+        return True, tenancy.TenantContext(
+            tenant_id=str(data["tenant_id"]),
+            role=str(data.get("role") or "viewer"),
+            user_id=str(data.get("user_id") or ""),
+            legacy=bool(data.get("legacy", False)),
+        )
+    except Exception:
+        return False, None
+
+
+def _auth_ok_with_stream_ctx(request: Request, *, allow_query_token: bool = False) -> tuple[bool, tenancy.TenantContext | None]:
+    token = _get_api_token()
+    if not token:
+        return True, None
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth and _constant_time_equal(auth, f"Bearer {token}"):
+        return True, None
+    if not allow_query_token:
+        return False, None
+    return _consume_stream_ticket_with_ctx(request.query_params.get("ticket", ""))
+
+
 def _require_auth(request: Request) -> None:
     if not _auth_ok(request):
         raise HTTPException(status_code=401, detail="invalid or missing API token")
@@ -1288,6 +1324,7 @@ async def _run_manual_review_for_pr(
     )
     walkthrough = result.get("walkthrough") if isinstance(result.get("walkthrough"), dict) else None
     readiness = result.get("readiness") if isinstance(result.get("readiness"), dict) else None
+    specialists = result.get("specialists") if isinstance(result.get("specialists"), dict) else None
     record.update({
         "status": result.get("status", "completed"),
         "provider": result.get("provider", "review_only"),
@@ -1302,6 +1339,8 @@ async def _run_manual_review_for_pr(
         "finished_at": _now_iso(),
         "logs": [str(item) for item in result_logs],
     })
+    if specialists is not None:
+        record["specialists"] = specialists
     await store.arset_json(f"run:{run_id}", record)
     return {
         "status": record["status"],
@@ -1709,6 +1748,8 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["readiness"] = result["readiness"]
         if isinstance(result.get("design_review"), dict):
             patch["design_review"] = result["design_review"]
+        if isinstance(result.get("specialists"), dict):
+            patch["specialists"] = result["specialists"]
         if isinstance(result.get("impeccable_review"), dict):
             patch["impeccable_review"] = result["impeccable_review"]
         if isinstance(result.get("screenshots"), list):
@@ -1789,6 +1830,15 @@ def _reap_stale_queued_runs() -> None:
         log.warning("stale-run reaper failed: %s", exc)
 
 
+def _reconcile_taskmaster_orphans() -> int:
+    try:  # cwd=backend layout
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+    reclaimed = TaskMaster(StoreTaskBackend(store)).reconcile_orphans()
+    return len(reclaimed)
+
+
 async def _reap_loop() -> None:
     # Runs after startup too, so runs whose dispatch was lost in a restart are
     # failed once they pass the deadline without needing another restart.
@@ -1799,6 +1849,10 @@ async def _reap_loop() -> None:
             await asyncio.to_thread(durable.resubmit_orphans)
         except Exception as exc:
             log.warning("durable orphan resubmit failed: %s", exc)
+        try:  # Helios: reclaim expired TaskMaster leases
+            await asyncio.to_thread(_reconcile_taskmaster_orphans)
+        except Exception as exc:
+            log.warning("workflow taskmaster orphan reconciliation failed: %s", exc)
         try:  # cloud fallback: decide deferred PRs the desktop did not pick up in time
             await decision_flow.sweep()
         except Exception as exc:
@@ -1826,7 +1880,7 @@ async def _reap_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Workflow shadow wiring (additive/advisory; see /pulls/{n}/workflow below)
+# Workflow Taskmaster & webhook lifecycle wiring
 # ---------------------------------------------------------------------------
 
 
@@ -1835,19 +1889,162 @@ def _workflow_enabled() -> bool:
     return os.getenv("HELIOS_WORKFLOW_ENABLED", "").strip().lower() not in ("0", "false")
 
 
+def _workflow_shadow_only() -> bool:
+    """When HELIOS_WORKFLOW_SHADOW_ONLY=1/true, keep tasks parked at NEW."""
+    return os.getenv("HELIOS_WORKFLOW_SHADOW_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _build_initial_task_graph(task: Any, *, base_sha: str | None = None) -> Any:
+    """Build the initial 8-node scoped DAG for a workflow task."""
+    try:  # cwd=backend layout
+        from workflow.orchestrator import SubTaskSpec, TaskGraph
+        from workflow.taskmaster import Stage
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.orchestrator import SubTaskSpec, TaskGraph  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import Stage  # type: ignore[no-redef]
+
+    common: dict[str, Any] = {
+        "task_id": task.task_id,
+        "tenant_id": str(getattr(task, "tenant_id", "default") or "default"),
+        "installation_id": getattr(task, "installation_id", None),
+        "repo_id": getattr(task, "repo_id", None),
+        "repo": task.repo,
+        "pr_number": int(task.pr_number),
+        "head_sha": task.head_sha,
+        "base_sha": base_sha or getattr(task, "base_sha", None),
+        "generation": int(getattr(task, "generation", 1) or 1),
+    }
+    specs = [
+        SubTaskSpec(
+            subtask_id="snapshot",
+            stage=Stage.SNAPSHOTTING.value,
+            assigned_agent="risk_and_task_planner",
+            mission="Capture PR head/base metadata and context manifest snapshot.",
+            allowed_tools=["github_read", "git_snapshot"],
+            dependencies=[],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="collect_external_reviews",
+            stage=Stage.COLLECTING_EXTERNAL_REVIEWS.value,
+            assigned_agent="review_aggregator",
+            mission="Collect and normalize external reviewer comments, reviews, and check annotations.",
+            allowed_tools=["github_read", "external_collector"],
+            dependencies=["snapshot"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="build_context",
+            stage=Stage.BUILDING_CONTEXT.value,
+            assigned_agent="risk_and_task_planner",
+            mission="Build bounded diff, symbol, and repository memory context.",
+            allowed_tools=["github_read", "context_index", "repo_memory_read"],
+            dependencies=["snapshot"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="analyze_impact",
+            stage=Stage.ANALYZING_IMPACT.value,
+            assigned_agent="risk_and_task_planner",
+            mission="Compute blast radius, risk band, and specialist activation plan.",
+            allowed_tools=["impact_analyzer", "code_graph"],
+            dependencies=["build_context"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="specialist_review",
+            stage=Stage.REVIEWING.value,
+            assigned_agent="correctness_reviewer",
+            mission="Execute specialist review passes and static security/lint scanners.",
+            allowed_tools=["diff_read", "code_read", "static_scanner"],
+            dependencies=["build_context", "analyze_impact"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="validate_findings",
+            stage=Stage.VALIDATING_FINDINGS.value,
+            assigned_agent="finding_validator",
+            mission="Independently validate internal and external findings with deterministic prechecks.",
+            allowed_tools=["code_read", "static_scanner", "finding_validator"],
+            dependencies=["collect_external_reviews", "specialist_review"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="verify",
+            stage=Stage.VERIFYING_FIX.value,
+            assigned_agent="independent_fix_verifier",
+            mission="Verify PR head and candidate fixes via CI and sandbox execution.",
+            allowed_tools=["sandbox_exec", "ci_read"],
+            dependencies=["validate_findings"],
+            **common,
+        ),
+        SubTaskSpec(
+            subtask_id="reconcile_gate",
+            stage=Stage.RECONCILING.value,
+            assigned_agent="risk_and_task_planner",
+            mission="Reconcile all evidence and evaluate the deterministic merge gate.",
+            allowed_tools=["gate_evaluator", "github_check_publish"],
+            dependencies=["verify"],
+            **common,
+        ),
+    ]
+    return TaskGraph(task_id=task.task_id, nodes=specs)
+
+
 def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: str, payload: dict[str, Any]) -> None:
-    """Best-effort shadow manifest+task for one PR head. Never raises to caller
-    semantics: any failure is logged by the caller and must not change webhook
-    response/dispatch. Idempotent (NX ledger event + ensure_task)."""
+    """Production Taskmaster + TaskGraph lifecycle hook (kept under legacy name
+    ``_workflow_shadow_hook`` for backward compatibility with tests).
+
+    Never raises to caller semantics: any failure is logged by the caller and
+    must not change webhook response/dispatch. Idempotent across redeliveries.
+    """
     if not _workflow_enabled() or not head_sha:
         return
     try:  # cwd=backend layout
+        from workflow import scheduler as wf_scheduler
         from workflow.context import SHADOW_FILES_GAP, Ledger, LedgerEvent, StoreAdapter, build_manifest
-        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+        from workflow.orchestrator import SubTaskStatus, TaskGraph
+        from workflow.taskmaster import Stage, StoreTaskBackend, TaskMaster, TaskRecord
     except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
         from backend.workflow.context import SHADOW_FILES_GAP, Ledger, LedgerEvent, StoreAdapter, build_manifest  # type: ignore[no-redef]
-        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
-    changed_files = payload.get("files") if isinstance(payload, dict) else None
+        from backend.workflow.orchestrator import SubTaskStatus, TaskGraph  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import Stage, StoreTaskBackend, TaskMaster, TaskRecord  # type: ignore[no-redef]
+
+    payload_dict = payload if isinstance(payload, dict) else {}
+    _pr_payload = payload_dict.get("pull_request") if isinstance(payload_dict.get("pull_request"), dict) else None
+    if not base_sha and isinstance(_pr_payload, dict):
+        base_obj = _pr_payload.get("base")
+        if isinstance(base_obj, dict):
+            base_sha = str(base_obj.get("sha") or "").strip()
+
+    # Resolve installation_id, repo_id, and authoritative tenant_id (NEVER trust payload.get("tenant_id"))
+    inst_obj = payload_dict.get("installation")
+    installation_id = _parse_positive_int(inst_obj.get("id") if isinstance(inst_obj, dict) else None)
+    repo_obj = payload_dict.get("repository")
+    repo_id = _parse_positive_int(repo_obj.get("id") if isinstance(repo_obj, dict) else None)
+
+    tenant_id = "default"
+    if installation_id is not None:
+        resolved = tenancy.resolve_tenant_for_installation(installation_id)
+        if resolved:
+            tenant_id = resolved
+    if tenant_id == "default":
+        resolved_repo_tenant = tenancy.resolve_tenant_for_repo(repo, repo_id=repo_id)
+        if resolved_repo_tenant:
+            tenant_id = resolved_repo_tenant
+
+    changed_files = payload_dict.get("files")
     manifest = build_manifest(
         repo=repo,
         pr_number=int(pr_number),
@@ -1857,19 +2054,30 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
         coverage_gaps=[SHADOW_FILES_GAP],
     )
     ledger = Ledger(StoreAdapter(store))
-    # Never overwrite a stored manifest for this head with a possibly
-    # emptier shadow rebuild (webhook redeliveries carry less context).
+    # Never overwrite a stored manifest for the same (head, base) pair with a possibly
+    # emptier shadow rebuild; rebuild fresh when the base SHA changed.
     try:
         existing_manifest = ledger.load_manifest(repo, int(pr_number), head_sha)
     except Exception:
         existing_manifest = None
-    if existing_manifest is None:
+    same_base = (
+        existing_manifest is not None
+        and (
+            not base_sha
+            or not str(getattr(existing_manifest, "base_sha", "") or "")
+            or str(getattr(existing_manifest, "base_sha", "") or "") == base_sha
+        )
+    )
+    if existing_manifest is None or not same_base:
         ledger.persist_manifest(manifest)
     else:
         manifest = existing_manifest
-    taskmaster = TaskMaster(StoreTaskBackend(store))
+
+    backend = StoreTaskBackend(store)
+    taskmaster = TaskMaster(backend)
     pointer_raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
     existing_head = None
+    existing_base = None
     if pointer_raw:
         try:
             pointer = json.loads(pointer_raw)
@@ -1877,10 +2085,11 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             pointer = None
         if isinstance(pointer, dict):
             existing_head = str(pointer.get("head_sha") or "") or None
+            existing_base = str(pointer.get("base_sha") or "") or None
+
     # Out-of-order redelivery guard: a payload whose PR updated_at predates
     # the last processed event must never supersede the current head (a
     # genuine A->B->A force-push carries a NEWER updated_at and proceeds).
-    _pr_payload = payload.get("pull_request") if isinstance(payload, dict) else None
     _event_at = str(_pr_payload.get("updated_at") or "") if isinstance(_pr_payload, dict) else ""
     _order_key = f"wfhead-event:{repo.lower()}:{int(pr_number)}"
     if _event_at:
@@ -1890,20 +2099,27 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
                 return
         except Exception as exc:
             log.debug("workflow shadow: ordering-state read failed: %s", exc)
+
+    base_changed = False
     if existing_head and existing_head != head_sha:
-        taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha)
+        taskmaster.supersede_on_new_head(repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash)
+    elif existing_head and existing_head == head_sha and base_sha:
+        cur_for_base = taskmaster.current_task(repo, int(pr_number))
+        prev_base = existing_base or (str(cur_for_base.base_sha or "") if cur_for_base is not None else "")
+        if prev_base and prev_base != base_sha:
+            base_changed = True
+            try:
+                taskmaster.supersede_on_base_change(
+                    repo, int(pr_number), head_sha, base_sha, manifest_hash=manifest.context_hash
+                )
+            except TypeError:
+                taskmaster.supersede_on_base_change(repo, int(pr_number), head_sha, base_sha)
 
     def _stage_value(rec: Any) -> str:
         stage = getattr(rec, "stage", None)
         return str(getattr(stage, "value", stage) or "")
 
     def _current_task_for_head() -> Any:
-        """Pointer task when it already targets this head, else None.
-
-        ``ensure_task`` may replay a SUPERSEDED record (return-to-previous-SHA:
-        A->B->A), which must never be treated as the current task. A parallel
-        TaskMaster ``current_task`` (when present) is tried defensively.
-        """
         try:
             current_fn = getattr(taskmaster, "current_task", None)
             if callable(current_fn):
@@ -1945,11 +2161,18 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
     task = _current_task_for_head()
     if task is None:
         task, _created = taskmaster.ensure_task(
-            repo, int(pr_number), head_sha, manifest_hash=manifest.context_hash
+            repo,
+            int(pr_number),
+            head_sha,
+            manifest_hash=manifest.context_hash,
+            budget_mode="BALANCED",
+            tenant_id=tenant_id,
+            installation_id=installation_id,
+            repo_id=repo_id,
+            base_sha=base_sha or None,
+            budget_allocation={"mode": "BALANCED"},
         )
         if task is not None and _stage_value(task) == "SUPERSEDED":
-            # Replayed superseded record (A->B->A without a replacement):
-            # never stamp a manifest_built payload from it as current.
             resolved = _current_task_for_head()
             if resolved is not None and _stage_value(resolved) != "SUPERSEDED":
                 task = resolved
@@ -1957,7 +2180,101 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
                 return
     elif _stage_value(task) == "SUPERSEDED":
         return
-    # Shadow only: stage stays NEW (no transitions are claimed here).
+    else:
+        # Backfill authoritative tenancy / base_sha metadata on replacement tasks under task lock.
+        meta_updates: dict[str, Any] = {}
+        if tenant_id != "default" and getattr(task, "tenant_id", "default") == "default":
+            meta_updates["tenant_id"] = tenant_id
+        if installation_id is not None and getattr(task, "installation_id", None) is None:
+            meta_updates["installation_id"] = installation_id
+        if repo_id is not None and getattr(task, "repo_id", None) is None:
+            meta_updates["repo_id"] = repo_id
+        if base_sha and not getattr(task, "base_sha", None):
+            meta_updates["base_sha"] = base_sha
+        if base_changed and getattr(task, "manifest_hash", None) != manifest.context_hash:
+            meta_updates["manifest_hash"] = manifest.context_hash
+        if not getattr(task, "budget_mode", None):
+            meta_updates["budget_mode"] = "BALANCED"
+        if not getattr(task, "budget_allocation", None):
+            meta_updates["budget_allocation"] = {"mode": meta_updates.get("budget_mode") or getattr(task, "budget_mode", None) or "BALANCED"}
+        if meta_updates:
+            try:
+                if hasattr(taskmaster, "update_metadata"):
+                    updated_task = taskmaster.update_metadata(task.task_id, **meta_updates)
+                    if updated_task is not None:
+                        task = updated_task
+                else:
+                    with backend.lock(f"wflock:{task.task_id}"):
+                        latest = taskmaster.get_task(task.task_id) or task
+                        for k, v in meta_updates.items():
+                            setattr(latest, k, v)
+                        latest.version += 1
+                        taskmaster._save(latest)
+                        task = latest
+            except Exception as exc:
+                log.debug("workflow: metadata backfill failed: %s", exc)
+
+    # Persist initial TaskGraph (wfgraph:{task_id}) if not already created.
+    try:
+        with backend.lock(f"wfgraph-lock:{task.task_id}"):
+            if TaskGraph.load(backend, task.task_id) is None:
+                _build_initial_task_graph(task, base_sha=base_sha or getattr(task, "base_sha", None)).save(backend)
+    except Exception as exc:
+        log.debug("workflow: task graph init failed for %s (%s)", task.task_id, type(exc).__name__)
+
+    # Live Taskmaster progression: NEW -> SNAPSHOTTING -> COLLECTING_EXTERNAL_REVIEWS / BUILDING_CONTEXT
+    # unless HELIOS_WORKFLOW_SHADOW_ONLY=1 keeps tasks parked at NEW.
+    if not _workflow_shadow_only() and _stage_value(task) == "NEW":
+        try:
+            snap_res = taskmaster.transition(
+                task.task_id,
+                Stage.SNAPSHOTTING,
+                expected_version=int(task.version),
+                reason="webhook_snapshot_started",
+            )
+            if isinstance(snap_res, TaskRecord):
+                task = snap_res
+                next_stage = (
+                    Stage.COLLECTING_EXTERNAL_REVIEWS
+                    if wf_scheduler.enabled()
+                    else Stage.BUILDING_CONTEXT
+                )
+                next_res = taskmaster.transition(
+                    task.task_id,
+                    next_stage,
+                    expected_version=int(task.version),
+                    reason="workflow_live_progression",
+                )
+                if isinstance(next_res, TaskRecord):
+                    task = next_res
+                with backend.lock(f"wfgraph-lock:{task.task_id}"):
+                    latest_task = taskmaster.get_task(task.task_id)
+                    if (
+                        latest_task is not None
+                        and not latest_task.cancelled
+                        and _stage_value(latest_task) != "SUPERSEDED"
+                    ):
+                        graph = TaskGraph.load(backend, task.task_id)
+                        if graph is not None:
+                            now_ts = _now_iso()
+                            snap_node = graph.get("snapshot")
+                            if snap_node is not None and snap_node.status is not SubTaskStatus.CANCELLED:
+                                snap_node.status = SubTaskStatus.COMPLETED
+                                snap_node.started_at = snap_node.started_at or now_ts
+                                snap_node.completed_at = now_ts
+                            active_id = (
+                                "collect_external_reviews"
+                                if next_stage is Stage.COLLECTING_EXTERNAL_REVIEWS
+                                else "build_context"
+                            )
+                            active_node = graph.get(active_id)
+                            if active_node is not None and active_node.status is SubTaskStatus.PLANNED:
+                                active_node.status = SubTaskStatus.RUNNING
+                                active_node.started_at = now_ts
+                            graph.save(backend)
+        except Exception as exc:
+            log.debug("workflow: stage progression skipped for %s (%s)", task.task_id, type(exc).__name__)
+
     ledger.append_event(
         repo,
         int(pr_number),
@@ -1967,9 +2284,11 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             kind="manifest_built",
             idempotency_key=f"manifest:{head_sha}",
             payload={
-                "stage": "NEW",
+                "stage": _stage_value(task) or "NEW",
                 "manifest_hash": manifest.context_hash,
                 "generation": int(getattr(task, "generation", 1) or 1),
+                "tenant_id": str(getattr(task, "tenant_id", tenant_id) or "default"),
+                "base_sha": base_sha or getattr(task, "base_sha", None) or "",
                 "summary": "workflow shadow manifest built",
             },
         ),
@@ -1981,15 +2300,276 @@ def _workflow_shadow_hook(repo: str, pr_number: int, head_sha: str, base_sha: st
             log.debug("workflow shadow: ordering-state write failed: %s", exc)
     # Queue external-review collection for this head (driven by _reap_loop).
     try:
-        try:
-            from workflow import scheduler as wf_scheduler
-        except ImportError:  # pragma: no cover - repo-root import layout
-            from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
         wf_scheduler.mark_pending(
             repo, int(pr_number), head_sha, risk=str(getattr(manifest, "risk_band", "") or "normal")
         )
     except Exception as exc:
         log.debug("workflow shadow: collector scheduling failed: %s", exc)
+    # Submit workflow tick to Pi Durable when durable mode is enabled (skip in shadow-only mode).
+    if durable.enabled() and not _workflow_shadow_only():
+        try:
+            durable.stage_workflow(
+                task.task_id,
+                {
+                    "repo": repo,
+                    "pr_number": int(pr_number),
+                    "head_sha": head_sha,
+                    "base_sha": base_sha or getattr(task, "base_sha", None) or "",
+                    "tenant_id": str(getattr(task, "tenant_id", tenant_id) or "default"),
+                },
+            )
+            durable.submit_workflow(task.task_id)
+        except Exception as exc:
+            log.warning("workflow: durable submit failed for %s (%s)", task.task_id, type(exc).__name__)
+
+
+def _resolve_pr_head_from_store(repo: str, pr_number: int) -> str:
+    """Resolve current PR head SHA from wfhead pointer or stored readiness report."""
+    try:
+        raw = store.rget(f"wfhead:{repo.lower()}:{int(pr_number)}")
+        if raw:
+            ptr = json.loads(raw)
+            if isinstance(ptr, dict) and ptr.get("head_sha"):
+                return str(ptr["head_sha"]).strip()
+    except Exception:
+        pass
+    try:
+        rep = merge_mod.get_stored_readiness(repo, int(pr_number))
+        if isinstance(rep, dict) and rep.get("head_sha"):
+            return str(rep["head_sha"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _own_bot_logins() -> set[str]:
+    own: set[str] = {"pr-agent[bot]", "pr-agent"}
+    for raw in (
+        os.getenv("GITHUB_APP_SLUG") or "",
+        github_app.app_slug() or "",
+        github_app.hosted_slug() if hasattr(github_app, "hosted_slug") else "",
+    ):
+        slug = str(raw).strip().lower()
+        if slug:
+            own.add(slug)
+            own.add(f"{slug}[bot]")
+    return own
+
+
+def _ingest_workflow_webhook_event(event: str, payload: dict[str, Any], res: dict[str, Any]) -> None:
+    """Best-effort ingestion of external review, comment, and CI webhook events
+    into Scheduler, Taskmaster, Ledger, and CI failure diagnosis."""
+    if not _workflow_enabled() or not isinstance(payload, dict):
+        return
+    if res.get("duplicate"):
+        return
+    repo_obj = payload.get("repository")
+    repo_ev = str(repo_obj.get("full_name") or "").strip() if isinstance(repo_obj, dict) else ""
+    if not repo_ev or not dm.valid_repo(repo_ev):
+        return
+
+    try:  # cwd=backend layout
+        from workflow import ci_repair as wf_ci_repair
+        from workflow import scheduler as wf_scheduler
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow import ci_repair as wf_ci_repair  # type: ignore[no-redef]
+        from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+
+    action = str(payload.get("action") or "").strip().lower()
+    taskmaster = TaskMaster(StoreTaskBackend(store))
+    ledger = Ledger(StoreAdapter(store))
+
+    if event in ("pull_request_review", "pull_request_review_comment", "issue_comment"):
+        pr_num = 0
+        head_sha = ""
+        signal_row: dict[str, Any] = {}
+        author_login = ""
+
+        if event == "pull_request_review":
+            pr_obj = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            review_obj = payload.get("review") if isinstance(payload.get("review"), dict) else {}
+            pr_num = _parse_positive_int(pr_obj.get("number")) or 0
+            head_sha = str(
+                review_obj.get("commit_id")
+                or (pr_obj.get("head") or {}).get("sha")
+                or ""
+            ).strip()
+            user_obj = review_obj.get("user") if isinstance(review_obj.get("user"), dict) else {}
+            author_login = str(user_obj.get("login") or "").strip().lower()
+            signal_row = {**review_obj, "source_type": "pull_request_review", "action": action or "submitted"}
+        elif event == "pull_request_review_comment":
+            pr_obj = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            comment_obj = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
+            pr_num = _parse_positive_int(pr_obj.get("number")) or 0
+            head_sha = str(
+                comment_obj.get("commit_id")
+                or comment_obj.get("original_commit_id")
+                or (pr_obj.get("head") or {}).get("sha")
+                or ""
+            ).strip()
+            user_obj = comment_obj.get("user") if isinstance(comment_obj.get("user"), dict) else {}
+            author_login = str(user_obj.get("login") or "").strip().lower()
+            signal_row = {**comment_obj, "source_type": "pull_request_review_comment", "action": action or "created"}
+        else:  # issue_comment (PRs only)
+            issue_obj = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+            if not issue_obj.get("pull_request"):
+                return
+            comment_obj = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
+            pr_num = _parse_positive_int(issue_obj.get("number")) or 0
+            user_obj = comment_obj.get("user") if isinstance(comment_obj.get("user"), dict) else {}
+            author_login = str(user_obj.get("login") or "").strip().lower()
+            signal_row = {**comment_obj, "source_type": "issue_comment", "action": action or "created"}
+
+        if not pr_num:
+            return
+        if author_login and author_login in _own_bot_logins():
+            return
+        if not head_sha:
+            head_sha = _resolve_pr_head_from_store(repo_ev, pr_num)
+        if not head_sha:
+            return
+        signal_row.setdefault("commit_id", head_sha)
+        wf_scheduler.ingest_webhook_event(
+            repo_ev,
+            pr_num,
+            head_sha,
+            action or "created",
+            signal_row,
+            taskmaster=taskmaster,
+            ledger=ledger,
+        )
+        return
+
+    if event in ("check_run", "check_suite", "status"):
+        head_sha = ""
+        job_name = ""
+        job_id = ""
+        status_str = ""
+        conclusion = ""
+        logs_excerpt = ""
+        failed = False
+        pr_nums: set[int] = {int(p) for p in (res.get("prs") or []) if _parse_positive_int(p)}
+
+        if event == "check_run":
+            cr = payload.get("check_run") if isinstance(payload.get("check_run"), dict) else {}
+            if merge_mod.is_own_check_run(cr):
+                return
+            head_sha = str(cr.get("head_sha") or "").strip()
+            job_name = str(cr.get("name") or "check_run").strip()
+            job_id = str(cr.get("id") or "")
+            status_str = str(cr.get("status") or "").strip().lower()
+            conclusion = str(cr.get("conclusion") or "").strip().lower()
+            output = cr.get("output") if isinstance(cr.get("output"), dict) else {}
+            logs_excerpt = "\n".join(
+                str(x) for x in (output.get("title"), output.get("summary"), output.get("text")) if x
+            )
+            failed = status_str == "completed" and conclusion in ("failure", "timed_out", "action_required")
+            for p in cr.get("pull_requests") or []:
+                if isinstance(p, dict) and _parse_positive_int(p.get("number")):
+                    pr_nums.add(int(p["number"]))
+        elif event == "check_suite":
+            cs = payload.get("check_suite") if isinstance(payload.get("check_suite"), dict) else {}
+            head_sha = str(cs.get("head_sha") or "").strip()
+            app_obj = cs.get("app") if isinstance(cs.get("app"), dict) else {}
+            job_name = str(app_obj.get("name") or app_obj.get("slug") or "check_suite").strip()
+            job_id = str(cs.get("id") or "")
+            status_str = str(cs.get("status") or "").strip().lower()
+            conclusion = str(cs.get("conclusion") or "").strip().lower()
+            logs_excerpt = f"check_suite {job_name} concluded with {conclusion or status_str}"
+            failed = status_str == "completed" and conclusion in ("failure", "timed_out", "action_required")
+            for p in cs.get("pull_requests") or []:
+                if isinstance(p, dict) and _parse_positive_int(p.get("number")):
+                    pr_nums.add(int(p["number"]))
+        else:  # status
+            if merge_mod.is_own_status(payload):
+                return
+            head_sha = str(payload.get("sha") or "").strip()
+            job_name = str(payload.get("context") or "commit_status").strip()
+            job_id = str(payload.get("id") or "")
+            conclusion = str(payload.get("state") or "").strip().lower()
+            status_str = "completed" if conclusion != "pending" else "in_progress"
+            logs_excerpt = str(payload.get("description") or "").strip()
+            failed = conclusion in ("failure", "error")
+
+        if not head_sha:
+            return
+        for p in events.prs_for_head(repo_ev, head_sha):
+            pr_nums.add(int(p))
+        if not pr_nums:
+            # Also match any wfhead pointer for this repo pointing at head_sha
+            try:
+                for key in store.rkeys(f"wfhead:{repo_ev.lower()}:*"):
+                    raw_ptr = store.rget(key)
+                    if not raw_ptr:
+                        continue
+                    ptr = json.loads(raw_ptr)
+                    if isinstance(ptr, dict) and str(ptr.get("head_sha") or "").lower() == head_sha.lower():
+                        pr_part = str(key).rsplit(":", 1)[-1]
+                        if _parse_positive_int(pr_part):
+                            pr_nums.add(int(pr_part))
+            except Exception:
+                pass
+
+        for pr_num in sorted(pr_nums):
+            idem = f"ci:{event}:{job_id or job_name}:{conclusion or status_str}:{head_sha.lower()}"
+            ledger.append_event(
+                repo_ev,
+                pr_num,
+                head_sha,
+                LedgerEvent(
+                    event_id=idem,
+                    kind="ci_check_observed",
+                    idempotency_key=idem,
+                    payload={
+                        "event": event,
+                        "job_name": job_name,
+                        "job_id": job_id or None,
+                        "status": status_str,
+                        "conclusion": conclusion,
+                        "failed": failed,
+                        "summary": f"CI {job_name}: {conclusion or status_str}",
+                    },
+                ),
+            )
+            if not failed:
+                continue
+            cur_head = _resolve_pr_head_from_store(repo_ev, pr_num)
+            if cur_head and cur_head.lower() != head_sha.lower():
+                continue
+            changed_files: list[str] = []
+            try:
+                man = ledger.load_manifest(repo_ev, pr_num, head_sha)
+                if man is not None:
+                    changed_files = [str(f) for f in (getattr(man, "changed_files", None) or [])]
+            except Exception:
+                changed_files = []
+            ci_ctx = wf_ci_repair.CIFailureContext(
+                job_name=job_name or event,
+                job_id=job_id or None,
+                head_sha=head_sha,
+                logs_excerpt=logs_excerpt,
+            )
+            diag = wf_ci_repair.classify_ci_failure(ci_ctx, changed_files=changed_files)
+            ci_key = f"wfci:{repo_ev.lower()}:{pr_num}:{head_sha.lower()}"
+            store.rset_json(
+                ci_key,
+                {
+                    "repo": repo_ev,
+                    "pr_number": pr_num,
+                    "head_sha": head_sha,
+                    "job_name": job_name,
+                    "job_id": job_id or None,
+                    "conclusion": conclusion,
+                    "status": "diagnosed",
+                    "observed_at": _now_iso(),
+                    "diagnosis": diag.model_dump(mode="json"),
+                },
+                ex=14 * 24 * 3600,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2018,10 +2598,42 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
 
     if event == "ping":
         return JSONResponse({"pong": True}, status_code=202)
+
+    # Authoritative installation -> tenant check (fail closed on suspended/deleted
+    # installations or revoked tenants; NEVER trust any tenant_id field in body).
+    # Allow installation lifecycle events through so unsuspend/delete sync runs.
+    if event not in ("installation", "installation_repositories"):
+        _inst_obj = payload.get("installation")
+        _inst_id = _parse_positive_int(_inst_obj.get("id") if isinstance(_inst_obj, dict) else None)
+        if _inst_id is not None:
+            _inst_rec = await asyncio.to_thread(tenancy.get_installation, _inst_id)
+            if _inst_rec is not None:
+                _resolved_tenant = await asyncio.to_thread(tenancy.resolve_tenant_for_installation, _inst_id)
+                _revoked = await asyncio.to_thread(tenancy.is_tenant_revoked, _inst_rec.tenant_id)
+                if _resolved_tenant is None or _inst_rec.status != "active" or _revoked:
+                    return JSONResponse(
+                        {"status": "ignored", "reason": "installation_suspended_or_revoked"},
+                        status_code=202,
+                    )
+
     if event and event != "pull_request":
         # Reviews, threads, comments, CI results, pushes, App installs: recorded
         # by the event router (activity log, readiness marker, installations).
         res = await events.route(event, payload, delivery, auth_source=sig_source)
+        # Guarded Helios workflow ingestion (external review findings, late-finding
+        # reopen, CI outcome ledger & failure diagnosis). Never alters webhook response.
+        if event in (
+            "pull_request_review",
+            "pull_request_review_comment",
+            "issue_comment",
+            "check_run",
+            "check_suite",
+            "status",
+        ):
+            try:
+                await asyncio.to_thread(_ingest_workflow_webhook_event, event, payload, res)
+            except Exception as exc:
+                log.debug("webhook: workflow event ingest failed (%s/%s)", event, type(exc).__name__)
         if event == "issue_comment":
             comment_obj = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
             comment_body = str(comment_obj.get("body") or "")
@@ -2176,12 +2788,38 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     except Exception as exc:
         log.warning("webhook: workflow shadow hook failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
+    # Resolve authoritative webhook tenant for repo + installation so restricted
+    # tenant agents NEVER run on another tenant's or unbound webhook.
+    _wh_inst_obj = payload.get("installation")
+    _wh_inst_id = _parse_positive_int(_wh_inst_obj.get("id") if isinstance(_wh_inst_obj, dict) else None)
+    _wh_repo_id = _parse_positive_int(repository.get("id") if isinstance(repository, dict) else None)
+    _wh_tenant = await asyncio.to_thread(
+        tenancy.resolve_tenant_for_repo, repo, repo_id=_wh_repo_id, installation_id=_wh_inst_id
+    )
+    if _wh_tenant is None and _wh_inst_id is not None:
+        _wh_tenant = await asyncio.to_thread(tenancy.resolve_tenant_for_installation, _wh_inst_id)
+
     # Load agent configs first: don't consume the debounce window for events
-    # that match no agent (and scope it to the action/label).
+    # that match no agent (and scope it to the action/label + authoritative tenant).
     agent_keys = await store.arkeys(_AGENT_KEY_PATTERN)
     agent_configs = await store.arget_json_many(agent_keys)
     agents = [cfg for cfg in agent_configs if isinstance(cfg, dict)]
-    matched = [a for a in agents if _agent_matches(a, repo, action, label)]
+    matched = []
+    for a in agents:
+        if not _agent_matches(a, repo, action, label):
+            continue
+        a_tid = tenancy.agent_tenant(a)
+        if _wh_tenant is not None:
+            # Known authoritative tenant for this repo/installation: only match that tenant's agents
+            # (or legacy default agents when the installation belongs to default).
+            if a_tid != _wh_tenant:
+                continue
+        else:
+            # Unbound/legacy webhook: never match restricted non-default tenant agents
+            # unless the repo has no conflicting installation record and legacy mode is active.
+            if a_tid != tenancy.DEFAULT_TENANT and _wh_inst_id is not None:
+                continue
+        matched.append(a)
     log.info("webhook %s #%d action=%s: %d agents, %d matched", repo, pr_number, action, len(agents), len(matched))
     if not matched:
         return JSONResponse({"accepted": True, "runs": [], "matched": 0}, status_code=202)
@@ -2365,6 +3003,12 @@ def _validate_restricted_targets(ctx: tenancy.TenantContext, targets: Any) -> No
         raise HTTPException(
             status_code=422,
             detail="restricted tenants must list explicit repositories (no empty list or '*')",
+        )
+    disallowed = [t for t in cleaned if not tenancy.tenant_can_claim_repo(ctx, t)]
+    if disallowed:
+        raise HTTPException(
+            status_code=403,
+            detail="repositories belong to another tenant or revoked installation: " + ", ".join(disallowed),
         )
     if github_app.auth_mode() == "app":
         missing = [t for t in cleaned if not github_app.cached_installation(t)]
@@ -3050,9 +3694,12 @@ def put_cloud_settings(body: SettingsBody, request: Request) -> dict[str, Any]:
     """Save provider, model, API keys and GitHub App credentials to the cloud backend.
 
     Stored in the shared store (secrets encrypted) and applied immediately: no
-    redeploy or restart is needed.
+    redeploy or restart is needed. Platform-operator only in multi-tenant mode.
     """
     _require_auth(request)
+    ctx = _require_admin(request)
+    if _tenant_restricted(ctx):
+        raise HTTPException(status_code=403, detail="platform operator privileges required for global settings")
     # An encryption key alone must not open anonymous writes: with no API token the
     # route is open, so only non-secret settings may be changed.
     if not _get_api_token() and any(k in runtime_settings.SECRET_KEYS for k in body.values):
@@ -3074,21 +3721,42 @@ async def github_app_health(request: Request) -> dict[str, Any]:
     """Live check of the GitHub App: credentials, permissions, events, webhook URL, installations."""
     _require_auth(request)
     await asyncio.to_thread(runtime_settings.refresh)
-    return await github_app.health()
+    res = await github_app.health()
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx) and isinstance(res, dict):
+        insts = await asyncio.to_thread(tenancy.list_tenant_installations, ctx.tenant_id)
+        allowed_ids = {rec.installation_id for rec in insts if rec.status == "active"}
+        filtered = [
+            item for item in (res.get("installations") or [])
+            if isinstance(item, dict) and _parse_positive_int(item.get("id")) in allowed_ids
+        ]
+        res = dict(res)
+        res["installations"] = filtered
+        res["installation_count"] = len(filtered)
+        res.pop("webhook_url", None)
+    return res
 
 
 @app.get("/github-app/repositories")
 async def github_app_repositories(request: Request) -> dict[str, Any]:
-    """Repositories the GitHub App can access (all installations) plus the URL to add more."""
+    """Repositories the GitHub App can access (tenant-scoped for restricted tenants) plus the URL to add more."""
     _require_auth(request)
     await asyncio.to_thread(runtime_settings.refresh)
+    ctx = _tenant_ctx(request)
+    if _tenant_restricted(ctx):
+        insts = await asyncio.to_thread(tenancy.list_tenant_installations, ctx.tenant_id)
+        allowed_ids = {rec.installation_id for rec in insts if rec.status == "active"}
+        return await github_app.list_repositories_for_installations(allowed_ids)
     return await github_app.list_repositories()
 
 
 @app.post("/github-app/webhook")
 async def github_app_fix_webhook(body: WebhookFixBody, request: Request) -> dict[str, Any]:
-    """Point the App's webhook at this backend (repairs an App created before a public URL existed)."""
+    """Point the App's webhook at this backend (platform-operator only in multi-tenant mode)."""
     _require_auth(request)
+    ctx = _require_admin(request)
+    if _tenant_restricted(ctx):
+        raise HTTPException(status_code=403, detail="platform operator privileges required to modify app webhook")
     await asyncio.to_thread(runtime_settings.refresh)
     if not github_app.app_configured():
         raise HTTPException(status_code=409, detail="GitHub App credentials are not set on the backend")
@@ -3133,12 +3801,13 @@ async def github_app_auto_configure(
             "problems": health.get("problems") or ["GitHub App credentials are not set on the backend"],
         }
 
+    _ctx = _tenant_ctx(request)
     problems: list[str] = []
     webhook_fixed = False
     webhook_url = str(health.get("webhook_url") or "")
     target_base = (body.base_url or "").strip()
     is_placeholder = (not webhook_url) or ("example.com" in webhook_url) or (not webhook_url.startswith("https://"))
-    if target_base and (
+    if not _tenant_restricted(_ctx) and target_base and (
         is_placeholder or (body.force_webhook and webhook_url != f"{target_base.rstrip('/')}/webhooks/github")
     ):
         try:
@@ -3148,7 +3817,12 @@ async def github_app_auto_configure(
         except (ValueError, github_app.GitHubAppError) as exc:
             problems.append(str(exc))
 
-    repos_info = await github_app.list_repositories()
+    if _tenant_restricted(_ctx):
+        insts = await asyncio.to_thread(tenancy.list_tenant_installations, _ctx.tenant_id)
+        allowed_ids = {rec.installation_id for rec in insts if rec.status == "active"}
+        repos_info = await github_app.list_repositories_for_installations(allowed_ids)
+    else:
+        repos_info = await github_app.list_repositories()
     installed = [r for r in (repos_info.get("repositories") or []) if isinstance(r, dict)]
     problems.extend(repos_info.get("problems") or [])
 
@@ -3159,7 +3833,6 @@ async def github_app_auto_configure(
             for r in installed
             if not r.get("archived") and r.get("full_name")
         ]
-        _ctx = _tenant_ctx(request)
         sync_out = await asyncio.to_thread(
             events.sync_installed_repos_to_agents,
             non_archived,
@@ -3225,10 +3898,17 @@ async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
 
 @app.post("/events/ticket")
 def events_ticket(request: Request) -> dict[str, Any]:
-    """Mint a 60s single-use ticket in Redis for EventSource (multi-worker safe)."""
+    """Mint a 60s single-use ticket in Redis for EventSource (multi-worker safe, tenant-bound)."""
     _require_auth(request)
+    ctx = _tenant_ctx(request)
     ticket = uuid.uuid4().hex + uuid.uuid4().hex
-    store.rset(_stream_ticket_key(ticket), "1", ex=_STREAM_TICKET_TTL_S)
+    payload = json.dumps({
+        "tenant_id": ctx.tenant_id,
+        "role": ctx.role,
+        "user_id": ctx.user_id,
+        "legacy": ctx.legacy,
+    })
+    store.rset(_stream_ticket_key(ticket), payload, ex=_STREAM_TICKET_TTL_S)
     return {"ticket": ticket, "expires_in": _STREAM_TICKET_TTL_S}
 
 
@@ -3246,19 +3926,30 @@ async def events_stream(
 
     Auth: if BACKEND_API_TOKEN is set, requires `Authorization: Bearer <token>`
     or a single-use `?ticket=<ticket>` from POST /events/ticket (EventSource
-    cannot set headers).
+    cannot set headers). Strictly tenant-filtered for restricted tenants.
     """
-    if not _auth_ok(request, allow_query_token=True):
+    ok, ticket_ctx = _auth_ok_with_stream_ctx(request, allow_query_token=True)
+    if not ok:
         raise HTTPException(status_code=401, detail="invalid or missing API token")
+    stream_ctx = ticket_ctx if ticket_ctx is not None else _tenant_ctx(request)
+
+    async def _visible_recs(records: list[Any]) -> list[dict[str, Any]]:
+        if not _tenant_restricted(stream_ctx):
+            return [rec for rec in records if isinstance(rec, dict)]
+        vis_agents = await asyncio.to_thread(_visible_agents_sync, stream_ctx)
+        return [
+            rec for rec in records
+            if isinstance(rec, dict) and _run_visible(stream_ctx, rec, vis_agents)
+        ]
 
     async def gen():  # type: ignore[no-untyped-def]
         snapshots: dict[str, str] = {}
-        # 1. Seed snapshots with every run so the first poll only emits real
+        # 1. Seed snapshots with visible runs so the first poll only emits real
         # changes, then replay just the most recent `limit` records.
         try:
             keys = await store.arkeys("run:*")
             records = await store.arget_json_many(keys)
-            recs = [rec for rec in records if isinstance(rec, dict)]
+            recs = await _visible_recs(records)
             recs.sort(key=lambda r: str(r.get("created_at", "")))
             for rec in recs:
                 rid = str(rec.get("run_id", ""))
@@ -3269,15 +3960,22 @@ async def events_stream(
                 yield f"data: {blob}\n\n"
         except Exception as exc:
             log.warning("sse replay failed: %s", exc)
-        # 2. Live updates: push new runs AND status/log changes to known runs.
+        # 2. Live updates: push new runs AND status/log changes to visible runs.
         while True:
             try:
                 keys = await store.arkeys("run:*")
                 records = await store.arget_json_many(keys)
+                vis_agents = (
+                    await asyncio.to_thread(_visible_agents_sync, stream_ctx)
+                    if _tenant_restricted(stream_ctx)
+                    else None
+                )
                 changed: list[dict[str, Any]] = []
                 live_ids: set[str] = set()
                 for k, rec in zip(keys, records):
                     if not isinstance(rec, dict):
+                        continue
+                    if vis_agents is not None and not _run_visible(stream_ctx, rec, vis_agents):
                         continue
                     rid = str(rec.get("run_id", "") or k.split("run:", 1)[-1])
                     live_ids.add(rid)
@@ -3390,6 +4088,147 @@ async def durable_give_up(run_id: str, request: Request, body: dict[str, Any] = 
     # Conditional: a run that completed in the meantime keeps its result.
     await asyncio.to_thread(_fail_run, run_id, f"durable delivery abandoned: {reason}", only_if_active=True)
     await asyncio.to_thread(durable.discard_job, run_id)
+    return {"ok": True}
+
+
+def _require_durable_workflow(request: Request, task_id: str) -> None:
+    if not durable.enabled():
+        raise HTTPException(status_code=503, detail="durable worker is not configured")
+    if not durable.verify_token(request.headers.get("Authorization")):
+        raise HTTPException(status_code=401, detail="invalid or missing durable token")
+    if not task_id or ".." in task_id or not re.fullmatch(r"[A-Za-z0-9_.:/#-]{1,256}", task_id):
+        raise HTTPException(status_code=400, detail="invalid workflow task id")
+
+
+def _durable_workflow_tick_sync(task_id: str) -> str:
+    try:  # cwd=backend layout
+        from workflow import scheduler as wf_scheduler
+        from workflow.orchestrator import SubTaskStatus, TaskGraph
+        from workflow.taskmaster import Stage, StoreTaskBackend, TaskMaster, TaskRecord
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        from backend.workflow.orchestrator import SubTaskStatus, TaskGraph  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import Stage, StoreTaskBackend, TaskMaster, TaskRecord  # type: ignore[no-redef]
+
+    backend = StoreTaskBackend(store)
+    tm = TaskMaster(backend)
+    rec = tm.get_task(task_id)
+    if rec is None:
+        return "missing"
+    if rec.cancelled:
+        return "cancelled"
+    if rec.stage is Stage.SUPERSEDED:
+        return "superseded"
+    if rec.stage is Stage.MERGE_READY:
+        return "done"
+
+    # Reconcile orphan lease if expired before deciding whether the task is actively running.
+    if rec.lease_token is not None:
+        tm.reconcile_orphans()
+        reloaded = tm.get_task(task_id)
+        if reloaded is None:
+            return "missing"
+        rec = reloaded
+        if rec.cancelled:
+            return "cancelled"
+        if rec.stage is Stage.SUPERSEDED:
+            return "superseded"
+        if rec.stage is Stage.MERGE_READY:
+            return "done"
+        if rec.lease_token is not None:
+            return "running"
+
+    # Respect shadow-only mode: never advance parked tasks from durable ticks.
+    if _workflow_shadow_only() and rec.stage is Stage.NEW:
+        return "waiting"
+
+    # Advance safe deterministic transitions on tick.
+    if rec.stage is Stage.NEW:
+        snap = tm.transition(
+            rec.task_id, Stage.SNAPSHOTTING, expected_version=int(rec.version), reason="durable_tick_snapshot"
+        )
+        if isinstance(snap, TaskRecord):
+            rec = snap
+            target = (
+                Stage.COLLECTING_EXTERNAL_REVIEWS if wf_scheduler.enabled() else Stage.BUILDING_CONTEXT
+            )
+            nxt = tm.transition(
+                rec.task_id, target, expected_version=int(rec.version), reason="durable_tick_advance"
+            )
+            if isinstance(nxt, TaskRecord):
+                rec = nxt
+        return "running"
+
+    if rec.stage is Stage.SNAPSHOTTING:
+        target = Stage.COLLECTING_EXTERNAL_REVIEWS if wf_scheduler.enabled() else Stage.BUILDING_CONTEXT
+        nxt = tm.transition(
+            rec.task_id, target, expected_version=int(rec.version), reason="durable_tick_resume_snapshot"
+        )
+        if isinstance(nxt, TaskRecord):
+            rec = nxt
+        return "running"
+
+    if rec.stage is Stage.COLLECTING_EXTERNAL_REVIEWS:
+        coll = wf_scheduler.load_result(rec.repo, rec.pr_number, rec.head_sha)
+        if isinstance(coll, dict) and coll.get("complete"):
+            nxt = tm.transition(
+                rec.task_id,
+                Stage.BUILDING_CONTEXT,
+                expected_version=int(rec.version),
+                reason="external_collection_complete",
+            )
+            if isinstance(nxt, TaskRecord):
+                rec = nxt
+                with backend.lock(f"wfgraph-lock:{rec.task_id}"):
+                    latest = tm.get_task(rec.task_id)
+                    if latest is not None and not latest.cancelled and latest.stage is not Stage.SUPERSEDED:
+                        graph = TaskGraph.load(backend, rec.task_id)
+                        if graph is not None:
+                            now_ts = _now_iso()
+                            col_node = graph.get("collect_external_reviews")
+                            if col_node is not None and col_node.status is not SubTaskStatus.CANCELLED:
+                                col_node.status = SubTaskStatus.COMPLETED
+                                col_node.completed_at = now_ts
+                            ctx_node = graph.get("build_context")
+                            if ctx_node is not None and ctx_node.status is SubTaskStatus.PLANNED:
+                                ctx_node.status = SubTaskStatus.RUNNING
+                                ctx_node.started_at = now_ts
+                            graph.save(backend)
+                return "running"
+        return "waiting"
+
+    if rec.stage in (Stage.AWAITING_CI, Stage.HUMAN_REQUIRED, Stage.BLOCKED, Stage.REPAIR_REQUIRED):
+        return "waiting"
+
+    # Active non-terminal stage (e.g. BUILDING_CONTEXT or later) with no live lease yet:
+    # keep polling in waiting state so orphan reconciliation and downstream progress are tracked
+    # until a terminal state or durable deadline.
+    return "waiting"
+
+
+@app.post("/internal/durable/workflows/{task_id:path}/tick")
+async def durable_workflow_tick(task_id: str, request: Request) -> dict[str, str]:
+    _require_durable_workflow(request, task_id)
+    state = await asyncio.to_thread(_durable_workflow_tick_sync, task_id)
+    return {"state": state}
+
+
+@app.post("/internal/durable/workflows/{task_id:path}/give-up")
+async def durable_workflow_give_up(
+    task_id: str,
+    request: Request,
+    body: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, bool]:
+    _require_durable_workflow(request, task_id)
+    reason = str(body.get("reason") or "durable worker gave up")[:200]
+    await asyncio.to_thread(
+        durable.record_durable_dlq,
+        "workflow",
+        task_id,
+        reason,
+        payload=body if isinstance(body, dict) else None,
+    )
+    await asyncio.to_thread(durable.discard_workflow, task_id, raise_on_error=True)
     return {"ok": True}
 
 
@@ -3809,7 +4648,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                     manifest_gaps += [str(x) for x in (raw_coverage.get("omitted") or [])]
                 else:
                     coverage_complete = not manifest_gaps
-            coverage_gaps = manifest_gaps
+            coverage_gaps = list(dict.fromkeys(manifest_gaps))
     except Exception as exc:
         storage_read_failed = True
         log.warning("workflow: ledger/manifest read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
@@ -3896,23 +4735,28 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
     except Exception as exc:
         log.warning("workflow: external provider scan failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
+    # --- persisted sandbox verification & provider health ---
+    latest_sandbox: dict[str, Any] | None = None
+    provider_health_summary: dict[str, Any] | None = None
+    sandbox_passed_on_head = False
+    try:
+        if head_sha:
+            raw_sb = store.rget_json(f"wfsandbox:{repo.lower()}:{pr_num}:{head_sha.lower()}")
+            if isinstance(raw_sb, dict):
+                latest_sandbox = raw_sb
+        try:
+            from sandboxes.execution import execution_gate_satisfied, provider_health_check
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.sandboxes.execution import execution_gate_satisfied, provider_health_check  # type: ignore[no-redef]
+        provider_health_summary = provider_health_check()
+        if isinstance(latest_sandbox, dict) and head_sha:
+            candidate_res = latest_sandbox.get("result") if isinstance(latest_sandbox.get("result"), dict) else latest_sandbox
+            sandbox_passed_on_head = bool(execution_gate_satisfied(candidate_res, expected_sha=head_sha))
+    except Exception as exc:
+        log.debug("workflow: sandbox verification read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
     # --- gate (only when a stored readiness report exists) ---
-    # Honest mapping from ReadinessReport (repo/pr_number/head_sha/score/band/
-    # items/policy_version/computed_at; items are {kind: blocker|should_fix|
-    # nice_to_have, code, text, url, done} -- there is no incomplete/signals
-    # field on the model, and no safety fields): open blocker items become
-    # open_blockers (severity "blocker"); incomplete flags are taken from the
-    # stored dict only if actually exposed, else always a single
-    # "readiness_signals_unknown" (a verified head does not prove the
-    # persisted report exposed its incomplete signals); safety is derived
-    # from item codes /
-    # explicit flags only, else False. collection_complete is False until an
-    # external provider is observed (honest shadow semantics: the gate is
-    # advisory, so this shows WAITING_FOR_REVIEW rather than MERGE_READY).
-    # manifest_complete mirrors manifest coverage (absent manifest = False).
     gate_out: dict[str, Any] | None = None
-    # Gate only for the chosen (task/pointer) head: a stale report for an
-    # older head must not produce a current-head gate verdict.
     _stored_collection: dict[str, Any] | None = None
     if head_sha:
         try:
@@ -3929,14 +4773,44 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 from workflow.gate import evaluate_gate
             except ImportError:  # pragma: no cover - repo-root import layout
                 from backend.workflow.gate import evaluate_gate  # type: ignore[no-redef]
+            sig_dict = report.get("signals") if isinstance(report.get("signals"), dict) else {}
             open_blockers: list[dict[str, str]] = []
-            safety_flagged = report.get("safety_flagged") is True
+            failing_checks: list[Any] = list(sig_dict.get("failing_checks") or report.get("failing_checks") or [])
+            pending_checks: list[Any] = list(sig_dict.get("pending_checks") or report.get("pending_checks") or [])
+            has_conflicts = bool(sig_dict.get("has_conflicts") or report.get("has_conflicts"))
+            changes_requested = int(sig_dict.get("changes_requested", report.get("changes_requested", 0)) or 0)
+            unresolved_threads = int(sig_dict.get("unresolved_threads", report.get("unresolved_threads", 0)) or 0)
+            approvals_on_head = int(
+                sig_dict.get("head_approvals", sig_dict.get("approvals", report.get("approvals_on_head", 0))) or 0
+            )
+            required_approvals = int(report.get("required_approvals", 0) or 0)
+            safety_flagged = bool(report.get("safety_flagged") is True or sig_dict.get("safety_flagged") is True)
+            safety_approved = bool(
+                report.get("safety_approved") is True or sig_dict.get("safety_human_approved") is True
+            )
+
             for item in report.get("items") or []:
                 if not isinstance(item, dict) or item.get("done"):
                     continue
                 code = str(item.get("code") or "").strip()
-                if "safety" in code.lower():
+                code_low = code.lower()
+                if "safety" in code_low:
                     safety_flagged = True
+                if code_low == "failing_check" and not sig_dict.get("failing_checks"):
+                    failing_checks.append({"name": str(item.get("text") or code)})
+                    continue
+                if code_low == "pending_check" and not sig_dict.get("pending_checks"):
+                    pending_checks.append({"name": str(item.get("text") or code)})
+                    continue
+                if code_low in ("conflict", "merge_conflicts"):
+                    has_conflicts = True
+                    continue
+                if code_low == "changes_requested":
+                    changes_requested = max(changes_requested, 1)
+                    continue
+                if code_low == "unresolved_thread" and not sig_dict.get("unresolved_threads"):
+                    unresolved_threads += 1
+                    continue
                 if str(item.get("kind") or "") == "blocker":
                     open_blockers.append({
                         "code": code or str(item.get("text") or "blocker"),
@@ -3944,7 +4818,10 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                         "severity": "blocker",
                         "kind": "blocker",
                     })
-            exposed_incomplete = report.get("incomplete_signals", report.get("incomplete"))
+            exposed_incomplete = report.get(
+                "incomplete_signals",
+                report.get("incomplete", sig_dict.get("incomplete_signals") if "incomplete_signals" in sig_dict else None),
+            )
             if isinstance(exposed_incomplete, list):
                 incomplete_signals = [str(x) for x in exposed_incomplete if str(x).strip()]
             else:
@@ -3956,16 +4833,46 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 isinstance(_stored_collection, dict) and _stored_collection.get("complete")
             )
             any_in_progress = any(p.get("state") == "IN_PROGRESS" for p in external_providers)
+
+            passed_checks = int(sig_dict.get("passed_checks", report.get("passed_checks", 0)) or 0)
+            verification_level: str | None = None
+            if sandbox_passed_on_head and not failing_checks and not pending_checks:
+                verification_level = "full"
+            elif passed_checks > 0 and not failing_checks and not pending_checks:
+                verification_level = "targeted"
+
+            eff_risk_gate = str(
+                report.get("risk_band")
+                or (getattr(task, "risk_band", None) if task else None)
+                or (getattr(manifest_obj, "risk_band", None) if manifest_obj else None)
+                or "normal"
+            ).strip().lower()
+            required_vlevel = "full" if eff_risk_gate in ("high", "critical") else "targeted"
+            verification_evidence_ok = (
+                True
+                if (verification_level == "full" or (required_vlevel == "targeted" and verification_level == "targeted"))
+                else False
+            )
+
             decision = evaluate_gate(
                 head_sha=report_head or head_sha or "",
                 current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
+                failing_checks=failing_checks,
+                pending_checks=pending_checks,
                 open_blockers=open_blockers,
+                approvals_on_head=approvals_on_head,
+                required_approvals=required_approvals,
+                changes_requested=changes_requested,
+                unresolved_threads=unresolved_threads,
+                required_threads_resolved=bool(sig_dict.get("required_threads_resolved", report.get("required_threads_resolved", False))),
                 safety_flagged=safety_flagged,
-                safety_approved=report.get("safety_approved") is True,
+                safety_approved=safety_approved,
                 incomplete_signals=incomplete_signals,
                 manifest_complete=bool(coverage_complete) if coverage_complete is not None else False,
                 collection_complete=(external_complete or stored_complete) and not any_in_progress,
-                verification_level=None,
+                verification_level=verification_level,
+                verification_evidence_ok=verification_evidence_ok,
+                has_conflicts=has_conflicts,
             )
             gate_out = {
                 "status": str(getattr(decision.status, "value", decision.status)),
@@ -3975,7 +4882,46 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         except Exception as exc:
             log.warning("workflow: gate evaluation failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
-    # --- unified findings (same stored-findings helper as readiness) ---
+    # --- external findings & validation verdicts ---
+    external_findings: list[dict[str, Any]] = []
+    validation_verdicts: list[dict[str, Any]] = []
+    verdict_by_fp: dict[str, dict[str, Any]] = {}
+    if head_sha:
+        try:
+            try:
+                from workflow import scheduler as wf_sched_ext
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow import scheduler as wf_sched_ext  # type: ignore[no-redef]
+            loaded_ext = wf_sched_ext.load_findings(repo, pr_num, head_sha)
+            external_findings = []
+            for ef in loaded_ext:
+                if not isinstance(ef, dict):
+                    continue
+                lr = ef.get("line_range") if isinstance(ef.get("line_range"), dict) else {}
+                item = dict(ef)
+                item.setdefault("id", str(ef.get("fingerprint") or ef.get("external_comment_id") or ef.get("external_review_id") or ""))
+                item.setdefault("file_path", ef.get("file"))
+                item.setdefault("line", lr.get("start"))
+                ev_list = ef.get("evidence") if isinstance(ef.get("evidence"), list) else []
+                item.setdefault("summary", ef.get("root_cause") or (ev_list[0] if ev_list else ""))
+                external_findings.append(item)
+        except Exception as exc:
+            log.debug("workflow: external findings read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+        try:
+            try:
+                from workflow import validator as wf_validator
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow import validator as wf_validator  # type: ignore[no-redef]
+            loaded_verdicts = wf_validator.load_verdicts(repo, pr_num, head_sha, store_mod=store)
+            validation_verdicts = [v.model_dump(mode="json") for v in loaded_verdicts]
+            for vd in validation_verdicts:
+                fp_key = str(vd.get("fingerprint") or "").strip()
+                if fp_key:
+                    verdict_by_fp[fp_key] = vd
+        except Exception as exc:
+            log.debug("workflow: validation verdicts read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- unified findings (same stored-findings helper as readiness, enriched) ---
     unified_findings: list[dict[str, Any]] = []
     try:
         stored_findings = review_mod.list_pr_findings(repo, pr_num)
@@ -3984,13 +4930,43 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         except ImportError:  # pragma: no cover - repo-root import layout
             from backend.workflow.findings import unify  # type: ignore[no-redef]
         for finding in unify(stored_findings or [], head_sha=head_sha)[:50]:
+            raw_f = getattr(finding, "finding", None)
+            raw_f = raw_f if isinstance(raw_f, dict) else {}
+            fp = str(getattr(finding, "fingerprint", "") or getattr(finding, "root_cause_key", "") or "")
+            sources = [str(s) for s in (getattr(finding, "sources", None) or []) if str(s).strip()]
+            ev_ids = list(getattr(finding, "evidence_ids", None) or [])
+            val_state = str(
+                getattr(getattr(finding, "validation_state", ""), "value", getattr(finding, "validation_state", ""))
+            )
+            matched_verdict = verdict_by_fp.get(fp)
+            if matched_verdict and val_state in ("", "UNVERIFIED"):
+                val_state = str(matched_verdict.get("state") or val_state)
+            ev_summary = str(raw_f.get("evidence_summary") or "")
+            if not ev_summary and matched_verdict and matched_verdict.get("reasoning_summary"):
+                ev_summary = str(matched_verdict["reasoning_summary"])
+            elif not ev_summary and ev_ids:
+                ev_summary = f"{len(ev_ids)} evidence item(s)"
             unified_findings.append({
+                "id": str(raw_f.get("id") or fp),
+                "fingerprint": fp,
                 "title": str(getattr(finding, "title", "") or ""),
                 "file": str(getattr(finding, "file", "") or ""),
                 "severity": str(getattr(finding, "severity", "") or ""),
-                "validation_state": str(getattr(getattr(finding, "validation_state", ""), "value", getattr(finding, "validation_state", ""))),
+                "validation_state": val_state,
                 "remediation_state": str(getattr(getattr(finding, "remediation_state", ""), "value", getattr(finding, "remediation_state", ""))),
-                "evidence_count": len(getattr(finding, "evidence_ids", []) or []),
+                "evidence_count": len(ev_ids),
+                "source_provider": str(
+                    raw_f.get("provider") or raw_f.get("source") or (sources[0] if sources else "internal")
+                ),
+                "provenance": [{"provider": s} for s in sources],
+                "suggested_repair": (
+                    raw_f.get("suggested_repair")
+                    or raw_f.get("suggestion_patch")
+                    or raw_f.get("suggested_fix")
+                    or None
+                ),
+                "fix_commit_sha": raw_f.get("fix_commit_sha") or raw_f.get("fixed_in_sha") or None,
+                "evidence_summary": ev_summary,
             })
     except Exception as exc:
         log.warning("workflow: unified findings failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
@@ -4013,6 +4989,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             log.debug("workflow: collection state read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
 
     gate_mode_source = "default"
+    pr_base_ref = ""
     try:
         try:
             from workflow.gate import gate_mode
@@ -4020,13 +4997,10 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             from backend.workflow.gate import gate_mode  # type: ignore[no-redef]
         repo_workflow_gate: Any = None
         cached_rc = store.rget_json(dm.repo_config_key(repo))
+        inbox_rec = store.rget_json(merge_mod.inbox_key(repo, pr_num))
+        if isinstance(inbox_rec, dict):
+            pr_base_ref = str(inbox_rec.get("base_ref") or "").strip()
         if isinstance(cached_rc, dict) and isinstance(cached_rc.get("config"), dict):
-            inbox_rec = store.rget_json(merge_mod.inbox_key(repo, pr_num))
-            pr_base_ref = (
-                str(inbox_rec.get("base_ref") or "").strip()
-                if isinstance(inbox_rec, dict)
-                else ""
-            )
             cached_ref = str(cached_rc.get("ref") or "").strip()
             if not pr_base_ref or not cached_ref or cached_ref == pr_base_ref:
                 repo_workflow_gate = cached_rc["config"].get("workflow_gate")
@@ -4057,12 +5031,160 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
             risk_band = str(val)
             break
 
+    # --- task graph (wfgraph:{task_id}) ---
+    task_graph_out: dict[str, Any] | None = None
+    if task is not None:
+        try:
+            try:
+                from workflow.orchestrator import TaskGraph
+                from workflow.taskmaster import StoreTaskBackend
+            except ImportError:  # pragma: no cover - repo-root import layout
+                from backend.workflow.orchestrator import TaskGraph  # type: ignore[no-redef]
+                from backend.workflow.taskmaster import StoreTaskBackend  # type: ignore[no-redef]
+            loaded_graph = TaskGraph.load(StoreTaskBackend(store), task.task_id)
+            if loaded_graph is not None:
+                task_graph_out = loaded_graph.to_dict()
+        except Exception as exc:
+            log.debug("workflow: task graph read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- recent fixes ---
+    fixes_out: list[dict[str, Any]] = []
+    try:
+        fixes_out = list(autofix_mod.list_fix_runs(repo, pr_num) or [])[:20]
+    except Exception as exc:
+        log.debug("workflow: fix runs read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- CI repair snapshot (hoist diagnosis fields for dashboard consumers while keeping nested diagnosis) ---
+    ci_repair_out: dict[str, Any] | None = None
+    if head_sha:
+        try:
+            raw_ci = store.rget_json(f"wfci:{repo.lower()}:{pr_num}:{head_sha.lower()}")
+            if isinstance(raw_ci, dict):
+                ci_repair_out = dict(raw_ci)
+                diag = raw_ci.get("diagnosis") if isinstance(raw_ci.get("diagnosis"), dict) else {}
+                for k in ("failure_class", "attributable_to_pr", "root_cause_summary", "failure_signature", "repairable", "escalation_reason"):
+                    if k not in ci_repair_out and k in diag:
+                        ci_repair_out[k] = diag[k]
+        except Exception as exc:
+            log.debug("workflow: ci repair read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- cached branch protection enforcement audit ---
+    enforcement_out: dict[str, Any] | None = None
+    try:
+        for branch_cand in dict.fromkeys([pr_base_ref, "main", "master"]):
+            if not branch_cand:
+                continue
+            raw_enf = store.rget_json(f"wf-enforce:{repo.lower()}:{branch_cand}")
+            if isinstance(raw_enf, dict):
+                enforcement_out = raw_enf
+                break
+    except Exception as exc:
+        log.debug("workflow: enforcement audit read failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- active specialists ---
+    active_specialists: list[dict[str, Any]] = []
+    try:
+        try:
+            from workflow import specialists as wf_spec
+        except ImportError:  # pragma: no cover - repo-root import layout
+            from backend.workflow import specialists as wf_spec  # type: ignore[no-redef]
+        changed_paths = list(getattr(manifest_obj, "changed_files", None) or [])
+        path_band, path_flags = wf_spec.classify_paths(changed_paths)
+        eff_risk = risk_band or path_band or "normal"
+        role_flags = wf_spec._role_flags(path_flags)
+        focused = set(wf_spec.focus_roles(risk_band=eff_risk, flags=path_flags))
+        has_confirmed = any(
+            str(v.get("state") or "") == "CONFIRMED" for v in validation_verdicts
+        ) or any(str(f.get("validation_state") or "") == "CONFIRMED" for f in unified_findings)
+        selected_roles = wf_spec.select_roles(
+            risk_band=eff_risk,
+            flags=role_flags,
+            has_external_findings=bool(external_findings or external_providers),
+            has_conflicts=bool(report and report.get("has_conflicts")),
+            has_confirmed_findings=has_confirmed,
+            fix_requested=bool(fixes_out),
+        )
+        desc_map = getattr(wf_spec, "ALL_ROLE_DESCRIPTIONS", wf_spec.ROLE_DESCRIPTIONS)
+        active_specialists = [
+            {
+                "role": role,
+                "description": str(desc_map.get(role) or wf_spec.ROLE_DESCRIPTIONS.get(role) or ""),
+                "focused": role in focused,
+            }
+            for role in selected_roles
+        ]
+    except Exception as exc:
+        log.debug("workflow: specialist resolution failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+
+    # --- budget (BudgetLedger accounting when active; preserves legacy minimal dict for bare seeded tasks) ---
+    budget_out: dict[str, Any] | None = None
+    if task is not None:
+        has_ledger_or_alloc = bool(getattr(task, "budget_allocation", None)) or (
+            store.rget(f"wf-budget:workflow:{task.task_id}") is not None
+        )
+        if has_ledger_or_alloc:
+            try:
+                try:
+                    from workflow.budgets import BudgetLedger
+                    from workflow.taskmaster import StoreTaskBackend
+                except ImportError:  # pragma: no cover - repo-root import layout
+                    from backend.workflow.budgets import BudgetLedger  # type: ignore[no-redef]
+                    from backend.workflow.taskmaster import StoreTaskBackend  # type: ignore[no-redef]
+                ledger_inst = BudgetLedger(StoreTaskBackend(store))
+                summary = ledger_inst.workflow_budget_summary(
+                    task.task_id,
+                    budget_mode=str(getattr(task, "budget_mode", None) or "BALANCED"),
+                    risk_band=str(risk_band or "normal"),
+                )
+                budget_out = {
+                    "mode": summary["mode"],
+                    "remaining": summary["remaining_calls"],
+                    "spent": {
+                        "agent_tasks": summary["spent_agent_tasks"],
+                        "calls": summary["spent_calls"],
+                        "tokens": summary["spent_tokens"],
+                        "diff_chars": summary["spent_diff_chars"],
+                    },
+                    "llm_calls": summary["spent_calls"],
+                    "input_tokens": summary["input_tokens"],
+                    "output_tokens": summary["output_tokens"],
+                    "known_cost_usd": summary["known_cost_usd"],
+                    "unknown_cost_calls": summary["unknown_cost_calls"],
+                    "cost_complete": summary["cost_complete"],
+                    "github_api_requests": summary["github_api_requests"],
+                    "sandbox_seconds": summary["sandbox_seconds"],
+                    "remaining_calls": summary["remaining_calls"],
+                    "remaining_tokens": summary["remaining_tokens"],
+                    "remaining_agent_tasks": summary["remaining_agent_tasks"],
+                    "exhausted": summary["exhausted"],
+                }
+            except Exception as exc:
+                log.debug("workflow: budget summary failed for %s#%d (%s)", repo, pr_num, type(exc).__name__)
+                budget_out = {
+                    "mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None),
+                    "remaining": None,
+                }
+        else:
+            budget_out = {
+                "mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None),
+                "remaining": None,
+            }
+
+    base_sha_out = (
+        str(getattr(task, "base_sha", None) or getattr(manifest_obj, "base_sha", None) or "").strip() or None
+    )
+    tenant_id_out = str(getattr(task, "tenant_id", None) or _tenant_ctx(request).tenant_id or "default")
+
     return {
         "stage": (
             str(getattr(getattr(task, "stage", None), "value", getattr(task, "stage", ""))) if task
             else (str(projected.stage) if projected is not None else None)
         ) or None,
         "head_sha": head_sha,
+        "base_sha": base_sha_out,
+        "tenant_id": tenant_id_out,
+        "status": str(getattr(task, "status", None) or "") or None if task else None,
+        "cancelled": bool(getattr(task, "cancelled", False)) if task else False,
         "generation": (
             int(task.generation) if task
             else (int(projected.generation) if projected is not None else None)
@@ -4071,18 +5193,704 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         "coverage_complete": coverage_complete,
         "coverage_gaps": coverage_gaps,
         "external_providers": external_providers,
+        "external_findings": external_findings,
+        "validation_verdicts": validation_verdicts,
         "unified_findings": unified_findings,
+        "active_specialists": active_specialists,
+        "task_graph": task_graph_out,
+        "fixes": fixes_out,
+        "sandbox_verification": {
+            "available": bool(
+                isinstance(provider_health_summary, dict)
+                and any(
+                    isinstance(v, dict) and v.get("available")
+                    for v in (provider_health_summary.get("providers") or {}).values()
+                )
+            ),
+            "last_result": (
+                {
+                    **latest_sandbox,
+                    "outcome": (
+                        "verified"
+                        if latest_sandbox.get("ok") and latest_sandbox.get("execution_gate_satisfied") is True
+                        else (
+                            str(latest_sandbox.get("status") or ("passed" if latest_sandbox.get("ok") else "failed"))
+                        )
+                    ),
+                }
+                if isinstance(latest_sandbox, dict)
+                else None
+            ),
+            "providers": (
+                provider_health_summary.get("providers")
+                if isinstance(provider_health_summary, dict)
+                else {}
+            ),
+            "latest": latest_sandbox,
+            "provider_health": provider_health_summary,
+        },
+        "ci_repair": ci_repair_out,
+        "enforcement": enforcement_out,
         "gate": gate_out,
         # Effective mode: cached repo `.pragent.yaml` / agent `workflow_gate` > HELIOS_GATE_MODE > shadow.
         "gate_mode": gate_mode_value,
         "gate_mode_source": gate_mode_source,
         "collection": collection,
         "events": events_out,
-        "budget": (
-            {"mode": (str(task.budget_mode) if getattr(task, "budget_mode", None) else None), "remaining": None}
-            if task else None
-        ),
+        "budget": budget_out,
     }
+
+
+def _require_admin(request: Request) -> tenancy.TenantContext:
+    """Require admin role for non-legacy callers; legacy single-operator callers pass."""
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy and ctx.role != "admin":
+        raise HTTPException(status_code=403, detail=f"role {ctx.role} may not perform this admin action")
+    return ctx
+
+
+class WorkflowCancelBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    reason: str = Field(default="operator_cancelled", max_length=200)
+
+
+class WorkflowVerifyBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    provider: str = Field(default="auto", max_length=64)
+    deeper: bool = False
+
+
+class WorkflowBudgetBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    mode: str = Field(min_length=1, max_length=32)
+
+
+class SandboxSmokeTestBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    provider: str = Field(default="auto", max_length=64)
+
+
+class LearningApproveBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    approver: str | None = Field(default=None, max_length=120)
+
+
+class LearningRollbackBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    actor: str | None = Field(default=None, max_length=120)
+    reason: str = Field(default="", max_length=500)
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/workflow/reconcile")
+def reconcile_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    try:
+        from workflow import scheduler as wf_scheduler
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter
+        from workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import TERMINAL_STAGES, StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+
+    tm = TaskMaster(StoreTaskBackend(store))
+    reclaimed = tm.reconcile_orphans()
+    task = tm.current_task(repo, pr_num)
+    if task is None:
+        raise HTTPException(status_code=404, detail="workflow state not available")
+    durable_attempted = False
+    durable_submitted: bool | None = None
+    if task.stage not in TERMINAL_STAGES and not task.cancelled:
+        wf_scheduler.mark_pending(repo, pr_num, task.head_sha)
+        if durable.enabled() and not _workflow_shadow_only():
+            durable_attempted = True
+            try:
+                durable.stage_workflow(
+                    task.task_id,
+                    {
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "head_sha": task.head_sha,
+                        "base_sha": getattr(task, "base_sha", None) or "",
+                        "tenant_id": str(getattr(task, "tenant_id", "default") or "default"),
+                    },
+                )
+                durable_submitted = bool(durable.submit_workflow(task.task_id))
+            except Exception as exc:
+                durable_submitted = False
+                log.warning("workflow reconcile durable submit failed (%s)", type(exc).__name__)
+    dispatch_failed = durable_attempted and not durable_submitted
+    Ledger(StoreAdapter(store)).append_event(
+        repo,
+        pr_num,
+        task.head_sha,
+        LedgerEvent(
+            event_id=f"reconcile:{uuid.uuid4().hex[:10]}",
+            kind="workflow_reconciled",
+            idempotency_key=f"reconcile:{uuid.uuid4().hex[:10]}",
+            payload={
+                "task_id": task.task_id,
+                "stage": task.stage.value,
+                "durable_submitted": durable_submitted,
+                "durable_dispatch_failed": dispatch_failed,
+                "summary": (
+                    "workflow reconciled by operator (durable dispatch queued for orphan retry)"
+                    if dispatch_failed
+                    else "workflow reconciled by operator"
+                ),
+            },
+        ),
+    )
+    return {
+        "ok": not dispatch_failed,
+        "partial": dispatch_failed,
+        "state_updated": True,
+        "durable_submitted": durable_submitted,
+        "durable_dispatch_failed": dispatch_failed,
+        "repo": repo,
+        "pr_number": pr_num,
+        "task_id": task.task_id,
+        "stage": task.stage.value,
+        "status": task.status,
+        "orphans_cleared": len(reclaimed),
+    }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/workflow/retry")
+def retry_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    try:
+        from workflow import scheduler as wf_scheduler
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter
+        from workflow.orchestrator import DeadLetterQueue, SubTaskStatus, TaskGraph
+        from workflow.taskmaster import TERMINAL_STAGES, Stage, StoreTaskBackend, TaskMaster, TaskRecord
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow import scheduler as wf_scheduler  # type: ignore[no-redef]
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter  # type: ignore[no-redef]
+        from backend.workflow.orchestrator import DeadLetterQueue, SubTaskStatus, TaskGraph  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import TERMINAL_STAGES, Stage, StoreTaskBackend, TaskMaster, TaskRecord  # type: ignore[no-redef]
+
+    backend = StoreTaskBackend(store)
+    tm = TaskMaster(backend)
+    tm.reconcile_orphans()
+    task = tm.current_task(repo, pr_num)
+    if task is None:
+        raise HTTPException(status_code=404, detail="workflow state not available")
+    if task.stage in TERMINAL_STAGES:
+        raise HTTPException(status_code=409, detail=f"cannot retry workflow in terminal stage {task.stage.value}")
+    if task.cancelled:
+        raise HTTPException(status_code=409, detail="cannot retry cancelled workflow")
+
+    if task.stage in (Stage.REPAIR_REQUIRED, Stage.BLOCKED, Stage.HUMAN_REQUIRED):
+        res = tm.transition(
+            task.task_id,
+            Stage.BUILDING_CONTEXT,
+            expected_version=int(task.version),
+            reason="operator_retry",
+        )
+        if isinstance(res, TaskRecord):
+            task = res
+    elif task.stage is Stage.SNAPSHOTTING:
+        next_stage = Stage.COLLECTING_EXTERNAL_REVIEWS if wf_scheduler.enabled() else Stage.BUILDING_CONTEXT
+        res = tm.transition(
+            task.task_id,
+            next_stage,
+            expected_version=int(task.version),
+            reason="operator_retry_resume_snapshot",
+        )
+        if isinstance(res, TaskRecord):
+            task = res
+
+    replayed: list[str] = []
+    dlq = DeadLetterQueue(backend)
+    for entry in dlq.list_dead_letters(limit=100):
+        if entry.task_id == task.task_id and not entry.replayed:
+            dlq.replay_dead_letter(entry.key)
+            replayed.append(entry.subtask_id)
+
+    with backend.lock(f"wfgraph-lock:{task.task_id}"):
+        graph = TaskGraph.load(backend, task.task_id)
+        if graph is not None:
+            changed = False
+            for nid, node in graph.nodes.items():
+                if node.status in (SubTaskStatus.FAILED, SubTaskStatus.DEAD_LETTER, SubTaskStatus.CANCELLED):
+                    node.status = SubTaskStatus.PLANNED
+                    node.error = None
+                    node.completed_at = None
+                    changed = True
+                    if nid not in replayed:
+                        replayed.append(nid)
+            if changed:
+                graph.save(backend)
+
+    wf_scheduler.mark_pending(repo, pr_num, task.head_sha)
+    durable_attempted = False
+    durable_submitted: bool | None = None
+    if durable.enabled() and not _workflow_shadow_only():
+        durable_attempted = True
+        try:
+            durable.stage_workflow(
+                task.task_id,
+                {
+                    "repo": repo,
+                    "pr_number": pr_num,
+                    "head_sha": task.head_sha,
+                    "base_sha": getattr(task, "base_sha", None) or "",
+                    "tenant_id": str(getattr(task, "tenant_id", "default") or "default"),
+                },
+            )
+            durable_submitted = bool(durable.submit_workflow(task.task_id))
+        except Exception as exc:
+            durable_submitted = False
+            log.warning("workflow retry durable submit failed (%s)", type(exc).__name__)
+    dispatch_failed = durable_attempted and not durable_submitted
+    Ledger(StoreAdapter(store)).append_event(
+        repo,
+        pr_num,
+        task.head_sha,
+        LedgerEvent(
+            event_id=f"retry:{uuid.uuid4().hex[:10]}",
+            kind="workflow_retried",
+            idempotency_key=f"retry:{uuid.uuid4().hex[:10]}",
+            payload={
+                "task_id": task.task_id,
+                "stage": task.stage.value,
+                "replayed": replayed,
+                "durable_submitted": durable_submitted,
+                "durable_dispatch_failed": dispatch_failed,
+                "summary": (
+                    "workflow retried by operator (durable dispatch queued for orphan retry)"
+                    if dispatch_failed
+                    else "workflow retried by operator"
+                ),
+            },
+        ),
+    )
+    return {
+        "ok": not dispatch_failed,
+        "partial": dispatch_failed,
+        "state_updated": True,
+        "durable_submitted": durable_submitted,
+        "durable_dispatch_failed": dispatch_failed,
+        "repo": repo,
+        "pr_number": pr_num,
+        "task_id": task.task_id,
+        "stage": task.stage.value,
+        "status": task.status,
+        "replayed_subtasks": replayed,
+    }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/workflow/cancel")
+def cancel_pull_workflow(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: WorkflowCancelBody = Body(default_factory=WorkflowCancelBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    try:
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter
+        from workflow.orchestrator import SubTaskStatus, TaskGraph
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter  # type: ignore[no-redef]
+        from backend.workflow.orchestrator import SubTaskStatus, TaskGraph  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+
+    backend = StoreTaskBackend(store)
+    tm = TaskMaster(backend)
+    task = tm.current_task(repo, pr_num)
+    if task is None:
+        raise HTTPException(status_code=404, detail="workflow state not available")
+    res = tm.cancel_task(task.task_id, reason=body.reason)
+    if isinstance(res, dict) and res.get("conflict"):
+        raise HTTPException(status_code=409, detail=str(res.get("detail") or res.get("conflict")))
+
+    with backend.lock(f"wfgraph-lock:{res.task_id}"):
+        graph = TaskGraph.load(backend, res.task_id)
+        if graph is not None:
+            for nid, node in list(graph.nodes.items()):
+                if node.status in (SubTaskStatus.PLANNED, SubTaskStatus.RUNNING):
+                    graph.mark_cancelled(nid, reason=body.reason)
+            graph.save(backend)
+
+    if durable.enabled():
+        try:
+            durable.cancel_workflow(res.task_id)
+            durable.discard_workflow(res.task_id)
+        except Exception as exc:
+            log.warning("workflow cancel durable call failed (%s)", type(exc).__name__)
+    Ledger(StoreAdapter(store)).append_event(
+        repo,
+        pr_num,
+        res.head_sha,
+        LedgerEvent(
+            event_id=f"cancel:{uuid.uuid4().hex[:10]}",
+            kind="workflow_cancelled",
+            idempotency_key=f"cancel:{uuid.uuid4().hex[:10]}",
+            payload={"task_id": res.task_id, "reason": body.reason, "summary": f"workflow cancelled: {body.reason}"},
+        ),
+    )
+    return {
+        "ok": True,
+        "repo": repo,
+        "pr_number": pr_num,
+        "task_id": res.task_id,
+        "stage": res.stage.value,
+        "status": res.status,
+        "cancelled": res.cancelled,
+        "cancel_reason": res.cancel_reason,
+    }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/workflow/verify")
+async def verify_pull_workflow(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: WorkflowVerifyBody = Body(default_factory=WorkflowVerifyBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    raw_provider = str(body.provider or "").strip().lower() or "auto"
+    _remote_providers = frozenset({"codesandbox", "vercel", "upstash_box", "box"})
+    if _tenant_restricted(ctx):
+        if raw_provider in ("local", "local_bwrap"):
+            raise HTTPException(status_code=403, detail="local host execution requires platform operator privileges")
+        if raw_provider == "auto":
+            eff_provider = "codesandbox"
+        elif raw_provider in _remote_providers:
+            eff_provider = raw_provider
+        else:
+            raise HTTPException(status_code=400, detail=f"unsupported remote sandbox provider: {raw_provider}")
+    else:
+        eff_provider = raw_provider
+    try:
+        from sandboxes.execution import run_operator_smoke_test
+        from workflow.budgets import BudgetLedger, UsageEvent
+        from workflow.context import Ledger, LedgerEvent, StoreAdapter
+        from workflow.taskmaster import StoreTaskBackend, TaskMaster
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.sandboxes.execution import run_operator_smoke_test  # type: ignore[no-redef]
+        from backend.workflow.budgets import BudgetLedger, UsageEvent  # type: ignore[no-redef]
+        from backend.workflow.context import Ledger, LedgerEvent, StoreAdapter  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import StoreTaskBackend, TaskMaster  # type: ignore[no-redef]
+
+    backend = StoreTaskBackend(store)
+    tm = TaskMaster(backend)
+    task = await asyncio.to_thread(tm.current_task, repo, pr_num)
+    head_sha = task.head_sha if task is not None else await asyncio.to_thread(_resolve_pr_head_from_store, repo, pr_num)
+    if not head_sha:
+        raise HTTPException(status_code=404, detail="workflow state not available")
+
+    # Never accept arbitrary user-supplied shell/argv commands over HTTP; run the fixed
+    # server-defined probe and mark it explicitly as a provider smoke test (never full PR checkout verification).
+    smoke = await run_operator_smoke_test(provider=eff_provider, command=None, commit_sha=head_sha)
+    smoke = dict(smoke)
+    smoke["verification_kind"] = "provider_smoke_test"
+    smoke["smoke_test"] = True
+    smoke["verified_pr_checkout"] = False
+    await asyncio.to_thread(
+        store.rset_json,
+        f"wfsandbox:{repo.lower()}:{pr_num}:{head_sha.lower()}",
+        smoke,
+        ex=14 * 24 * 3600,
+    )
+    if task is not None:
+        try:
+            await asyncio.to_thread(
+                BudgetLedger(backend).record,
+                UsageEvent(
+                    tenant_id=str(getattr(task, "tenant_id", "default") or "default"),
+                    repo=repo,
+                    pr_key=f"{repo}#{pr_num}",
+                    workflow_id=task.task_id,
+                    provider=str(smoke.get("provider") or ""),
+                    sandbox_seconds=float(smoke.get("duration_s") or 0.0),
+                ),
+            )
+        except Exception as exc:
+            log.debug("workflow verify budget record failed (%s)", type(exc).__name__)
+    await asyncio.to_thread(
+        Ledger(StoreAdapter(store)).append_event,
+        repo,
+        pr_num,
+        head_sha,
+        LedgerEvent(
+            event_id=f"verify:{uuid.uuid4().hex[:10]}",
+            kind="verification_smoke_executed",
+            idempotency_key=f"verify:{uuid.uuid4().hex[:10]}",
+            payload={
+                "provider": smoke.get("provider"),
+                "smoke_ok": bool(smoke.get("ok")),
+                "pr_verified": False,
+                "verification_kind": "provider_smoke_test",
+                "status": smoke.get("status"),
+                "summary": f"provider smoke test ({smoke.get('provider')}): {smoke.get('status')} (PR commit not checked out)",
+            },
+        ),
+    )
+    return {
+        "ok": False,
+        "smoke_ok": bool(smoke.get("ok")),
+        "pr_verified": False,
+        "verification_kind": "provider_smoke_test",
+        "repo": repo,
+        "pr_number": pr_num,
+        "head_sha": head_sha,
+        "verification": smoke,
+    }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/workflow/budget")
+def set_pull_workflow_budget(
+    owner: str,
+    name: str,
+    pr_number: int,
+    body: WorkflowBudgetBody,
+    request: Request,
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    try:
+        from workflow.budgets import BudgetLedger
+        from workflow.taskmaster import BudgetMode, StoreTaskBackend, TaskMaster, budget_for
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.budgets import BudgetLedger  # type: ignore[no-redef]
+        from backend.workflow.taskmaster import BudgetMode, StoreTaskBackend, TaskMaster, budget_for  # type: ignore[no-redef]
+
+    try:
+        mode = BudgetMode(body.mode.strip().upper())
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="mode must be one of: BUDGET, BALANCED, PRECISE, ULTRA",
+        )
+    backend = StoreTaskBackend(store)
+    tm = TaskMaster(backend)
+    task = tm.current_task(repo, pr_num)
+    if task is None:
+        raise HTTPException(status_code=404, detail="workflow state not available")
+    with backend.lock(f"wflock:{task.task_id}"):
+        rec = tm.get_task(task.task_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="workflow state not available")
+        cfg = budget_for(mode, "normal")
+        rec.budget_mode = mode.value
+        rec.budget_allocation = cfg.model_dump(mode="json")
+        rec.version += 1
+        tm._save(rec)
+        task = rec
+    summary = BudgetLedger(backend).workflow_budget_summary(task.task_id, budget_mode=mode.value)
+    return {
+        "ok": True,
+        "repo": repo,
+        "pr_number": pr_num,
+        "task_id": task.task_id,
+        "mode": mode.value,
+        "budget": summary,
+    }
+
+
+@app.get("/repos/{owner}/{name}/merge-gate/enforcement")
+async def get_merge_gate_enforcement(
+    owner: str,
+    name: str,
+    request: Request,
+    branch: str = Query(default="main", min_length=1, max_length=200),
+    required_check_name: str | None = Query(default=None, min_length=1, max_length=200),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    _require_tenant_repo(request, repo)
+    await asyncio.to_thread(runtime_settings.refresh)
+    ctx = _tenant_ctx(request)
+    tenant_arg = ctx.tenant_id if _tenant_restricted(ctx) else None
+    token, token_kind = await github_app.token_for_repo(repo, tenant_id=tenant_arg)
+    try:
+        from workflow.gate import inspect_branch_protection_enforcement
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.gate import inspect_branch_protection_enforcement  # type: ignore[no-redef]
+    async with gh_http.client(timeout=15.0) as http:
+        audit = await inspect_branch_protection_enforcement(
+            http,
+            repo,
+            branch,
+            required_check_name=required_check_name,
+            publication_type="app" if token_kind == "app" else "pat",
+            token=token or None,
+        )
+    out = audit.model_dump(mode="json")
+    try:
+        await asyncio.to_thread(store.rset_json, f"wf-enforce:{repo.lower()}:{branch}", out, ex=3600)
+    except Exception as exc:
+        log.debug("merge-gate enforcement cache write failed (%s)", type(exc).__name__)
+    return out
+
+
+@app.post("/sandboxes/smoke-test")
+async def post_sandbox_smoke_test(
+    request: Request,
+    body: SandboxSmokeTestBody = Body(default_factory=SandboxSmokeTestBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    if _tenant_restricted(ctx):
+        raise HTTPException(status_code=403, detail="platform operator privileges required for sandbox smoke tests")
+    try:
+        from sandboxes.execution import provider_health_check, run_operator_smoke_test
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.sandboxes.execution import provider_health_check, run_operator_smoke_test  # type: ignore[no-redef]
+    # Fixed server-defined smoke probe only; client command overrides are never accepted.
+    smoke = await run_operator_smoke_test(provider=body.provider, command=None)
+    health = provider_health_check()
+    return {
+        "ok": bool(smoke.get("ok")),
+        "smoke_test": smoke,
+        "provider_health": health,
+    }
+
+
+@app.get("/workflow/reputation")
+def get_workflow_reputation(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    try:
+        from workflow.reviewer_memory import DIMENSIONS, ReviewerMemory
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.reviewer_memory import DIMENSIONS, ReviewerMemory  # type: ignore[no-redef]
+    snap_key = f"wfrepmem:tenant:{ctx.tenant_id}" if _tenant_restricted(ctx) else "wfrepmem:snapshot"
+    mem = ReviewerMemory.load_from_store(store, key=snap_key)
+    snap = mem.snapshot()
+    reviewers_list = [
+        {
+            "provider": prov,
+            "confirmed": int(st.get("confirmed_unique", 0)),
+            "false_positives": int(st.get("false_positives", 0)),
+            "duplicates": int(st.get("duplicates", 0)),
+            "total": int(st.get("total", 0)),
+            "precision": mem.precision(prov),
+            "smoothed_precision": mem.smoothed_precision(prov),
+            "duplicate_rate": mem.duplicate_rate(prov),
+        }
+        for prov, st in sorted(snap.items())
+    ]
+    return {
+        "tenant_id": ctx.tenant_id,
+        "providers": snap,
+        "reviewers": reviewers_list,
+        "dimensions": {dim: mem.dimension_snapshot(dim) for dim in DIMENSIONS},
+        "routing_hints": mem.routing_hints(),
+    }
+
+
+@app.get("/workflow/learning")
+def list_workflow_learning(
+    request: Request,
+    status: str | None = Query(default=None),
+    repo: str | None = Query(default=None),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    try:
+        from workflow.learning import LearningEngine
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.learning import LearningEngine  # type: ignore[no-redef]
+    engine = LearningEngine(store_mod=store)
+    items = engine.list_proposals(
+        tenant_id=ctx.tenant_id,
+        status=status or None,
+        source_repo=repo or None,
+    )
+    return {
+        "tenant_id": ctx.tenant_id,
+        "items": [p.model_dump(mode="json") for p in items],
+    }
+
+
+@app.post("/workflow/learning/{proposal_id}/approve")
+def approve_workflow_learning(
+    proposal_id: str,
+    request: Request,
+    body: LearningApproveBody = Body(default_factory=LearningApproveBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    try:
+        from workflow.learning import LearningEngine
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.learning import LearningEngine  # type: ignore[no-redef]
+    engine = LearningEngine(store_mod=store)
+    # Restricted tenants always record authenticated ctx.user_id (never forged body.approver)
+    # and can never bypass the offline evaluation gate via client-supplied policy_allows_auto.
+    approver = (
+        (ctx.user_id or ctx.tenant_id or "operator").strip()
+        if not ctx.legacy
+        else (body.approver or ctx.user_id or "operator").strip()
+    )
+    try:
+        proposal = engine.approve_proposal(
+            proposal_id,
+            approver=approver,
+            policy_allows_auto=False,
+            tenant_id=ctx.tenant_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"ok": True, "proposal": proposal.model_dump(mode="json")}
+
+
+@app.post("/workflow/learning/{proposal_id}/rollback")
+def rollback_workflow_learning(
+    proposal_id: str,
+    request: Request,
+    body: LearningRollbackBody = Body(default_factory=LearningRollbackBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    try:
+        from workflow.learning import LearningEngine
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.workflow.learning import LearningEngine  # type: ignore[no-redef]
+    engine = LearningEngine(store_mod=store)
+    actor = (
+        (ctx.user_id or ctx.tenant_id or "operator").strip()
+        if not ctx.legacy
+        else (body.actor or ctx.user_id or "operator").strip()
+    )
+    try:
+        proposal = engine.rollback_proposal(
+            proposal_id,
+            actor=actor,
+            reason=body.reason,
+            tenant_id=ctx.tenant_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"ok": True, "proposal": proposal.model_dump(mode="json")}
 
 
 def _require_tenant_repo(request: Request, repo: str) -> None:
@@ -4226,6 +6034,89 @@ def get_tenancy_audit(
     ctx = _tenant_ctx(request)
     items = [] if ctx.legacy else tenancy.list_audit(ctx.tenant_id, limit=limit)
     return {"tenantId": ctx.tenant_id, "items": items}
+
+
+class BindInstallationBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    installation_id: int = Field(gt=0)
+    tenant_id: str | None = None
+    account_login: str = ""
+    account_type: str = ""
+    permissions: dict[str, Any] | None = None
+    repos: list[str] | None = None
+    repo_ids: dict[str, int] | None = None
+
+
+class MigrateLegacyBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    tenant_id: str | None = None
+
+
+@app.get("/tenancy/installations")
+def get_tenancy_installations(request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _tenant_ctx(request)
+    records = tenancy.list_tenant_installations(ctx.tenant_id)
+    return {
+        "tenantId": ctx.tenant_id,
+        "tenant_id": ctx.tenant_id,
+        "items": [r.model_dump() for r in records],
+    }
+
+
+@app.post("/tenancy/installations/bind")
+def bind_tenancy_installation(body: BindInstallationBody, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    if _tenant_restricted(ctx):
+        # Initial binding and authoritative repo/installation metadata require platform operator
+        # privileges (or a verified GitHub App installation callback), preventing unverified claims.
+        raise HTTPException(
+            status_code=403,
+            detail="platform operator privileges required to bind installations",
+        )
+    target_tid = (body.tenant_id or "").strip() or ctx.tenant_id
+    try:
+        rec = tenancy.bind_installation(
+            body.installation_id,
+            target_tid,
+            account_login=body.account_login,
+            account_type=body.account_type,
+            permissions=body.permissions,
+            repos=body.repos,
+            repo_ids=body.repo_ids,
+            allow_reassign=True,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if rec.status == "active":
+        for r in rec.repositories:
+            github_app.remember_installation(r, rec.installation_id)
+    return {
+        "ok": True,
+        "tenantId": rec.tenant_id,
+        "tenant_id": rec.tenant_id,
+        "installation": rec.model_dump(),
+    }
+
+
+@app.post("/tenancy/migrate-legacy")
+def migrate_legacy_tenancy(
+    request: Request,
+    body: MigrateLegacyBody = Body(default_factory=MigrateLegacyBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    ctx = _require_admin(request)
+    if _tenant_restricted(ctx):
+        raise HTTPException(status_code=403, detail="platform operator privileges required for legacy migration")
+    target_tid = body.tenant_id or ctx.tenant_id
+    try:
+        res = tenancy.migrate_legacy_to_tenant(target_tid)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"ok": True, **res}
 
 
 @app.post("/repos/{owner}/{name}/pulls/{pr_number}/readiness/recompute")

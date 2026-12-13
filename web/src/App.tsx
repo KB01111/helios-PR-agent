@@ -3,6 +3,7 @@ import {
   BookOpen,
   Brain,
   CaretRight,
+  CircleNotch,
   Gear,
   GitFork,
   GitPullRequest,
@@ -20,7 +21,7 @@ import {
   Users,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CommandPalette } from "./components/command-palette";
 import { ReviewPrDialog } from "./components/review-pr-dialog";
 import {
@@ -36,6 +37,7 @@ import {
 } from "./components/ui";
 import { getSelectedBackend, selectBackend, useApi, useQuery, type BackendId, type Me } from "./lib/api";
 import { navigate, useLocation } from "./lib/router";
+import { useActiveReviews } from "./lib/review-tracker";
 import { useTheme, type ThemeMode } from "./lib/theme";
 import AgentsPage from "./pages/agents";
 import GithubAppCallback from "./pages/github-app";
@@ -232,21 +234,27 @@ function NotAllowed({ userId }: { userId: string }) {
       <Card className="max-w-lg p-6">
         <div className="flex items-center gap-2.5 text-warning">
           <ShieldWarning className="size-5" />
-          <h1 className="text-base font-semibold tracking-tight text-foreground">Not on the allowlist</h1>
+          <h1 className="text-base font-semibold tracking-tight text-foreground">Ask for access</h1>
         </div>
         <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-          You are signed in, but this dashboard only lets allowlisted users manage the PR agent. Add your Clerk user id to the Worker’s{" "}
-          <code>ALLOWED_USER_IDS</code> variable and redeploy:
+          You are signed in, but this workspace has not added your account yet. Ask an owner to invite you
+          from <span className="font-medium text-foreground">Team &amp; access</span>, or switch to an account that
+          already has access.
         </p>
-        <div className="mt-4 flex items-center gap-2">
-          <pre className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-border bg-surface-subtle px-3 py-2 font-mono text-xs select-all">
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <UserButton />
+          <CopyButton text={userId} label="Copy account ID" size="sm" variant="outline" />
+        </div>
+        <details className="mt-5 rounded-lg border border-border/80 bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-muted-foreground">
+          <summary className="cursor-pointer font-medium text-foreground/85">Self-hosted or single-operator setup?</summary>
+          <p className="mt-2 leading-relaxed">
+            Add this account ID to the Worker&apos;s <code>ALLOWED_USER_IDS</code> variable and redeploy, or turn on
+            self-serve organizations on the backend so any signed-in account can join.
+          </p>
+          <pre className="mt-2 overflow-x-auto rounded border border-border bg-background px-2 py-1 font-mono text-[11px] select-all">
             {userId}
           </pre>
-          <CopyButton text={userId} label="Copy" />
-        </div>
-        <div className="mt-5 flex justify-end">
-          <UserButton />
-        </div>
+        </details>
       </Card>
     </div>
   );
@@ -334,8 +342,17 @@ function Shell({ me }: { me: Me }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [theme, setTheme] = useTheme();
+  const activeReviews = useActiveReviews();
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
   const isCallback = path === "/github-app/callback";
-  const isPrDetail = /^\/pulls\/[^/]+\/[^/]+\/\d+$/.test(path);
+  const prMatch = /^\/pulls\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path);
+  const isPrDetail = prMatch !== null;
+  const prContext = prMatch
+    ? `${decodeURIComponent(prMatch[1])}/${decodeURIComponent(prMatch[2])}#${prMatch[3]}`
+    : null;
   const inboxItem = NAV.find((n) => n.key === "inbox")!;
   const active = isPrDetail ? inboxItem : (NAV.find((n) => n.path === path) ?? NAV[0]);
 
@@ -350,12 +367,80 @@ function Shell({ me }: { me: Me }) {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((v) => !v);
+        setPaletteOpen((v) => {
+          if (!v) setOpen(false);
+          return !v;
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Mobile drawer: keep keyboard focus inside it, close on Escape or desktop breakpoint,
+  // and restore focus to the menu button. Mirrors the Dialog primitive's behaviour.
+  useEffect(() => {
+    if (!open) return;
+    const desktopMq = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 768px)") : null;
+    if (desktopMq?.matches) {
+      setOpen(false);
+      return;
+    }
+    const onDesktopChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setOpen(false);
+    };
+    desktopMq?.addEventListener?.("change", onDesktopChange);
+    const drawer = drawerRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusables = () =>
+      drawer
+        ? Array.from(
+            drawer.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    (focusables()[0] ?? drawer)?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (paletteOpenRef.current) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (e.key !== "Tab" || !drawer) return;
+      const items = focusables();
+      if (!items.length) {
+        e.preventDefault();
+        drawer.focus();
+        return;
+      }
+      if (!drawer.contains(document.activeElement)) {
+        e.preventDefault();
+        items[0].focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", onKey);
+      desktopMq?.removeEventListener?.("change", onDesktopChange);
+      if (!paletteOpenRef.current && !desktopMq?.matches) {
+        (previous ?? menuButtonRef.current)?.focus();
+      }
+    };
+  }, [open]);
 
   const repos = Array.from(new Set((summary.data?.agents ?? []).flatMap((a) => a.target_repos))).sort();
   const blockedPrs = summary.data?.analytics?.prs.bands.blocked ?? 0;
@@ -473,8 +558,19 @@ function Shell({ me }: { me: Me }) {
 
       {/* Mobile Slide-Over Drawer */}
       {open && (
-        <div className="fixed inset-0 z-40 animate-fade-in bg-black/60 backdrop-blur-[2px] md:hidden" onClick={() => setOpen(false)}>
-          <aside className="animate-slide-in-left flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="animate-fade-in fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] md:hidden"
+          onClick={() => setOpen(false)}
+          onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
+        >
+          <aside
+            ref={drawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation"
+            className="animate-slide-in-left flex h-full w-68 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
               <Brand />
               <Button variant="ghost" size="xs" aria-label="Close menu" onClick={() => setOpen(false)}>
@@ -491,7 +587,15 @@ function Shell({ me }: { me: Me }) {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Utility Bar */}
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background/80 px-4 backdrop-blur-md supports-[backdrop-filter]:bg-background/70 sm:px-6">
-          <Button variant="ghost" size="xs" className="md:hidden" aria-label="Open menu" onClick={() => setOpen(true)}>
+          <Button
+            ref={menuButtonRef}
+            variant="ghost"
+            size="xs"
+            className="md:hidden"
+            aria-label="Open menu"
+            aria-expanded={open}
+            onClick={() => setOpen(true)}
+          >
             <List />
           </Button>
 
@@ -500,21 +604,39 @@ function Shell({ me }: { me: Me }) {
             <span className="hidden text-muted-foreground sm:inline">{isCallback ? "Platform" : active.section}</span>
             <CaretRight className="hidden size-3.5 text-muted-foreground/60 sm:inline" />
             <span className="truncate font-semibold tracking-tight text-foreground">
-              {isCallback ? "GitHub App Setup" : isPrDetail ? "Pull request" : active.label}
+              {isCallback ? "GitHub App Setup" : (prContext ?? active.label)}
             </span>
           </div>
 
           {/* Right Utility Controls */}
           <div className="ml-auto flex items-center gap-2">
+            {activeReviews.length > 0 && (
+              <a
+                href="/runs"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey) return;
+                  e.preventDefault();
+                  navigate("/runs");
+                }}
+                title={`Waiting on ${activeReviews.join(", ")}`}
+                className="hidden items-center gap-1.5 rounded-full border border-warning/35 bg-warning/10 px-2.5 py-1 text-xs font-medium text-warning transition-colors hover:bg-warning/16 sm:inline-flex"
+              >
+                <CircleNotch className="size-3 animate-spin" />
+                {activeReviews.length === 1 ? "Review running" : `${activeReviews.length} reviews running`}
+              </a>
+            )}
             {/* Cmd+K Search Trigger */}
             <button
               type="button"
-              onClick={() => setPaletteOpen(true)}
+              onClick={() => {
+                setOpen(false);
+                setPaletteOpen(true);
+              }}
               aria-label="Quick search"
               className="flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-subtle/80 px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:text-foreground sm:w-52 lg:w-64"
             >
               <MagnifyingGlass className="size-3.5 shrink-0" />
-              <span className="hidden flex-1 truncate text-left sm:inline">Search repos, wiki, PRs…</span>
+              <span className="hidden flex-1 truncate text-left sm:inline">Search PRs, repos, pages…</span>
               <kbd className="hidden sm:inline-flex">⌘K</kbd>
             </button>
 
@@ -524,7 +646,7 @@ function Shell({ me }: { me: Me }) {
             </div>
 
             {/* Quick Review PR CTA */}
-            <Button size="sm" onClick={() => setReviewOpen(true)}>
+            <Button size="sm" aria-label="Review a pull request" onClick={() => setReviewOpen(true)}>
               <Sparkle />
               <span className="hidden sm:inline">Review PR</span>
             </Button>

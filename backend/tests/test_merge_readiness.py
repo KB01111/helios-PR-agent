@@ -1877,7 +1877,7 @@ def test_invalid_workflow_mode_blocks_advisory_publication(auth_kind, monkeypatc
             )
 
     result = asyncio.run(run())
-    assert result["workflow_gate"]["status"] == "ERROR"
+    assert result["workflow_gate"]["status"] == "BLOCKED"
     if auth_kind == "app":
         assert result["check_run"]["conclusion"] == "failure"
     else:

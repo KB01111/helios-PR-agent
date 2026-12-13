@@ -38,7 +38,6 @@ try:  # cwd=backend / PYTHONPATH=backend
     from sandboxes.providers_review import (
         GITHUB_API,
         _find_previous_review_comment,
-        _head_moved,
         diff_budget,
         review_marker,
     )
@@ -50,7 +49,6 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         GITHUB_API,
         _find_previous_review_comment,
-        _head_moved,
         diff_budget,
         review_marker,
     )
@@ -84,6 +82,8 @@ from .pipeline import (
 )
 from .external_scanners import EXTERNAL_TOOLS, run_external_scanners
 from .scanner import SCAN_RULES, _file_allowed, scan_diff_file, scan_parsed_diff
+from .specialists import cache_key as specialist_cache_key
+from .specialists import plan_for_diff, run_specialist_pass, specialist_budget
 
 log = logging.getLogger("pr-agent.review.publisher")
 
@@ -1222,6 +1222,7 @@ def _review_result(
     reviewed_sha: str | None = None,
     merged_config: dict[str, Any] | None = None,
     stale_head: bool = False,
+    specialists: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "provider": "review_only",
@@ -1242,6 +1243,8 @@ def _review_result(
         out["reviewed_sha"] = reviewed_sha
     if stale_head:
         out["stale_head"] = True
+    if specialists is not None:
+        out["specialists"] = specialists
     return out
 
 
@@ -1424,9 +1427,10 @@ async def _post_review_decision(
 ) -> bool:
     """Post a body-only review when the decision changes for a head; never raises.
 
-    Kept separate from the inline COMMENT review so its delivery journal and
-    422 fallbacks stay unchanged. GitHub refuses APPROVE/REQUEST_CHANGES on a
-    PR authored by the same identity (HTTP 422); that is logged, not retried.
+    Tracks the last confirmed decision per ``(repo, pr_number, head_sha)`` so consecutive
+    repeats are suppressed while a genuine flip (e.g. ``REQUEST_CHANGES -> APPROVE ->
+    REQUEST_CHANGES``) is permitted. Uses a short-TTL in-flight lock so cleanup failures
+    never permanently block retries or fail an already delivered review.
     """
     if not github_token or not head_sha or event not in ("APPROVE", "REQUEST_CHANGES"):
         return False
@@ -1996,17 +2000,34 @@ async def run_structured_review(
                 eligible = [df for df in parsed_diff.files if _file_allowed(df.path, path_filters)]
                 scan_diff = ParsedDiff(files=eligible, files_by_path={df.path: df for df in eligible})
                 ext_findings, ext_status = await asyncio.to_thread(
-                    run_external_scanners, scan_diff, external_requested, logs=logs
+                    run_external_scanners,
+                    scan_diff,
+                    external_requested,
+                    logs=logs,
+                    path_filter=lambda p: _file_allowed(p, path_filters),
                 )
             except Exception as exc:  # never let a scanner break the review
                 ext_findings, ext_status = [], {t: "failed" for t in external_requested}
                 logs.append(f"scanner: external scanners failed ({type(exc).__name__}).")
             merged_cfg["scanner_status"] = ext_status
-            seen_tool = {(f.file, f.start_line) for f in tool_findings}
+            _sev_rank = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
+            tool_idx_by_loc: dict[tuple[str, int], int] = {}
+            for idx, tf in enumerate(tool_findings):
+                loc = (tf.file, tf.start_line)
+                prev = tool_idx_by_loc.get(loc)
+                if prev is None or _sev_rank.get(str(tf.severity), 9) < _sev_rank.get(str(tool_findings[prev].severity), 9):
+                    tool_idx_by_loc[loc] = idx
             for ef in ext_findings:
-                if not _file_allowed(ef.file, path_filters) or (ef.file, ef.start_line) in seen_tool:
+                if not _file_allowed(ef.file, path_filters):
                     continue
-                seen_tool.add((ef.file, ef.start_line))
+                loc = (ef.file, ef.start_line)
+                existing_idx = tool_idx_by_loc.get(loc)
+                if existing_idx is not None:
+                    # Keep stronger scanner result at the same line (e.g., critical gitleaks over minor semgrep).
+                    if _sev_rank.get(str(ef.severity), 9) < _sev_rank.get(str(tool_findings[existing_idx].severity), 9):
+                        tool_findings[existing_idx] = ef
+                    continue
+                tool_idx_by_loc[loc] = len(tool_findings)
                 tool_findings.append(ef)
 
         pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])
@@ -2023,6 +2044,35 @@ async def run_structured_review(
         gate = asyncio.Semaphore(_review_concurrency())
         reused_batches = 0
         started = time.monotonic()
+
+        # Opt-in focused passes (repo config `specialists.enabled`, or the
+        # operator's REVIEW_SPECIALIST_PASSES). Role selection is deterministic
+        # and path-only; the repo's `max_passes` is the budget ceiling.
+        # `focus` is always populated: it is guidance text for the single
+        # general Pass B call and costs no extra LLM call.
+        included_paths = [p for p in parsed_diff.paths if _file_allowed(p, path_filters)]
+        spec_plan = plan_for_diff(
+            paths=included_paths, merged_config=merged_cfg, partial=partial
+        )
+        general_focus = list(spec_plan.get("focus") or [])
+        specialist_roles = list(spec_plan.get("roles") or [])
+        specialist_report: dict[str, Any] = {
+            # The repo/operator switch, not "did this diff select a role": a
+            # docs-only PR in an opted-in repo must not read as disabled.
+            "enabled": bool(spec_plan.get("enabled")),
+            "risk_band": spec_plan.get("risk_band"),
+            "focus_roles": general_focus,
+            "roles_run": [],
+            "roles_failed": [],
+            "roles_skipped": sorted(set(general_focus) - set(specialist_roles)),
+            "findings_added": 0,
+        }
+        if specialist_roles:
+            logs.append(
+                "review_only: specialist passes planned: "
+                + ", ".join(specialist_roles)
+                + f" (risk={spec_plan.get('risk_band')})."
+            )
 
         async def _checkpoint_get(key: str) -> Any:
             try:
@@ -2093,6 +2143,7 @@ async def run_structured_review(
                     parsed_diff, pr_meta, budgeted_diff=batch,
                     cut_notes=[] if sampled else cut_notes,
                     config=merged_cfg, memories=effective_memories,
+                    focus=general_focus,
                     client=llm_client, llm_call=llm_call, logs=logs,
                 )
             saved_ok = await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
@@ -2115,15 +2166,97 @@ async def run_structured_review(
                     logs=logs,
                 )
 
+        async def _specialist_pass(role: str) -> tuple[str, list[dm.Finding]]:
+            """One focused pass, checkpointed so a retry or replay reuses it."""
+            spec_diff, spec_notes = specialist_budget(batches)
+            key = specialist_cache_key(
+                role=role,
+                repo=repo,
+                pr_number=pr_number,
+                agent_key=agent_key,
+                head_sha=head_sha or "",
+                base_ref=base_ref,
+                base_sha=base_sha,
+                provider=provider,
+                model=model,
+                merged_config=merged_cfg,
+                title=title,
+                description=description,
+                run_id=run_id,
+                diff=spec_diff,
+            )
+            saved = await _checkpoint_get(key)
+            if isinstance(saved, list):
+                try:
+                    return role, [dm.Finding.model_validate(item) for item in saved]
+                except Exception:
+                    pass
+            async with gate:
+                findings = await run_specialist_pass(
+                    role,
+                    parsed_diff,
+                    pr_meta,
+                    budgeted_diff=spec_diff,
+                    cut_notes=list(dict.fromkeys([*cut_notes, *spec_notes])),
+                    config=merged_cfg,
+                    memories=effective_memories,
+                    client=llm_client,
+                    llm_call=llm_call,
+                    logs=logs,
+                )
+            await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
+            return role, findings
+
+        async def _specialist_group() -> tuple[list[dm.Finding], dict[str, Any]]:
+            """Run planned passes concurrently; one failing pass never fails the review."""
+            if not specialist_roles:
+                return [], specialist_report
+            results = await asyncio.gather(
+                *(_specialist_pass(role) for role in specialist_roles),
+                return_exceptions=True,
+            )
+            merged: list[dm.Finding] = []
+            for role, result in zip(specialist_roles, results):
+                if isinstance(result, BaseException):
+                    specialist_report["roles_failed"].append(role)
+                    logs.append(
+                        f"review_only: specialist pass {role} unavailable "
+                        f"({type(result).__name__}); continuing without it."
+                    )
+                    continue
+                _, findings = result
+                specialist_report["roles_run"].append(role)
+                merged.extend(findings)
+                logs.append(
+                    f"review_only: specialist pass {role} emitted {len(findings)} candidate finding(s)."
+                )
+            specialist_report["findings_added"] = len(merged)
+            if specialist_report["roles_failed"]:
+                logs.append(
+                    "review_only: partial specialist coverage ("
+                    + ", ".join(specialist_report["roles_failed"])
+                    + " unavailable)."
+                )
+            return merged, specialist_report
+
         try:
             # Independent LLM passes run concurrently (bounded by REVIEW_CONCURRENCY). Pass A is created first
             # so it is dispatched first; a failure is raised once the other calls have finished and checkpointed.
-            walkthrough, batch_results, pm_out = await _gather_all(
+            walkthrough, batch_results, pm_out, spec_out = await _gather_all(
                 _pass_a(),
                 _gather_all(*[_pass_b_batch(batch) for batch in batches]),
                 _pass_checks(),
+                _specialist_group(),
             )
-            raw_findings = [item for batch_findings in batch_results for item in batch_findings]
+            specialist_findings, specialist_report = spec_out
+            raw_findings = [
+                item for batch_findings in batch_results for item in batch_findings
+            ] + list(specialist_findings)
+            if specialist_findings:
+                logs.append(
+                    f"review_only: specialist passes contributed {len(specialist_findings)} "
+                    "candidate finding(s) before verification."
+                )
             logs.append(
                 f"review_metrics: scope={'incremental' if fetched.is_incremental else 'full'} "
                 f"files={len(parsed_diff.files)} batches={len(batches)} reused={reused_batches} "
@@ -2148,6 +2281,7 @@ async def run_structured_review(
                 logs=logs,
                 diff=budgeted_raw,
                 last_reviewed_sha=prior_reviewed_sha,
+                specialists=specialist_report,
             )
         except Exception as exc:
             logs.append(f"review_only: LLM error: {type(exc).__name__}.")
@@ -2156,6 +2290,7 @@ async def run_structured_review(
                 logs=logs,
                 diff=budgeted_raw,
                 last_reviewed_sha=prior_reviewed_sha,
+                specialists=specialist_report,
             )
 
         combined_raw_findings = [*tool_findings, *raw_findings]
@@ -2221,7 +2356,12 @@ async def run_structured_review(
             prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha
         ):
             logs.append("review_only: review checkpoint changed before publication; retry on the current head.")
-            return _review_result(status="failed", logs=logs, last_reviewed_sha=get_last_reviewed_sha(repo, pr_number))
+            return _review_result(
+                status="failed",
+                logs=logs,
+                last_reviewed_sha=get_last_reviewed_sha(repo, pr_number),
+                specialists=specialist_report,
+            )
         # 7. Head verification guard before committing invalidations or publishing.
         #    Treat lookup failure/empty SHA as unknown and refuse to publish stale or
         #    unverified reviews.
@@ -2241,6 +2381,7 @@ async def run_structured_review(
                     last_reviewed_sha=prior_reviewed_sha,
                     reviewed_sha=head_sha,
                     stale_head=True,
+                    specialists=specialist_report,
                 )
             if head_status != "match":
                 logs.append("review_only: could not verify PR head SHA on GitHub; aborting publish.")
@@ -2252,6 +2393,7 @@ async def run_structured_review(
                     findings=list_pr_findings(repo, pr_number, state="open"),
                     new_findings=[],
                     last_reviewed_sha=prior_reviewed_sha,
+                    specialists=specialist_report,
                 )
 
         # 8. Publish inline review + sticky summary comment BEFORE committing new
@@ -2338,25 +2480,74 @@ async def run_structured_review(
                     base_ref=base_ref, base_sha=base_sha,
                 ):
                     final_sha = head_sha
+                    # Replace any ingress shadow manifest with a completed, head-bound evidence manifest.
+                    try:
+                        try:
+                            from workflow.context import Ledger, StoreAdapter, build_manifest
+                        except ImportError:  # pragma: no cover
+                            from backend.workflow.context import Ledger, StoreAdapter, build_manifest  # type: ignore[no-redef]
+                        completed_manifest = build_manifest(
+                            repo=repo,
+                            pr_number=int(pr_number),
+                            base_sha=base_sha or "",
+                            head_sha=head_sha,
+                            changed_files=[df.path for df in parsed_diff.files],
+                            coverage_gaps=["partial diff review"] if partial else [],
+                        )
+                        await asyncio.to_thread(Ledger(StoreAdapter(store)).persist_manifest, completed_manifest)
+                    except Exception as exc:
+                        log.debug("review.publisher: manifest persistence skipped (%s)", type(exc).__name__)
+                    # Best-effort reviewer reputation recording so /workflow/reputation reflects real runs.
+                    try:
+                        try:
+                            from workflow.reviewer_memory import record_outcome_to_store
+                        except ImportError:  # pragma: no cover
+                            from backend.workflow.reviewer_memory import record_outcome_to_store  # type: ignore[no-redef]
+                        try:
+                            import tenancy as _tenancy
+                            _tid = _tenancy.tenant_for_repo(repo)
+                        except Exception:
+                            _tid = None
+                        for _f in saved_new_updated:
+                            await asyncio.to_thread(
+                                record_outcome_to_store,
+                                outcome="unresolved",
+                                provider=str(_f.get("tool") or agent_name or "pr-agent"),
+                                repo=repo,
+                                category=str(_f.get("category") or "") or None,
+                                tenant_id=_tid,
+                                store_mod=store,
+                            )
+                    except Exception as exc:
+                        log.debug("review.publisher: reviewer reputation update skipped (%s)", type(exc).__name__)
                 else:
                     final_sha = get_last_reviewed_sha(repo, pr_number)
             decision = decide_review_event(
                 merged_cfg, all_open_preview, evaluated_pre_merge, partial=partial
             )
+            # Never auto-approve draft, closed, or merged PRs; re-verify head+base immediately before decision POST.
+            pr_is_draft = bool(pr_meta.get("draft"))
+            pr_state_low = str(pr_meta.get("state") or "open").strip().lower()
+            if decision == "APPROVE" and (pr_is_draft or pr_state_low != "open" or pr_meta.get("merged")):
+                decision = None
             if decision:
-                blocking_n = sum(
-                    1 for f in all_open_preview if str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
-                )
-                reason = (
-                    "no open critical/major findings and all blocking pre-merge checks passed."
-                    if decision == "APPROVE"
-                    else f"{blocking_n} open critical/major finding(s) or failing blocking checks."
-                )
-                if await _post_review_decision(
-                    gh, repo, pr_number, head_sha, github_token,
-                    event=decision, agent_name=agent_name, reason=reason,
-                ):
-                    logs.append(f"review_only: submitted {decision} review.")
+                head_ok = await _verify_pr_head(
+                    gh, repo, pr_number, head_sha, github_token, base_ref=base_ref, base_sha=base_sha
+                ) == "match"
+                if head_ok:
+                    blocking_n = sum(
+                        1 for f in all_open_preview if str(f.get("severity") or "").lower() in _BLOCKING_SEVERITIES
+                    )
+                    reason = (
+                        "no open critical/major findings and all blocking pre-merge checks passed."
+                        if decision == "APPROVE"
+                        else f"{blocking_n} open critical/major finding(s) or failing blocking checks."
+                    )
+                    if await _post_review_decision(
+                        gh, repo, pr_number, head_sha, github_token,
+                        event=decision, agent_name=agent_name, reason=reason,
+                    ):
+                        logs.append(f"review_only: submitted {decision} review.")
         else:
             logs.append("review_only: both GitHub writes failed; keeping findings unpublished for retry.")
 
@@ -2374,6 +2565,7 @@ async def run_structured_review(
             last_reviewed_sha=final_sha,
             reviewed_sha=head_sha,
             merged_config=merged_cfg,
+            specialists=specialist_report,
         )
     finally:
         try:

@@ -42,11 +42,14 @@ __all__ = [
     "state_key",
     "event_key",
     "ledger_key",
+    "blob_key",
+    "blob_sha",
+    "cache_blob",
+    "load_blob",
     "persist_manifest",
     "load_manifest",
     "AgentTaskSpec",
     "AgentTaskResult",
-    "select_specialists",
 ]
 
 LEDGER_CAP = 500
@@ -80,6 +83,15 @@ def event_key(repo: str, pr_number: int, head_sha: str, event_id: str) -> str:
     return f"wfevt:{str(repo).lower()}:{int(pr_number)}:{str(head_sha).lower()}:{event_id}"
 
 
+def blob_sha(content: str) -> str:
+    """Content-addressed SHA-256 digest of a UTF-8 text blob."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def blob_key(sha: str) -> str:
+    return f"wfblob:{str(sha).lower()}"
+
+
 # ---------------------------------------------------------------------------
 # Index coverage + context manifest
 # ---------------------------------------------------------------------------
@@ -94,7 +106,11 @@ class IndexCoverage(BaseModel):
 
 
 def _canonical_hash(data: dict) -> str:
-    payload = {k: v for k, v in data.items() if k not in ("context_hash", "created_at")}
+    payload = {
+        k: v
+        for k, v in data.items()
+        if k not in ("context_hash", "created_at") and not (k == "coverage" and v is None)
+    }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -132,6 +148,7 @@ class ContextManifest(BaseModel):
     previous_fix_attempts: list[Any] = Field(default_factory=list)
     unresolved_questions: list[Any] = Field(default_factory=list)
     coverage_gaps: list[str] = Field(default_factory=list)
+    coverage: IndexCoverage | None = None
     policy_version: str = "workflow-v1"
     index_version: str = "1"
     context_hash: str = ""
@@ -156,7 +173,17 @@ def build_manifest(**kw: Any) -> ContextManifest:
     content are stable regardless of wall-clock time; changing any content
     field (e.g. ``head_sha``) changes the hash.
     """
-    manifest = ContextManifest(**kw)
+    params = dict(kw)
+    if params.get("coverage") is None and params.get("coverage_gaps"):
+        gaps = [str(g) for g in params["coverage_gaps"]]
+        params["coverage"] = IndexCoverage(
+            complete=False,
+            indexed_files=0,
+            total_files=None,
+            truncated=False,
+            omitted=gaps,
+        )
+    manifest = ContextManifest(**params)
     manifest.context_hash = compute_context_hash(manifest)
     return manifest
 
@@ -635,13 +662,25 @@ class Ledger:
         return _project_events(repo, pr_number, head_sha, events, seed=seed)
 
 
-# Module-level manifest persistence (backend-first, mirrors Ledger methods).
+# Module-level manifest & blob persistence (backend-first, mirrors Ledger methods).
 def persist_manifest(backend: Any, manifest: ContextManifest) -> str:
     return Ledger(backend).persist_manifest(manifest)
 
 
 def load_manifest(backend: Any, repo: str, pr_number: int, head_sha: str) -> ContextManifest:
     return Ledger(backend).load_manifest(repo, pr_number, head_sha)
+
+
+def cache_blob(backend: Any, content: str, *, ttl: int | None = MANIFEST_TTL_S) -> str:
+    """Store ``content`` under ``wfblob:{sha}`` and return its SHA-256 digest."""
+    sha = blob_sha(content)
+    _backend_set(backend, blob_key(sha), content, ttl)
+    return sha
+
+
+def load_blob(backend: Any, sha: str) -> str | None:
+    """Load a cached blob from ``wfblob:{sha}``, or ``None`` if absent."""
+    return _backend_get(backend, blob_key(sha))
 
 
 # ---------------------------------------------------------------------------
@@ -771,54 +810,3 @@ class AgentTaskResult(BaseModel):
     unresolved_questions: list[Any] = Field(default_factory=list)
     completion_status: str = "completed"
 
-
-_ROLE_ORDER = [
-    "primary_reviewer",
-    "impact",
-    "security",
-    "performance",
-    "architecture",
-    "concurrency",
-    "data",
-    "test",
-    "design",
-    "independent_verifier",
-    "coding_agent",
-]
-
-_FLAG_ROLES: dict[str, set[str]] = {
-    "security": {"security_sensitive", "security", "auth", "auth_change",
-                 "crypto", "secrets", "permissions"},
-    "performance": {"perf_sensitive", "performance", "perf", "hot_path"},
-    "data": {"db_change", "database", "data", "migration", "schema_change", "sql"},
-    "concurrency": {"concurrency", "threading", "async_change", "race", "locks"},
-    "design": {"ui_change", "ui", "frontend", "design", "ux", "styles"},
-    "architecture": {"architecture", "architecture_change", "refactor",
-                     "cross_cutting", "design_change"},
-    "test": {"test_change", "tests", "testing", "test_coverage", "test"},
-    "impact": {"impact", "api_change", "public_api", "cross_file",
-               "dependency_change", "shared_library", "breaking_change"},
-    "coding_agent": {"coding", "coding_agent", "fix_required", "needs_fix",
-                     "patch_required", "implementation"},
-    "independent_verifier": {"high_risk", "critical_risk", "independent_verification",
-                             "verify_independently", "independent_verifier"},
-}
-
-
-def select_specialists(risk_band: str, flags: Any = ()) -> list[str]:
-    """Deterministic role selection. ``primary_reviewer`` always runs;
-    high/critical risk always adds ``independent_verifier``."""
-    band = str(risk_band or "").strip().lower()
-    raw = flags or ()
-    if isinstance(raw, str):
-        raw = [raw]
-    norm = {str(f).strip().lower() for f in raw}
-    roles: set[str] = {"primary_reviewer"}
-    for role, triggers in _FLAG_ROLES.items():
-        if norm & triggers:
-            roles.add(role)
-    if band in ("high", "critical"):
-        roles.add("independent_verifier")
-    if band == "critical":
-        roles.add("independent_verifier")
-    return [r for r in _ROLE_ORDER if r in roles]

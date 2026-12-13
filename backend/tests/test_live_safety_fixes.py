@@ -174,6 +174,12 @@ def test_external_scanner_runs_real_binary_contract(monkeypatch, tmp_path):
     monkeypatch.setenv("HELIOS_GITLEAKS_BIN", str(fake_bin))
     monkeypatch.setenv("HELIOS_SEMGREP_BIN", str(tmp_path / "missing-semgrep"))
     monkeypatch.setenv("SECRET_TOKEN_THAT_MUST_NOT_LEAK", "x")
+    orig_tool_binary = ext.tool_binary
+    monkeypatch.setattr(
+        ext,
+        "tool_binary",
+        lambda tool: None if tool == "semgrep" else orig_tool_binary(tool),
+    )
     seen: dict = {}
 
     def runner(argv, cwd, env, **_kw):
@@ -193,7 +199,7 @@ def test_external_scanner_runs_real_binary_contract(monkeypatch, tmp_path):
     assert status["gitleaks"] == "ran" and [h.start_line for h in hits] == [2]  # nosec B101
     assert seen["argv"][1] == "dir" and "--report-format" in seen["argv"]  # nosec B101
     assert "SECRET_TOKEN_THAT_MUST_NOT_LEAK" not in seen["env"]  # nosec B101
-    # semgrep absent here -> reported unavailable, never relabelled builtin output.
+    # semgrep mocked unavailable -> reported unavailable, never relabelled builtin output.
     assert status["semgrep"] == "unavailable"  # nosec B101
     assert any("`semgrep` requested but not installed" in line for line in logs)  # nosec B101
 
@@ -701,7 +707,7 @@ def test_semgrep_incomplete_run(monkeypatch, exit_code, invocation):
 
 
 def test_collector_paginates_both_endpoints_and_retains_failed_job(monkeypatch):
-    from workflow import scheduler
+    from workflow import collector, scheduler
 
     monkeypatch.setenv("HELIOS_WORKFLOW_ENABLED", "1")
     monkeypatch.setenv("HELIOS_COLLECTOR_ENABLED", "1")
@@ -714,14 +720,20 @@ def test_collector_paginates_both_endpoints_and_retains_failed_job(monkeypatch):
             return httpx.Response(429 if calls[-1] == "comments" else 200, json=[])
         return httpx.Response(200, json=[], headers={"Link": f'<https://api.github.com{request.url.path}?page=2>; rel="next"'})
 
-    async def run():
+    async def run_fetch():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             fetch = scheduler.github_fetcher(client, "o/r", 1, "tok", head_sha="abc")
-            await scheduler.run_collection("o/r", 1, "abc", fetcher=fetch)
+            return await fetch()
+
+    _rows, states = asyncio.run(run_fetch())
+    assert calls == ["reviews", "reviews", "comments", "comments"]
+    assert states.get("github_api") == collector.ProviderState.RATE_LIMITED
+
+    async def failing_fetch():
+        raise RuntimeError("GitHub comments collection failed: HTTP 429")
 
     with pytest.raises(RuntimeError, match="429"):
-        asyncio.run(run())
-    assert calls == ["reviews", "reviews", "comments", "comments"]
+        asyncio.run(scheduler.run_collection("o/r", 1, "abc", fetcher=failing_fetch))
     assert scheduler.describe("o/r", 1, "abc")["state"] == "pending"
 
 

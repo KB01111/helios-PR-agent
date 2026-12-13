@@ -65,6 +65,73 @@ PROFILE_THRESHOLDS: dict[str, dict[str, Any]] = {
     "assertive": {"min_confidence": 0.50, "max_nits": 6, "drop_style_nits": False},
 }
 
+# Role-specific review guidance. The roles mirror ``workflow.specialists``
+# (``REVIEW_PASS_ROLES``): the same paragraphs are injected into the single
+# general Pass B prompt for every relevant role, and a specialist pass is the
+# same paragraph on its own. Keeping the text here means the free (single-call)
+# path and the opt-in specialist passes can never drift apart.
+ROLE_FOCUS: dict[str, str] = {
+    "security_reviewer": (
+        "Security focus: authorization and tenant checks, secrets and credential handling, "
+        "injection (SQL/shell/template/path), unsafe deserialization, SSRF, weak crypto, "
+        "error paths that leak data, and trust boundaries around untrusted input. "
+        "Report only defects with a concrete exploit or misuse path; state that path."
+    ),
+    "performance_reviewer": (
+        "Performance focus: N+1 queries and unbounded loops over external data, missing "
+        "indexes or pagination, work repeated per request that could be cached or hoisted, "
+        "quadratic algorithms on hot paths, blocking I/O inside async code, and payload or "
+        "memory growth. Name the scale at which the cost becomes visible."
+    ),
+    "test_and_regression_agent": (
+        "Regression focus: does this change alter existing behavior in a way no test covers? "
+        "Look for changed public behavior, error semantics, defaults and schema with no "
+        "corresponding test change, and for tests that assert the old behavior. Recommend the "
+        "specific missing case rather than asking for 'more tests'."
+    ),
+    "architecture_reviewer": (
+        "Architecture focus: API and contract compatibility (consumers of a changed signature, "
+        "response shape, CLI flag or config key), layering and dependency direction, "
+        "cross-service assumptions, and duplicated sources of truth. Point at the caller or "
+        "contract that breaks, not at style."
+    ),
+    "dependency_agent": (
+        "Dependency focus: newly added, removed, or upgraded packages, lockfile drift, "
+        "unpinned GitHub Actions or third-party dependencies, breaking major upgrades, "
+        "supply-chain/typosquatting risks, and license or advisory regressions. Name the "
+        "exact package, manifest, and risk introduced."
+    ),
+}
+
+# Role priority when several apply to one diff (security first: a missed
+# security defect costs more than a missed performance note).
+ROLE_FOCUS_ORDER: tuple[str, ...] = (
+    "security_reviewer",
+    "performance_reviewer",
+    "test_and_regression_agent",
+    "architecture_reviewer",
+    "dependency_agent",
+)
+
+
+def focus_block(roles: Sequence[str] | None, *, specialist: bool = False) -> str:
+    """Render the role-focus section for ``roles`` (empty string when none).
+
+    The header differs deliberately: the general review carries *guidance* for
+    every role the diff touches, while a focused pass is a single role's own
+    review. Logs, tests and prompt debugging can therefore tell them apart.
+    """
+    chosen = [role for role in ROLE_FOCUS_ORDER if role in set(roles or ())]
+    if not chosen:
+        return ""
+    header = (
+        f"Specialist review: {', '.join(chosen)}"
+        if specialist
+        else f"Role guidance for this diff: {', '.join(chosen)}"
+    )
+    return "\n".join([header, *(ROLE_FOCUS[role] for role in chosen)])
+
+
 _SEVERITY_ORDER: dict[str, int] = {
     "critical": 0,
     "major": 1,
@@ -501,7 +568,7 @@ async def _call_primary_route(
             raise LLMCallError(
                 f"LLM call failed HTTP {resp.status_code}" + (f" ({snippet})" if snippet else "")
             )
-        if not content.strip():
+        if not (content and content.strip()):
             raise LLMCallError("LLM returned empty content")
         return content
     finally:
@@ -892,12 +959,21 @@ async def generate_findings(
     cut_notes: Sequence[str] | None = None,
     config: dict[str, Any] | None = None,
     memories: dict[str, Any] | None = None,
+    focus: Sequence[str] | None = None,
+    focused: bool = False,
     client: Any = None,
     llm_call: LLMCallable | None = None,
     logs: list[str] | None = None,
 ) -> list[dm.Finding]:
     """Pass B: Emit strict-schema `Finding[]` grounded in the line-numbered diff,
-    path_instructions, review profile, and repository memory."""
+    path_instructions, review profile, and repository memory.
+
+    ``focus`` names the specialist roles whose guidance this pass should carry
+    (see :data:`ROLE_FOCUS`). The general review passes every role the diff
+    touches, so one call still covers security/performance/regression depth;
+    a specialist pass sets ``focused=True`` and passes exactly one role, which
+    also changes the prompt header (see :func:`focus_block`).
+    """
     cfg = config or {}
     repo = str(pr_meta.get("repo") or "owner/repo")
     pr_number = int(pr_meta.get("pr_number") or 0)
@@ -939,6 +1015,10 @@ async def generate_findings(
             "6. If no real issues exist, return `{\"findings\": []}`."
         ),
     ]
+
+    focus_section = focus_block(focus, specialist=focused)
+    if focus_section:
+        sections.append(focus_section)
 
     matched_instr = _matching_path_instructions(cfg, parsed_diff.paths)
     if matched_instr:

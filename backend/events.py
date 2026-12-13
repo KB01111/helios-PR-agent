@@ -35,10 +35,12 @@ try:  # cwd=backend
     import datamodel as dm
     import github_app
     import store
+    import tenancy
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import github_app  # type: ignore[no-redef]
     from backend import store  # type: ignore[no-redef]
+    from backend import tenancy  # type: ignore[no-redef]
 
 log = logging.getLogger("pr-agent.events")
 
@@ -59,6 +61,7 @@ class EventContext:
     delivery: str = ""
     repo: str = ""
     sender_is_bot: bool = False
+    auth_source: str = ""
     result: dict[str, Any] = field(default_factory=dict)
 
 
@@ -272,10 +275,18 @@ def mentions_agent(body: str) -> bool:
 
 
 def note_installation(payload: dict[str, Any], repo: str) -> None:
-    """Every App delivery carries ``installation.id``: cache it for the repo."""
+    """Every App delivery carries ``installation.id``: cache it for the repo.
+
+    Never caches installations that are known to be suspended/deleted or belong
+    to a revoked tenant.
+    """
     inst = _int(payload, "installation", "id")
-    if inst and dm.valid_repo(repo):
-        github_app.remember_installation(repo, inst)
+    if not (inst and dm.valid_repo(repo)):
+        return
+    rec = tenancy.get_installation(inst)
+    if rec is not None and (rec.status != "active" or tenancy.is_tenant_revoked(rec.tenant_id)):
+        return
+    github_app.remember_installation(repo, inst)
 
 
 def _claim_delivery(delivery: str) -> bool:
@@ -307,9 +318,10 @@ async def route(
         delivery=delivery,
         repo=repo if dm.valid_repo(repo) else "",
         sender_is_bot=_str(payload, "sender", "type") == "Bot",
+        auth_source=auth_source,
     )
     base = {"event": event, "action": action}
-    if ctx.repo and auth_source in ("app", "unsigned"):
+    if ctx.repo and auth_source in ("app", "unsigned") and event != "repository":
         await asyncio.to_thread(note_installation, payload, ctx.repo)
     handlers = _HANDLERS.get(event)
     if not handlers:
@@ -505,42 +517,399 @@ def sync_installed_repos_to_agents(
         }
 
 
+def _extract_repo_items(raw_repos: Any) -> tuple[list[str], dict[str, int]]:
+    """Extract valid repository ``full_name`` values and immutable numeric GitHub repo IDs."""
+    names: list[str] = []
+    repo_ids: dict[str, int] = {}
+    for item in (raw_repos or []):
+        if not isinstance(item, dict):
+            continue
+        name = _str(item, "full_name")
+        if not dm.valid_repo(name):
+            continue
+        names.append(name)
+        rid = _int(item, "id")
+        if rid > 0:
+            repo_ids[name.lower()] = rid
+    return names, repo_ids
+
+
 @on("installation")
 async def _installation(ctx: EventContext) -> dict[str, Any]:
     inst = _int(ctx.payload, "installation", "id")
-    repos = [r for r in (ctx.payload.get("repositories") or []) if isinstance(r, dict)]
-    names = [n for n in (_str(r, "full_name") for r in repos) if dm.valid_repo(n)]
+    inst_obj = ctx.payload.get("installation") if isinstance(ctx.payload.get("installation"), dict) else {}
+    account_login = _str(inst_obj, "account", "login")
+    account_type = _str(inst_obj, "account", "type")
+    permissions = inst_obj.get("permissions") if isinstance(inst_obj.get("permissions"), dict) else None
+
+    names, repo_ids = _extract_repo_items(ctx.payload.get("repositories"))
+    existing = await asyncio.to_thread(tenancy.get_installation, inst) if inst > 0 else None
     to_remove: list[str] = []
-    for name in names:
-        if ctx.action in ("deleted", "suspend"):
+    evicted = 0
+
+    if ctx.action in ("deleted", "suspend"):
+        if inst > 0:
+            evicted = github_app.evict_installation_token(inst)
+        all_names: list[str] = list(names)
+        seen_low = {n.lower() for n in all_names}
+        if existing is not None:
+            for stored_repo in existing.repositories:
+                if stored_repo.lower() not in seen_low and dm.valid_repo(stored_repo):
+                    all_names.append(stored_repo)
+                    seen_low.add(stored_repo.lower())
+        if inst > 0 and existing is not None:
+            target_status = "deleted" if ctx.action == "deleted" else "suspended"
+            await asyncio.to_thread(tenancy.set_installation_status, inst, target_status)
+        for name in all_names:
             await asyncio.to_thread(github_app.forget_installation, name)
             if ctx.action == "deleted":
                 to_remove.append(name)
-        elif ctx.action in ("created", "unsuspend", "new_permissions_accepted"):
-            await asyncio.to_thread(github_app.remember_installation, name, inst)
+    elif ctx.action == "created":
+        # Never trust any unverified tenant_id in the webhook body; only refresh
+        # an already-bound installation record under its authoritative tenant_id.
+        active_ok = True
+        if inst > 0 and existing is not None:
+            if await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id):
+                active_ok = False
+            else:
+                await asyncio.to_thread(
+                    tenancy.bind_installation,
+                    inst,
+                    existing.tenant_id,
+                    account_login=account_login or existing.account_login,
+                    account_type=account_type or existing.account_type,
+                    permissions=permissions,
+                    repos=names if names else None,
+                    repo_ids=repo_ids or None,
+                )
+        if active_ok:
+            for name in names:
+                await asyncio.to_thread(github_app.remember_installation, name, inst)
+    elif ctx.action == "unsuspend":
+        updated = await asyncio.to_thread(tenancy.set_installation_status, inst, "active") if inst > 0 else None
+        if updated is None:
+            for name in names:
+                await asyncio.to_thread(github_app.remember_installation, name, inst)
+        elif updated.status == "active":
+            if names or repo_ids:
+                updated = await asyncio.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None) or updated
+            remember_set = list(dict.fromkeys([*names, *updated.repositories]))
+            for name in remember_set:
+                if dm.valid_repo(name):
+                    await asyncio.to_thread(github_app.remember_installation, name, inst)
+    elif ctx.action == "new_permissions_accepted":
+        active_ok = True
+        if inst > 0 and existing is not None:
+            if permissions is not None:
+                await asyncio.to_thread(tenancy.update_installation_permissions, inst, permissions)
+            if names or repo_ids:
+                await asyncio.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None)
+            active_ok = (
+                existing.status == "active"
+                and not await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
+            )
+        if active_ok:
+            for name in names:
+                await asyncio.to_thread(github_app.remember_installation, name, inst)
+
     sync_out = (
         await asyncio.to_thread(sync_installed_repos_to_agents, [], to_remove)
         if to_remove
         else {}
     )
-    return {"repos": len(names), **({"auto_configured": sync_out} if sync_out else {})}
+    out: dict[str, Any] = {"repos": len(names)}
+    if evicted:
+        out["tokens_evicted"] = evicted
+    if sync_out:
+        out["auto_configured"] = sync_out
+    return out
 
 
 @on("installation_repositories")
 async def _installation_repositories(ctx: EventContext) -> dict[str, Any]:
     inst = _int(ctx.payload, "installation", "id")
-    added = [n for n in (_str(r, "full_name") for r in (ctx.payload.get("repositories_added") or []) if isinstance(r, dict)) if dm.valid_repo(n)]
-    removed = [n for n in (_str(r, "full_name") for r in (ctx.payload.get("repositories_removed") or []) if isinstance(r, dict)) if dm.valid_repo(n)]
-    for name in added:
-        await asyncio.to_thread(github_app.remember_installation, name, inst)
-    for name in removed:
-        await asyncio.to_thread(github_app.forget_installation, name)
+    added, added_ids = _extract_repo_items(ctx.payload.get("repositories_added"))
+    removed, removed_ids = _extract_repo_items(ctx.payload.get("repositories_removed"))
+    existing = await asyncio.to_thread(tenancy.get_installation, inst) if inst > 0 else None
+
+    if added:
+        if inst > 0 and existing is not None:
+            await asyncio.to_thread(tenancy.add_installation_repos, inst, added, added_ids or None)
+        active_ok = existing is None or (
+            existing.status == "active"
+            and not await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
+        )
+        if active_ok:
+            for name in added:
+                await asyncio.to_thread(github_app.remember_installation, name, inst)
+    if removed:
+        if inst > 0 and existing is not None:
+            await asyncio.to_thread(tenancy.remove_installation_repos, inst, removed, removed_ids or None)
+        for name in removed:
+            await asyncio.to_thread(github_app.forget_installation, name)
     sync_out = (
         await asyncio.to_thread(sync_installed_repos_to_agents, [], removed)
         if removed
         else {}
     )
     return {"added": len(added), "removed": len(removed), **({"auto_configured": sync_out} if sync_out else {})}
+
+
+def _old_repo_from_repository_event(payload: dict[str, Any], action: str, new_repo: str, repo_id: int | None) -> str:
+    """Derive the prior ``owner/name`` for a ``repository`` rename/transfer webhook."""
+    explicit = _str(payload, "changes", "repository", "full_name", "from")
+    if dm.valid_repo(explicit):
+        return explicit
+    if action == "renamed":
+        old_short = _str(payload, "changes", "repository", "name", "from")
+        if old_short and "/" in new_repo:
+            owner = new_repo.split("/", 1)[0]
+            candidate = f"{owner}/{old_short}"
+            if dm.valid_repo(candidate):
+                return candidate
+    elif action == "transferred":
+        old_owner = (
+            _str(payload, "changes", "owner", "from", "organization", "login")
+            or _str(payload, "changes", "owner", "from", "user", "login")
+        )
+        if old_owner and "/" in new_repo:
+            short = new_repo.split("/", 1)[1]
+            candidate = f"{old_owner}/{short}"
+            if dm.valid_repo(candidate):
+                return candidate
+    if repo_id:
+        id_rec = store.rget_json(f"ghrepo-id:{int(repo_id)}")
+        if isinstance(id_rec, dict):
+            prev = str(id_rec.get("repo") or "")
+            if dm.valid_repo(prev):
+                return prev
+    return ""
+
+
+def _replace_agent_repo_target(old_repo: str, new_repo: str, *, owner_tenant_id: str | None = None) -> dict[str, Any]:
+    """Replace an explicit repo target on a verified same-installation rename for the owning tenant's agents,
+    while removing the old name from any other tenant's agents."""
+    old_low = old_repo.strip().lower()
+    new_clean = new_repo.strip()
+    new_low = new_clean.lower()
+    if not old_low or not new_clean or old_low == new_low:
+        return {}
+    scoped_owner = tenancy.sanitize_tenant_id(owner_tenant_id) if owner_tenant_id else ""
+    replaced_agents = 0
+    removed_agents = 0
+    with store.key_lock("agent-auto-config"):
+        keys = sorted(store.rkeys("agent:*"))
+        recs = store.rget_json_many(keys) if keys else []
+        for k, ag in zip(keys, recs):
+            if not isinstance(ag, dict):
+                continue
+            targets = ag.get("target_repos")
+            if not isinstance(targets, list) or not targets:
+                continue
+            if not any(isinstance(r, str) and r.strip().lower() == old_low for r in targets):
+                continue
+            ag_tid = tenancy.sanitize_tenant_id(str(ag.get("tenant_id") or "default"))
+            keep_new = (not scoped_owner) or (ag_tid == scoped_owner)
+            new_targets: list[str] = []
+            seen: set[str] = set()
+            for r in targets:
+                if not isinstance(r, str):
+                    continue
+                rl = r.strip().lower()
+                if rl == old_low:
+                    if keep_new and new_low not in seen:
+                        new_targets.append(new_clean)
+                        seen.add(new_low)
+                elif rl and rl not in seen:
+                    new_targets.append(r)
+                    seen.add(rl)
+            ag["target_repos"] = new_targets
+            store.rset_json(k, ag)
+            if keep_new:
+                replaced_agents += 1
+            else:
+                removed_agents += 1
+    return {
+        "renamed_from": old_repo,
+        "renamed_to": new_clean,
+        "replaced_agents": replaced_agents,
+        "removed_agents": removed_agents,
+    }
+
+
+_REPO_OWNERSHIP_ACTIONS = frozenset({"renamed", "transferred", "deleted"})
+
+
+@on("repository")
+async def _repository(ctx: EventContext) -> dict[str, Any]:
+    """Handle repository lifecycle webhooks (rename, transfer, delete, archive, visibility)."""
+    if ctx.action in _REPO_OWNERSHIP_ACTIONS and ctx.auth_source == "repo":
+        log.warning("events: rejecting repository/%s authenticated only with repo secret", ctx.action)
+        return {"skipped": "app-auth-required", "action": ctx.action}
+    repo_obj = ctx.payload.get("repository") if isinstance(ctx.payload.get("repository"), dict) else {}
+    repo_name = _str(repo_obj, "full_name")
+    repo_name = repo_name if dm.valid_repo(repo_name) else ""
+    repo_id = _int(repo_obj, "id") or None
+    inst_id = _int(ctx.payload, "installation", "id") or None
+
+    if ctx.action == "renamed":
+        old_repo = await asyncio.to_thread(_old_repo_from_repository_event, ctx.payload, "renamed", repo_name, repo_id)
+        target_inst = inst_id
+        if target_inst is None and old_repo:
+            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
+            if isinstance(prev_map, dict) and prev_map.get("installation_id"):
+                target_inst = prev_map.get("installation_id")
+        if target_inst is None and repo_id:
+            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            if isinstance(prev_id, dict) and prev_id.get("installation_id"):
+                target_inst = prev_id.get("installation_id")
+
+        transfer = await asyncio.to_thread(
+            tenancy.handle_repo_transfer,
+            old_repo,
+            repo_name,
+            repo_id=repo_id,
+            new_installation_id=target_inst,
+        )
+        if old_repo:
+            await asyncio.to_thread(github_app.forget_installation, old_repo)
+        if transfer.get("rebound") and transfer.get("new_installation_id") and repo_name:
+            await asyncio.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
+        elif repo_name:
+            await asyncio.to_thread(github_app.forget_installation, repo_name)
+        same_inst_rebind = bool(
+            transfer.get("rebound")
+            and repo_name
+            and transfer.get("new_installation_id") is not None
+            and transfer.get("old_installation_id") == transfer.get("new_installation_id")
+            and transfer.get("new_tenant_id")
+            and (
+                not transfer.get("old_tenant_id")
+                or transfer.get("old_tenant_id") == transfer.get("new_tenant_id")
+            )
+        )
+        if old_repo and old_repo.lower() != repo_name.lower():
+            if same_inst_rebind:
+                sync_out = await asyncio.to_thread(
+                    _replace_agent_repo_target,
+                    old_repo,
+                    repo_name,
+                    owner_tenant_id=str(transfer.get("new_tenant_id") or ""),
+                )
+            else:
+                sync_out = await asyncio.to_thread(sync_installed_repos_to_agents, [], [old_repo])
+        else:
+            sync_out = {}
+        out: dict[str, Any] = {"old_repo": old_repo, "new_repo": repo_name, "transfer": transfer}
+        if sync_out:
+            out["auto_configured"] = sync_out
+        return out
+
+    if ctx.action == "transferred":
+        old_repo = await asyncio.to_thread(
+            _old_repo_from_repository_event, ctx.payload, "transferred", repo_name, repo_id
+        )
+        prev_inst_id: int | None = None
+        if old_repo:
+            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
+            if isinstance(prev_map, dict) and prev_map.get("installation_id"):
+                try:
+                    prev_inst_id = int(prev_map["installation_id"])
+                except (TypeError, ValueError):
+                    prev_inst_id = None
+        if prev_inst_id is None and repo_id:
+            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            if isinstance(prev_id, dict) and prev_id.get("installation_id"):
+                try:
+                    prev_inst_id = int(prev_id["installation_id"])
+                except (TypeError, ValueError):
+                    prev_inst_id = None
+
+        # Cross-owner transfer: never let the old owner's installation carry over
+        # onto the new owner's repository.
+        old_owner = old_repo.split("/", 1)[0].lower() if "/" in old_repo else ""
+        new_owner = repo_name.split("/", 1)[0].lower() if "/" in repo_name else ""
+        target_inst: int | None = inst_id
+        if target_inst is not None and prev_inst_id is not None and target_inst == prev_inst_id:
+            if old_owner and new_owner and old_owner != new_owner:
+                target_inst = None
+        if target_inst is not None and new_owner:
+            cand = await asyncio.to_thread(tenancy.get_installation, target_inst)
+            if cand is not None and cand.account_login and cand.account_login.lower() != new_owner:
+                target_inst = None
+
+        transfer = await asyncio.to_thread(
+            tenancy.handle_repo_transfer,
+            old_repo,
+            repo_name,
+            repo_id=repo_id,
+            new_installation_id=target_inst,
+        )
+        if old_repo:
+            await asyncio.to_thread(github_app.forget_installation, old_repo)
+        if transfer.get("rebound") and transfer.get("new_installation_id") and repo_name:
+            await asyncio.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
+        else:
+            if repo_name:
+                await asyncio.to_thread(github_app.forget_installation, repo_name)
+            if prev_inst_id is not None:
+                github_app.evict_installation_token(prev_inst_id)
+
+        detach = [r for r in (old_repo, None if transfer.get("rebound") else repo_name) if r]
+        sync_out = await asyncio.to_thread(sync_installed_repos_to_agents, [], detach) if detach else {}
+        out = {"old_repo": old_repo, "new_repo": repo_name, "transfer": transfer}
+        if sync_out:
+            out["auto_configured"] = sync_out
+        return out
+
+    if ctx.action == "deleted":
+        if repo_name:
+            await asyncio.to_thread(github_app.forget_installation, repo_name)
+        owner_inst = inst_id
+        if owner_inst is None and repo_name:
+            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{repo_name.lower()}")
+            if isinstance(prev_map, dict) and prev_map.get("installation_id"):
+                owner_inst = prev_map.get("installation_id")
+        if owner_inst is None and repo_id:
+            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            if isinstance(prev_id, dict) and prev_id.get("installation_id"):
+                owner_inst = prev_id.get("installation_id")
+        if owner_inst is not None and repo_name:
+            await asyncio.to_thread(
+                tenancy.remove_installation_repos,
+                owner_inst,
+                [repo_name],
+                {repo_name.lower(): repo_id} if repo_id else None,
+            )
+        elif repo_name:
+            await asyncio.to_thread(
+                tenancy.handle_repo_transfer,
+                repo_name,
+                "",
+                repo_id=repo_id,
+                new_installation_id=None,
+            )
+        sync_out = (
+            await asyncio.to_thread(sync_installed_repos_to_agents, [], [repo_name])
+            if repo_name
+            else {}
+        )
+        out = {"repo": repo_name, "removed": bool(repo_name)}
+        if sync_out:
+            out["auto_configured"] = sync_out
+        return out
+
+    if ctx.action == "archived":
+        if repo_name:
+            await asyncio.to_thread(store.rdelete, dm.repo_config_key(repo_name))
+        return {"repo": repo_name, "archived": True}
+
+    if ctx.action in ("privatized", "publicized"):
+        if repo_name:
+            await asyncio.to_thread(store.rdelete, dm.repo_config_key(repo_name))
+        return {"repo": repo_name, "private": ctx.action == "privatized"}
+
+    return {"repo": repo_name, "skipped": "unhandled-action"}
 
 
 @on("pull_request")
