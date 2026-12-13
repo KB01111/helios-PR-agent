@@ -31,6 +31,23 @@ export const DEFAULT_TUNING: DispatchTuning = {
 const GIVE_UP_GRACE_MS = 24 * 60 * 60 * 1000;
 
 export const DISPATCH_TASK_NAME = "pragent.dispatch-run";
+export const WORKFLOW_TICK_TASK_NAME = "pragent.workflow-tick";
+
+export interface WorkflowTickInput {
+  readonly taskId: string;
+  /** Epoch ms after which the workflow tick job is abandoned and the backend is notified. */
+  readonly deadline: number;
+}
+
+export type WorkflowTickTaskState = {
+  readonly phase: "tick";
+  readonly errors: number;
+  readonly giveUp?: string;
+};
+
+export type WorkflowTickResult = {
+  readonly status: "done" | "failed" | "missing" | "superseded" | "cancelled" | "gave_up" | "aborted";
+};
 
 /**
  * One durable task per PR Agent run. It owns *delivery*, not the review itself: it keeps asking the backend to make
@@ -87,6 +104,91 @@ export function createDispatchTask(backend: BackendClient, tuning: DispatchTunin
             return done({ status: "missing" });
           default: // started | running | busy: look again shortly
             return runtime.sleepUntil(runtime.now() + tuning.pollMs, { phase: "ensure", errors: 0 }, context);
+        }
+      },
+    },
+    abort: (_task, runtime, context) =>
+      runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { status: "aborted" } } }), context),
+  });
+}
+
+/**
+ * One durable tick task per Helios workflow task. Polls `backend.tickWorkflow(taskId)`
+ * while the workflow reports started | running | busy | waiting, terminates on
+ * done | failed | missing | superseded | cancelled, and invokes `backend.giveUpWorkflow`
+ * after repeated transport failures or deadline expiry.
+ */
+export function createWorkflowTickTask(backend: BackendClient, tuning: DispatchTuning = DEFAULT_TUNING) {
+  return defineTask<WorkflowTickInput, WorkflowTickTaskState, WorkflowTickResult>({
+    name: WORKFLOW_TICK_TASK_NAME,
+    version: 1,
+    initial: () => ({ phase: "tick", errors: 0 }),
+    phases: {
+      tick: async (task, runtime, context) => {
+        const { taskId, deadline } = task.input;
+        const errors = task.state.checkpoint.errors;
+        const done = (result: WorkflowTickResult) =>
+          runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
+
+        const abandon =
+          task.state.checkpoint.giveUp ??
+          (runtime.now() >= deadline ? "durable workflow exceeded its deadline" : undefined);
+        if (abandon !== undefined) {
+          try {
+            if (backend.giveUpWorkflow) {
+              await backend.giveUpWorkflow(taskId, abandon);
+            }
+            return done({ status: "gave_up" });
+          } catch {
+            if (runtime.now() >= deadline + GIVE_UP_GRACE_MS) return done({ status: "gave_up" });
+            const next = errors + 1;
+            return runtime.sleepUntil(
+              runtime.now() + tuning.backoffMs(next),
+              { phase: "tick", errors: next, giveUp: abandon },
+              context,
+            );
+          }
+        }
+
+        let state;
+        try {
+          if (!backend.tickWorkflow) {
+            throw new Error("backend client does not implement tickWorkflow");
+          }
+          state = await backend.tickWorkflow(taskId);
+        } catch {
+          const next = errors + 1;
+          if (next >= tuning.maxErrors) {
+            return runtime.sleepUntil(
+              runtime.now() + tuning.backoffMs(next),
+              { phase: "tick", errors: next, giveUp: "backend unreachable from the durable worker" },
+              context,
+            );
+          }
+          return runtime.sleepUntil(
+            runtime.now() + tuning.backoffMs(next),
+            { phase: "tick", errors: next },
+            context,
+          );
+        }
+
+        switch (state) {
+          case "done":
+            return done({ status: "done" });
+          case "failed":
+            return done({ status: "failed" });
+          case "missing":
+            return done({ status: "missing" });
+          case "superseded":
+            return done({ status: "superseded" });
+          case "cancelled":
+            return done({ status: "cancelled" });
+          default: // started | running | busy | waiting: poll again shortly
+            return runtime.sleepUntil(
+              runtime.now() + tuning.pollMs,
+              { phase: "tick", errors: 0 },
+              context,
+            );
         }
       },
     },

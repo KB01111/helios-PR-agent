@@ -50,6 +50,7 @@ class RepairOutcome(BaseModel):
     #: failure signal, not an absence of evidence.
     independent_verification: bool | None = None
     human_required: bool = False
+    human_reason: str | None = None
     budget_exhausted: bool = False
     remaining_open: int = 0  # confirmed findings still open after this iteration
 
@@ -196,7 +197,8 @@ class RepairLoop:
 
         # 1. Human escalation beats everything.
         if outcome.human_required:
-            return self._decision(LoopAction.ESCALATE_HUMAN, "human_required", iteration)
+            reason = str(outcome.human_reason or "").strip() or "human_required"
+            return self._decision(LoopAction.ESCALATE_HUMAN, reason, iteration)
 
         # 2. Outcome was produced against a head that is no longer current.
         if self._current_head is not None and str(outcome.head_sha) != self._current_head:

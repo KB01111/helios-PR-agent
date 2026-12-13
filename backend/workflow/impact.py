@@ -13,12 +13,19 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .code_graph import (
+    CPP_EXTS,
+    CSHARP_EXTS,
+    RUST_EXTS,
+    CodeGraph,
+)
 from .context import IndexCoverage
 
 __all__ = ["FileImpact", "ImpactReport", "analyze_impact", "classify_path"]
 
 PY_EXTS = (".py",)
 TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+HEURISTIC_EXTRA_EXTS = RUST_EXTS + CSHARP_EXTS + CPP_EXTS
 TRANSITIVE_CAP = 20
 
 _IMPORT_FROM_RE = re.compile(r"""from\s+['"]([^'"]+)['"]""")
@@ -40,6 +47,7 @@ class FileImpact:
     importers_direct: list[str] = field(default_factory=list)
     importers_transitive: list[str] = field(default_factory=list)
     matched_tests: list[str] = field(default_factory=list)
+    precision: str = "unknown"
 
 
 @dataclass
@@ -52,6 +60,8 @@ class ImpactReport:
     )
     warnings: list[str] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
+    graph_coverage: dict[str, Any] = field(default_factory=dict)
+    sensitive_surfaces: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _classify(path: str) -> tuple[str, set[str]]:
@@ -59,7 +69,8 @@ def _classify(path: str) -> tuple[str, set[str]]:
     stem = posixpath.basename(p)
     flags: set[str] = set()
     if ("/tests/" in p or p.startswith("tests/") or stem.startswith("test_")
-            or stem.endswith("_test.py") or ".test." in p or ".spec." in p
+            or stem.endswith(("_test.py", "_test.rs", "_test.cpp", "_test.cc", "tests.cs", "test.cs"))
+            or ".test." in p or ".spec." in p
             or stem in ("conftest.py",)):
         flags.add("test")
     if "/docs/" in p or p.startswith("docs/") or p.endswith((".md", ".rst")):
@@ -280,16 +291,24 @@ def analyze_impact(
     *,
     changed_paths: Any = None,
     total_files: int | None = None,
+    allow_heuristic_languages: bool = False,
+    graph: CodeGraph | None = None,
 ) -> ImpactReport:
     texts = dict(file_texts or {})
     changed = list(changed_paths) if changed_paths is not None else list(texts.keys())
     total = int(total_files) if total_files is not None else len(texts)
     warnings: list[str] = []
 
+    cg = graph if graph is not None else CodeGraph()
+    cg.update_files(texts)
+    cg_edges = cg.import_edges()
+
     parse_errors: list[str] = []
     unsupported: list[str] = []
+    heuristic_extra: list[str] = []
     symbols_by: dict[str, list[str]] = {}
     imports_by: dict[str, list[str]] = {}
+    precision_by: dict[str, str] = {}
     edges: dict[str, set[str]] = {p: set() for p in texts}  # importer -> importees
     path_index = _PathIndex(texts.keys())
 
@@ -299,9 +318,11 @@ def analyze_impact(
         if low.endswith(PY_EXTS):
             try:
                 symbols, imports, rel = _parse_python(text)
+                precision_by[path] = "precise"
             except SyntaxError:
                 parse_errors.append(path)
                 symbols, imports, rel = [], [], []
+                precision_by[path] = "unknown"
             symbols_by[path] = symbols
             imports_by[path] = imports
             edges[path] = _resolve_py(imports, rel, path, path_index)
@@ -309,18 +330,29 @@ def analyze_impact(
             symbols, imports = _parse_ts(text)
             symbols_by[path] = symbols
             imports_by[path] = imports
+            precision_by[path] = "heuristic"
             edges[path] = _resolve_ts(imports, path, path_index, warnings)
+        elif low.endswith(HEURISTIC_EXTRA_EXTS):
+            entry = cg.get_entry(path)
+            symbols_by[path] = entry.symbol_names if entry is not None else []
+            imports_by[path] = list(entry.imports) if entry is not None else []
+            precision_by[path] = entry.precision if entry is not None else "heuristic"
+            edges[path] = set(cg_edges.get(path, set()))
+            heuristic_extra.append(path)
         else:
             unsupported.append(path)
             symbols_by[path] = []
             imports_by[path] = []
+            precision_by[path] = "unknown"
 
     missing_changed = sorted(set(changed) - set(texts))
+    heuristic_blocks_complete = bool(heuristic_extra) and not allow_heuristic_languages
     complete = (
         bool(texts)
         and total <= len(texts)
         and not parse_errors
         and not unsupported
+        and not heuristic_blocks_complete
         and not missing_changed
     )
     if not texts:
@@ -332,6 +364,11 @@ def analyze_impact(
         warnings.append(f"index truncated: {len(texts)} of {total} files indexed")
     for p in parse_errors:
         warnings.append(f"parse error: {p}")
+    for p in heuristic_extra:
+        if heuristic_blocks_complete:
+            warnings.append(
+                f"heuristic-only language indexing (partial cross-module coverage): {p}"
+            )
     for p in unsupported:
         warnings.append(f"unsupported file kind (not indexed for imports/symbols): {p}")
     for p in missing_changed:
@@ -380,8 +417,13 @@ def analyze_impact(
         kind, _flags = _classify(path)
         matched: list[str] = []
         if kind != "test":
-            matched = sorted(t for t in test_paths
-                             if _test_matches(path, t, texts, edges, transitive))
+            matched_set = {
+                t for t in test_paths
+                if _test_matches(path, t, texts, edges, transitive)
+            }
+            if path.lower().endswith(HEURISTIC_EXTRA_EXTS):
+                matched_set.update(cg.tests_covering(path))
+            matched = sorted(matched_set)
         files.append(FileImpact(
             path=path,
             kind=kind,
@@ -390,6 +432,7 @@ def analyze_impact(
             importers_direct=[] if not complete else sorted(direct.get(path, [])),
             importers_transitive=[] if not complete else transitive.get(path, []),
             matched_tests=matched,
+            precision=precision_by.get(path, "unknown"),
         ))
 
     # Deterministic risk scoring.
@@ -468,4 +511,6 @@ def analyze_impact(
         coverage=coverage,
         warnings=warnings,
         summary=summary,
+        graph_coverage=cg.coverage_summary(),
+        sensitive_surfaces=cg.touches_sensitive_surface(changed),
     )

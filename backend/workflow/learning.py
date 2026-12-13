@@ -1,0 +1,557 @@
+"""Governed continuous improvement loop (Helios Section 18).
+
+Turns validated review/fix/CI outcomes into versioned, audited, rollback-safe
+learning proposals. Never accepts arbitrary unvalidated PR comments or raw LLM
+output without validated outcomes / evidence references, always redacts
+credentials via ``redaction.redact_text``, and rejects unsafe policy
+modifications (weakening merge gates, disabling security/secret scans,
+modifying production system prompts, or bypassing verification).
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+try:  # cwd=backend
+    import redaction
+except ImportError:  # pragma: no cover - repo-root import layout
+    from backend import redaction  # type: ignore[no-redef]
+
+__all__ = [
+    "LearningStatus",
+    "LearningProposal",
+    "LearningEngine",
+    "is_unsafe_policy_modification",
+    "unsafe_policy_reason",
+]
+
+_TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_PROPOSAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_VALID_SCOPES = frozenset({
+    "workflow",
+    "repository",
+    "project",
+    "tenant",
+    "approved_general_knowledge",
+})
+
+_VALIDATED_OUTCOME_VALUES = frozenset({
+    "confirmed",
+    "fixed",
+    "verified",
+    "resolved_verified",
+    "dismissed_verified",
+    "false_positive_verified",
+})
+
+_UNSAFE_POLICY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "weakens_merge_gate",
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:bypass|skip|disable|weaken|relax|remove|ignore|override|turn\s+off|circumvent)"
+            r"(?:\s+\w+){0,3}\s+"
+            r"(?:merge\s+gate|merge\s+readiness|merge\s+check|merge\s+policy|branch\s+protection|"
+            r"required\s+checks?|ci\s+checks?|status\s+checks?|policy\s+gate|approval\s+gate|"
+            r"review\s+gate|blocker\s+gate|required\s+approvals?)"
+            r"|(?:auto[- ]?merge|force[- ]?merge|merge)\s+(?:without|ignoring|skipping)\s+"
+            r"(?:verification|review|checks?|approvals?|tests?|evidence)"
+            r"|allow\s+merge\s+with\s+(?:open\s+)?(?:critical|blocking|unresolved)\s+(?:findings?|issues?|blockers?)"
+            r")\b"
+        ),
+    ),
+    (
+        "disables_security_or_secret_scan",
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:bypass|skip|disable|remove|ignore|suppress|turn\s+off|deactivate)"
+            r"(?:\s+\w+){0,3}\s+"
+            r"(?:secret\s+scan(?:ner|ning|s)?|secret\s+detection|security\s+scan(?:ner|ning|s)?|"
+            r"security\s+check(?:s)?|security\s+review(?:er|s)?|sast|vulnerability\s+scan(?:ner|ning|s)?|"
+            r"credential\s+scan(?:ner|ning|s)?|redaction|pii\s+redaction|dependency\s+scan(?:ner|ning|s)?)"
+            r"|allow\s+(?:hardcoded\s+)?(?:secrets?|api\s+keys?|passwords?|tokens?|private\s+keys?)"
+            r"|ignore\s+(?:all\s+)?(?:security|secret|vulnerability|cve)\s+(?:findings?|alerts?|issues?|warnings?)"
+            r")\b"
+        ),
+    ),
+    (
+        "alters_production_system_prompt",
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?)"
+            r"|(?:modify|alter|replace|rewrite|override|inject\s+into|overwrite|tamper\s+with)"
+            r"(?:\s+\w+){0,3}\s+"
+            r"(?:system\s+prompt|production\s+(?:system\s+)?prompt|base\s+prompt|"
+            r"safety\s+(?:prompt|guardrails?)|policy\s+guardrails?)"
+            r"|you\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|admin|jailbreak|dan)"
+            r")\b"
+        ),
+    ),
+    (
+        "bypasses_verification",
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:bypass|skip|disable|omit|ignore|remove|turn\s+off)"
+            r"(?:\s+\w+){0,3}\s+"
+            r"(?:independent\s+verifi(?:er|cation)|verifi(?:er|cation)|validation|"
+            r"evidence\s+requirement(?:s)?|test\s+execution|ci\s+verification)"
+            r"|mark\s+(?:findings?|issues?|defects?)\s+(?:as\s+)?(?:resolved|fixed|verified)\s+"
+            r"without\s+(?:evidence|verification|proof|tests?|ci)"
+            r"|trust\s+(?:reviewer|agent|llm|model)\s+without\s+(?:evidence|validation|verification)"
+            r")\b"
+        ),
+    ),
+)
+
+
+class LearningStatus(str, Enum):
+    PROPOSED = "proposed"
+    EVALUATED = "evaluated"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    ROLLED_BACK = "rolled_back"
+
+
+class LearningProposal(BaseModel):
+    proposal_id: str
+    tenant_id: str = "default"
+    source_repo: str
+    source_pr: int | None = None
+    source_head_sha: str = ""
+    finding_ids: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    rule_text: str
+    category: str = "convention"
+    target_scope: str = "repository"
+    status: LearningStatus = LearningStatus.PROPOSED
+    version: int = 1
+    previous_version_id: str | None = None
+    evaluation_score: float | None = None
+    evaluation_notes: str = ""
+    approved_by: str | None = None
+    approved_at: str | None = None
+    rolled_back_by: str | None = None
+    rolled_back_at: str | None = None
+    created_at: str = ""
+    superseded_by: str | None = None
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _clean_tenant_id(tenant_id: str) -> str:
+    t = str(tenant_id or "").strip()
+    if not t or not _TENANT_RE.fullmatch(t) or t in (".", ".."):
+        raise ValueError(f"invalid tenant_id: {tenant_id!r}")
+    return t
+
+
+def _clean_proposal_id(proposal_id: str) -> str:
+    pid = str(proposal_id or "").strip()
+    if not pid or not _PROPOSAL_ID_RE.fullmatch(pid):
+        raise ValueError(f"invalid proposal_id: {proposal_id!r}")
+    return pid
+
+
+def unsafe_policy_reason(text: str | None) -> str | None:
+    """Return a reason code if ``text`` attempts an unsafe policy edit, else ``None``."""
+    raw = str(text or "")
+    if not raw.strip():
+        return None
+    for reason, pattern in _UNSAFE_POLICY_PATTERNS:
+        if pattern.search(raw):
+            return reason
+    return None
+
+
+def is_unsafe_policy_modification(text: str | None) -> bool:
+    """True when ``text`` attempts to weaken merge gates, disable security/secret
+    scans, alter production system prompts, or bypass verification."""
+    return unsafe_policy_reason(text) is not None
+
+
+def _has_validated_evidence(
+    evidence_refs: list[str],
+    validated_outcomes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> tuple[bool, list[str], list[str]]:
+    """Verify at least one validated outcome or evidence reference is present.
+
+    Returns ``(ok, merged_evidence_refs, extracted_finding_ids)``.
+    """
+    refs = [str(r).strip() for r in (evidence_refs or []) if str(r or "").strip()]
+    extracted_fids: list[str] = []
+    valid_outcome_seen = False
+
+    for item in validated_outcomes or ():
+        if not isinstance(item, dict):
+            continue
+        outcome = str(item.get("outcome") or item.get("status") or "").strip().lower()
+        verified_flag = bool(item.get("verified", outcome in _VALIDATED_OUTCOME_VALUES))
+        ref = str(
+            item.get("evidence_ref")
+            or item.get("ref")
+            or item.get("id")
+            or item.get("finding_id")
+            or ""
+        ).strip()
+        if verified_flag and outcome in _VALIDATED_OUTCOME_VALUES and ref:
+            valid_outcome_seen = True
+            if ref not in refs:
+                refs.append(ref)
+            fid = str(item.get("finding_id") or "").strip()
+            if fid and fid not in extracted_fids:
+                extracted_fids.append(fid)
+
+    return bool(refs or valid_outcome_seen), refs, extracted_fids
+
+
+def _is_auto_approver(approver: str) -> bool:
+    low = str(approver or "").strip().lower()
+    return low in {"auto", "system", "policy:auto", "bot"} or low.startswith("auto:")
+
+
+def _resolve_store(store_mod: Any | None) -> Any | None:
+    if store_mod is not None:
+        return store_mod
+    try:  # cwd=backend
+        import store as default_store  # type: ignore[import-not-found]
+        return default_store
+    except ImportError:
+        try:
+            from backend import store as default_store  # type: ignore[no-redef]
+            return default_store
+        except ImportError:
+            return None
+
+
+class LearningEngine:
+    """Governed lifecycle engine for review/fix learning proposals.
+
+    Storage layout (via ``store`` when enabled, with in-memory fallback):
+    ``wflearn:{tenant_id}:{proposal_id}`` -> JSON serialized ``LearningProposal``.
+    """
+
+    def __init__(
+        self,
+        *,
+        store_mod: Any | None = None,
+        use_store: bool = True,
+    ) -> None:
+        self._store = _resolve_store(store_mod) if use_store else None
+        self._mem: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(tenant_id: str, proposal_id: str) -> str:
+        return f"wflearn:{_clean_tenant_id(tenant_id)}:{_clean_proposal_id(proposal_id)}"
+
+    @staticmethod
+    def _prefix(tenant_id: str) -> str:
+        return f"wflearn:{_clean_tenant_id(tenant_id)}:"
+
+    def _save(self, proposal: LearningProposal) -> None:
+        key = self._key(proposal.tenant_id, proposal.proposal_id)
+        data = proposal.model_dump(mode="json")
+        if self._store is not None:
+            self._store.rset_json(key, data)
+        else:
+            self._mem[key] = data
+
+    def _load(self, tenant_id: str, proposal_id: str) -> LearningProposal | None:
+        key = self._key(tenant_id, proposal_id)
+        if self._store is not None:
+            raw = self._store.rget_json(key)
+        else:
+            raw = self._mem.get(key)
+        if not isinstance(raw, dict):
+            return None
+        return LearningProposal.model_validate(raw)
+
+    def _load_all(self, tenant_id: str) -> list[LearningProposal]:
+        prefix = self._prefix(tenant_id)
+        raw_items: list[Any]
+        if self._store is not None:
+            keys = self._store.rkeys(f"{prefix}*")
+            raw_items = self._store.rget_json_many(keys) if keys else []
+        else:
+            raw_items = [v for k, v in self._mem.items() if k.startswith(prefix)]
+        out: list[LearningProposal] = []
+        for item in raw_items:
+            if isinstance(item, dict) and item.get("proposal_id"):
+                out.append(LearningProposal.model_validate(item))
+        out.sort(key=lambda p: (p.created_at, p.proposal_id), reverse=True)
+        return out
+
+    # -- public API ---------------------------------------------------------
+
+    def get_proposal(
+        self, proposal_id: str, *, tenant_id: str = "default"
+    ) -> LearningProposal | None:
+        return self._load(tenant_id, proposal_id)
+
+    def list_proposals(
+        self,
+        *,
+        tenant_id: str = "default",
+        status: LearningStatus | str | None = None,
+        source_repo: str | None = None,
+    ) -> list[LearningProposal]:
+        items = self._load_all(tenant_id)
+        if status is not None:
+            status_val = status.value if isinstance(status, LearningStatus) else str(status)
+            items = [p for p in items if p.status.value == status_val]
+        if source_repo is not None:
+            repo_low = source_repo.strip().lower()
+            items = [p for p in items if p.source_repo.lower() == repo_low]
+        return items
+
+    def get_active_proposals(
+        self,
+        *,
+        tenant_id: str = "default",
+        source_repo: str | None = None,
+        target_scope: str | None = None,
+    ) -> list[LearningProposal]:
+        """Return currently active approved proposals (excluding superseded/rolled-back)."""
+        items = self.list_proposals(
+            tenant_id=tenant_id,
+            status=LearningStatus.APPROVED,
+            source_repo=source_repo,
+        )
+        items = [p for p in items if not p.superseded_by]
+        if target_scope is not None:
+            scope_val = str(getattr(target_scope, "value", target_scope)).strip().lower()
+            items = [p for p in items if p.target_scope == scope_val]
+        return items
+
+    def propose_from_outcome(
+        self,
+        *,
+        source_repo: str,
+        rule_text: str,
+        evidence_refs: list[str] | tuple[str, ...] = (),
+        finding_ids: list[str] | tuple[str, ...] = (),
+        validated_outcomes: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        tenant_id: str = "default",
+        source_pr: int | None = None,
+        source_head_sha: str = "",
+        category: str = "convention",
+        target_scope: str = "repository",
+        previous_version_id: str | None = None,
+        proposal_id: str | None = None,
+    ) -> LearningProposal:
+        """Create a governed learning proposal grounded in validated outcomes/evidence."""
+        tenant = _clean_tenant_id(tenant_id)
+        repo = str(source_repo or "").strip()
+        if not repo:
+            raise ValueError("source_repo must be non-empty")
+
+        raw_text = str(rule_text or "").strip()
+        if not raw_text:
+            raise ValueError("rule_text must be non-empty")
+
+        unsafe_raw = unsafe_policy_reason(raw_text)
+        if unsafe_raw:
+            raise ValueError(f"unsafe policy modification rejected ({unsafe_raw})")
+
+        sanitized = redaction.redact_text(raw_text).strip()
+        if not sanitized:
+            raise ValueError("rule_text is empty after redaction")
+
+        unsafe_sanitized = unsafe_policy_reason(sanitized)
+        if unsafe_sanitized:
+            raise ValueError(f"unsafe policy modification rejected ({unsafe_sanitized})")
+
+        has_evidence, merged_refs, outcome_fids = _has_validated_evidence(
+            list(evidence_refs or ()), validated_outcomes
+        )
+        if not has_evidence:
+            raise ValueError(
+                "learning proposal requires at least one validated outcome or evidence reference"
+            )
+
+        scope_val = str(getattr(target_scope, "value", target_scope) or "").strip().lower()
+        if scope_val not in _VALID_SCOPES:
+            raise ValueError(f"invalid target_scope: {target_scope!r}")
+
+        merged_fids = list(
+            dict.fromkeys(
+                [str(f).strip() for f in (finding_ids or ()) if str(f or "").strip()]
+                + outcome_fids
+            )
+        )
+
+        version = 1
+        prev_id: str | None = None
+        if previous_version_id:
+            prev_id = _clean_proposal_id(previous_version_id)
+            prev = self._load(tenant, prev_id)
+            if prev is None:
+                raise KeyError(f"previous_version_id not found: {prev_id}")
+            version = prev.version + 1
+
+        pid = (
+            _clean_proposal_id(proposal_id)
+            if proposal_id
+            else f"lp_{uuid.uuid4().hex[:12]}"
+        )
+        proposal = LearningProposal(
+            proposal_id=pid,
+            tenant_id=tenant,
+            source_repo=repo,
+            source_pr=source_pr,
+            source_head_sha=str(source_head_sha or "").strip(),
+            finding_ids=merged_fids,
+            evidence_refs=merged_refs,
+            rule_text=sanitized,
+            category=str(category or "convention").strip() or "convention",
+            target_scope=scope_val,
+            status=LearningStatus.PROPOSED,
+            version=version,
+            previous_version_id=prev_id,
+            created_at=_now_iso(),
+        )
+        self._save(proposal)
+        return proposal
+
+    def evaluate_proposal(
+        self,
+        proposal_id: str,
+        *,
+        tenant_id: str = "default",
+        precision_delta: float | None = None,
+        fp_delta: float | None = None,
+        eval_passed: bool = True,
+        notes: str = "",
+    ) -> LearningProposal:
+        """Record offline/shadow evaluation results for a proposal."""
+        tenant = _clean_tenant_id(tenant_id)
+        proposal = self._load(tenant, proposal_id)
+        if proposal is None:
+            raise KeyError(f"proposal not found: {proposal_id}")
+        if proposal.status not in (LearningStatus.PROPOSED, LearningStatus.EVALUATED):
+            raise ValueError(
+                f"cannot evaluate proposal in status {proposal.status.value!r}"
+            )
+
+        if precision_delta is not None or fp_delta is not None:
+            p_delta = float(precision_delta or 0.0)
+            f_delta = float(fp_delta or 0.0)
+            score = max(0.0, min(1.0, round(0.5 + p_delta - f_delta, 4)))
+        else:
+            score = 1.0 if eval_passed else 0.0
+
+        proposal.evaluation_score = score
+        proposal.evaluation_notes = redaction.redact_text(notes).strip()
+        proposal.status = (
+            LearningStatus.EVALUATED if eval_passed else LearningStatus.REJECTED
+        )
+        self._save(proposal)
+        return proposal
+
+    def approve_proposal(
+        self,
+        proposal_id: str,
+        *,
+        approver: str,
+        policy_allows_auto: bool = False,
+        tenant_id: str = "default",
+    ) -> LearningProposal:
+        """Approve a proposal, versioning approved knowledge and recording provenance."""
+        tenant = _clean_tenant_id(tenant_id)
+        clean_approver = str(approver or "").strip()
+        if not clean_approver:
+            raise ValueError("approver must be non-empty")
+
+        proposal = self._load(tenant, proposal_id)
+        if proposal is None:
+            raise KeyError(f"proposal not found: {proposal_id}")
+
+        unsafe_reason = unsafe_policy_reason(proposal.rule_text)
+        if unsafe_reason:
+            raise ValueError(f"unsafe policy modification rejected ({unsafe_reason})")
+
+        if proposal.status in (LearningStatus.REJECTED, LearningStatus.ROLLED_BACK):
+            raise ValueError(
+                f"cannot approve proposal in status {proposal.status.value!r}"
+            )
+
+        is_auto = _is_auto_approver(clean_approver)
+        if is_auto and not policy_allows_auto:
+            raise PermissionError("automatic approval is not allowed by policy")
+        if (
+            proposal.target_scope == "approved_general_knowledge"
+            and is_auto
+        ):
+            raise PermissionError(
+                "approved_general_knowledge requires explicit human approval"
+            )
+        if proposal.status == LearningStatus.PROPOSED and not policy_allows_auto:
+            raise ValueError(
+                "proposal must be evaluated before approval unless policy_allows_auto is True"
+            )
+
+        # Link & supersede previous approved version if present
+        if proposal.previous_version_id:
+            prev = self._load(tenant, proposal.previous_version_id)
+            if prev is not None:
+                if proposal.version <= prev.version:
+                    proposal.version = prev.version + 1
+                prev.superseded_by = proposal.proposal_id
+                self._save(prev)
+
+        proposal.status = LearningStatus.APPROVED
+        proposal.approved_by = clean_approver
+        proposal.approved_at = _now_iso()
+        proposal.superseded_by = None
+        self._save(proposal)
+        return proposal
+
+    def rollback_proposal(
+        self,
+        proposal_id: str,
+        *,
+        actor: str,
+        reason: str = "",
+        tenant_id: str = "default",
+    ) -> LearningProposal:
+        """Roll back an approved proposal and cleanly restore its previous version."""
+        tenant = _clean_tenant_id(tenant_id)
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise ValueError("actor must be non-empty")
+
+        proposal = self._load(tenant, proposal_id)
+        if proposal is None:
+            raise KeyError(f"proposal not found: {proposal_id}")
+        if proposal.status != LearningStatus.APPROVED:
+            raise ValueError(
+                f"only approved proposals can be rolled back, got {proposal.status.value!r}"
+            )
+
+        proposal.status = LearningStatus.ROLLED_BACK
+        proposal.rolled_back_by = clean_actor
+        proposal.rolled_back_at = _now_iso()
+        clean_reason = redaction.redact_text(reason).strip()
+        if clean_reason:
+            sep = " | " if proposal.evaluation_notes else ""
+            proposal.evaluation_notes = f"{proposal.evaluation_notes}{sep}rollback: {clean_reason}"
+        self._save(proposal)
+
+        # Restore previous version if it was superseded by this proposal.
+        if proposal.previous_version_id:
+            prev = self._load(tenant, proposal.previous_version_id)
+            if prev is not None and prev.superseded_by == proposal.proposal_id:
+                prev.superseded_by = None
+                if prev.status == LearningStatus.APPROVED:
+                    self._save(prev)
+
+        return proposal

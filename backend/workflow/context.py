@@ -42,6 +42,10 @@ __all__ = [
     "state_key",
     "event_key",
     "ledger_key",
+    "blob_key",
+    "blob_sha",
+    "cache_blob",
+    "load_blob",
     "persist_manifest",
     "load_manifest",
     "AgentTaskSpec",
@@ -74,6 +78,15 @@ ledger_key = state_key
 
 def event_key(repo: str, pr_number: int, head_sha: str, event_id: str) -> str:
     return f"wfevt:{str(repo).lower()}:{int(pr_number)}:{str(head_sha).lower()}:{event_id}"
+
+
+def blob_sha(content: str) -> str:
+    """Content-addressed SHA-256 digest of a UTF-8 text blob."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def blob_key(sha: str) -> str:
+    return f"wfblob:{str(sha).lower()}"
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +141,7 @@ class ContextManifest(BaseModel):
     previous_fix_attempts: list[Any] = Field(default_factory=list)
     unresolved_questions: list[Any] = Field(default_factory=list)
     coverage_gaps: list[str] = Field(default_factory=list)
+    coverage: IndexCoverage | None = None
     policy_version: str = "workflow-v1"
     index_version: str = "1"
     context_hash: str = ""
@@ -152,7 +166,17 @@ def build_manifest(**kw: Any) -> ContextManifest:
     content are stable regardless of wall-clock time; changing any content
     field (e.g. ``head_sha``) changes the hash.
     """
-    manifest = ContextManifest(**kw)
+    params = dict(kw)
+    if params.get("coverage") is None and params.get("coverage_gaps"):
+        gaps = [str(g) for g in params["coverage_gaps"]]
+        params["coverage"] = IndexCoverage(
+            complete=False,
+            indexed_files=len(params.get("changed_files") or []),
+            total_files=None,
+            truncated=False,
+            omitted=gaps,
+        )
+    manifest = ContextManifest(**params)
     manifest.context_hash = compute_context_hash(manifest)
     return manifest
 
@@ -631,13 +655,25 @@ class Ledger:
         return _project_events(repo, pr_number, head_sha, events, seed=seed)
 
 
-# Module-level manifest persistence (backend-first, mirrors Ledger methods).
+# Module-level manifest & blob persistence (backend-first, mirrors Ledger methods).
 def persist_manifest(backend: Any, manifest: ContextManifest) -> str:
     return Ledger(backend).persist_manifest(manifest)
 
 
 def load_manifest(backend: Any, repo: str, pr_number: int, head_sha: str) -> ContextManifest:
     return Ledger(backend).load_manifest(repo, pr_number, head_sha)
+
+
+def cache_blob(backend: Any, content: str, *, ttl: int | None = MANIFEST_TTL_S) -> str:
+    """Store ``content`` under ``wfblob:{sha}`` and return its SHA-256 digest."""
+    sha = blob_sha(content)
+    _backend_set(backend, blob_key(sha), content, ttl)
+    return sha
+
+
+def load_blob(backend: Any, sha: str) -> str | None:
+    """Load a cached blob from ``wfblob:{sha}``, or ``None`` if absent."""
+    return _backend_get(backend, blob_key(sha))
 
 
 # ---------------------------------------------------------------------------

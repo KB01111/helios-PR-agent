@@ -60,6 +60,22 @@ export function createApi(runner: Runner, token: string, backendStatus: () => st
         return send(res, 200, { cancelled: await runner.cancel(runId) });
       }
 
+      if (req.method === "POST" && url.pathname === "/v1/workflows") {
+        const body = (await readJson(req)) as { task_id?: unknown; max_age_s?: unknown };
+        if (typeof body.task_id !== "string" || !RUN_ID.test(body.task_id)) return send(res, 400, { error: "bad task_id" });
+        const age = typeof body.max_age_s === "number" && Number.isFinite(body.max_age_s) ? body.max_age_s : undefined;
+        const maxAgeMs = age === undefined ? undefined : Math.min(Math.max(age, 60), 7 * 86_400) * 1000;
+        const out = await runner.submitWorkflow(body.task_id, maxAgeMs);
+        return send(res, 202, { task_id: out.taskId, duplicate: out.duplicate });
+      }
+
+      const wfCancel = /^\/v1\/workflows\/([^/]+)\/cancel$/.exec(url.pathname);
+      if (req.method === "POST" && wfCancel) {
+        const taskId = decodeURIComponent(wfCancel[1] ?? "");
+        if (!RUN_ID.test(taskId)) return send(res, 400, { error: "bad task_id" });
+        return send(res, 200, { cancelled: await runner.cancelWorkflow(taskId) });
+      }
+
       return send(res, 404, { error: "not found" });
     } catch (err) {
       return send(res, 500, { error: err instanceof Error ? err.message : "internal error" });

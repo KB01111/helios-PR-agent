@@ -38,11 +38,13 @@ except ImportError:  # pragma: no cover
 try:  # cwd=backend
     import datamodel as dm
     import github_app
+    import redaction
     import store
     from sandboxes.providers_review import _glob_matches
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import github_app  # type: ignore[no-redef]
+    from backend import redaction  # type: ignore[no-redef]
     from backend import store  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import _glob_matches  # type: ignore[no-redef]
 
@@ -247,7 +249,7 @@ def _prepare_memory_entry(
         raise TypeError("entry must be a MemoryEntry or dict")
 
     if isinstance(data.get("text"), str):
-        data["text"] = data["text"].strip()
+        data["text"] = redaction.redact_text(data["text"]).strip()
     if "scope_globs" in data:
         data["scope_globs"] = _norm_globs(data["scope_globs"])
     else:
@@ -345,7 +347,7 @@ def _update_memory_record(
             if field_key not in _UPDATABLE_FIELDS:
                 continue
             if field_key == "text" and isinstance(value, str):
-                merged[field_key] = value.strip()
+                merged[field_key] = redaction.redact_text(value).strip()
             elif field_key == "scope_globs":
                 merged[field_key] = _norm_globs(value)
             else:
@@ -1963,7 +1965,7 @@ def add_org_memory(org: str, entry: dm.MemoryEntry | dict[str, Any]) -> dict[str
     with store.key_lock(_org_lock_key(org)):
         data = entry.model_dump() if isinstance(entry, dm.MemoryEntry) else dict(entry)
         if isinstance(data.get("text"), str):
-            data["text"] = data["text"].strip()
+            data["text"] = redaction.redact_text(data["text"]).strip()
         data["scope_globs"] = _norm_globs(data.get("scope_globs"))
         supplied_id = str(data.get("id") or "").strip()
         if supplied_id:
@@ -2019,7 +2021,7 @@ def update_org_memory(org: str, mem_id: str, patch: dict[str, Any]) -> dict[str,
                 if field_key not in _UPDATABLE_FIELDS:
                     continue
                 if field_key == "text" and isinstance(value, str):
-                    merged[field_key] = value.strip()
+                    merged[field_key] = redaction.redact_text(value).strip()
                 elif field_key == "scope_globs":
                     merged[field_key] = _norm_globs(value)
                 else:
@@ -2484,7 +2486,7 @@ def merge_memories(
 
         updated = dict(keep)
         if text is not None and text.strip():
-            updated["text"] = text.strip()[:dm.MEMORY_TEXT_MAX]
+            updated["text"] = redaction.redact_text(text).strip()[:dm.MEMORY_TEXT_MAX]
         updated["scope_globs"] = _norm_globs(combined_globs)
         updated["hits"] = total_hits
         updated["confidence"] = round(min(1.0, max_conf), 3)
@@ -2579,4 +2581,666 @@ def decay_stale_memories(
         "archived_count": len(archived),
         "decayed": decayed,
         "archived": archived,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cross-Repository Scoped Knowledge (Helios Section 18)
+# ---------------------------------------------------------------------------
+
+_BEYOND_REPO_SCOPES = frozenset({
+    dm.MemoryScope.PROJECT.value,
+    dm.MemoryScope.TENANT.value,
+    dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value,
+})
+
+_SCOPE_ORDER: dict[str, int] = {
+    dm.MemoryScope.WORKFLOW.value: 0,
+    dm.MemoryScope.REPOSITORY.value: 1,
+    dm.MemoryScope.PROJECT.value: 2,
+    dm.MemoryScope.TENANT.value: 3,
+    dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value: 4,
+}
+
+_GITHUB_REPO_URL_RE = re.compile(
+    r"https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s)\"'>]*)?",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]:\\[^\s\"'`<>|,;]+|\\\\[A-Za-z0-9_.-]+\\[^\s\"'`<>|,;]+)"
+)
+_UNIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])/(?:Users|home|var|etc|opt|srv|tmp|root|mnt|Volumes|private|workspace|app)/[^\s\"'`<>|,;]+"
+)
+_OWNER_REPO_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])\b([A-Za-z0-9][A-Za-z0-9_.-]{1,38})/([A-Za-z0-9][A-Za-z0-9_.-]{1,99})\b(?![A-Za-z0-9_./:-])"
+)
+_GENERIC_SLASH_PAIRS = frozenset({
+    "ci/cd", "http/https", "tcp/ip", "read/write", "get/post", "true/false",
+    "yes/no", "input/output", "client/server", "request/response", "sync/async",
+    "utf-8/ascii", "json/yaml", "i/o", "n/a", "and/or", "pass/fail",
+    "before/after", "old/new", "left/right", "light/dark", "cpu/memory",
+    "min/max", "key/value", "parent/child", "src/dst", "encode/decode",
+    "pack/unpack", "open/close", "push/pull", "base/head", "prod/staging",
+    "dev/prod", "http/1.1", "http/2", "http/3", "oauth/2", "tls/1.2", "tls/1.3",
+    "application/json", "application/xml", "application/octet-stream",
+    "application/x-www-form-urlencoded", "multipart/form-data",
+    "text/plain", "text/html", "text/css", "text/csv", "image/png", "image/jpeg",
+    "image/svg+xml",
+})
+_GENERIC_DIR_LEFT = frozenset({
+    "src", "lib", "app", "backend", "frontend", "tests", "test", "docs",
+    "config", "scripts", "pkg", "cmd", "internal", "components", "services",
+    "models", "utils", "api", "web", "db", "migrations",
+})
+_COMMON_CODE_EXTS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".java",
+    ".md", ".yml", ".yaml", ".json", ".toml", ".sql", ".css", ".html", ".txt",
+})
+
+
+def _norm_memory_scope(scope: str | dm.MemoryScope) -> str:
+    val = scope.value if isinstance(scope, dm.MemoryScope) else str(scope or "").strip().lower()
+    if val not in _SCOPE_ORDER:
+        raise ValueError(f"invalid memory scope: {scope!r}")
+    return val
+
+
+def sanitize_knowledge_text(text: str, *, target_scope: str | dm.MemoryScope) -> str:
+    """Sanitize knowledge text for ``target_scope``.
+
+    Always applies ``redaction.redact_text``. When ``target_scope`` is beyond
+    ``repository`` (``project``, ``tenant``, ``approved_general_knowledge``),
+    also strips emails, private ``owner/repo`` identifiers, GitHub repo URLs,
+    and absolute local filesystem paths.
+    """
+    scope_val = _norm_memory_scope(target_scope)
+    out = redaction.redact_text(text)
+
+    if scope_val in _BEYOND_REPO_SCOPES:
+        out = _GITHUB_REPO_URL_RE.sub("[REDACTED_REPO_URL]", out)
+        out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
+        out = _WIN_ABS_PATH_RE.sub("[REDACTED_PATH]", out)
+        out = _UNIX_ABS_PATH_RE.sub("[REDACTED_PATH]", out)
+
+        def _replace_owner_repo(m: re.Match[str]) -> str:
+            left, right = m.group(1), m.group(2)
+            pair = f"{left}/{right}".lower()
+            if pair in _GENERIC_SLASH_PAIRS:
+                return m.group(0)
+            if left.lower() in ("application", "text", "image", "audio", "video", "multipart"):
+                return m.group(0)
+            if re.fullmatch(r"v?\d+(?:\.\d+)*", right.lower()):
+                return m.group(0)
+            _, ext = posixpath.splitext(right.lower())
+            if left.lower() in _GENERIC_DIR_LEFT and ext in _COMMON_CODE_EXTS:
+                return m.group(0)
+            return "[REDACTED_REPO]"
+
+        out = _OWNER_REPO_RE.sub(_replace_owner_repo, out)
+
+    return out.strip()
+
+
+def _is_entry_expired(entry: dict[str, Any], *, now: datetime | None = None) -> bool:
+    exp = _parse_iso(entry.get("expires_at"))
+    if exp is None:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    return exp <= ref
+
+
+def _scoped_lock_key(scope_val: str, scope_id: str, tenant_id: str) -> str:
+    prefix = dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
+    return f"scmemlock:{prefix}"
+
+
+def _generate_scoped_mem_id(scope_val: str, scope_id: str, tenant_id: str) -> str:
+    for _ in range(8):
+        candidate = uuid.uuid4().hex[:10]
+        if store.rget(dm.scoped_memory_key(scope_val, scope_id, candidate, tenant_id=tenant_id)) is None:
+            return candidate
+    return uuid.uuid4().hex[:16]
+
+
+def add_scoped_memory(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    text: str,
+    *,
+    tenant_id: str = "default",
+    category: str = "convention",
+    kind: dm.MemoryKind = "learning",
+    scope_globs: list[str] | None = None,
+    provenance: dict[str, Any] | None = None,
+    expires_at: str | None = None,
+    approved_by: str | None = None,
+    author: str | None = None,
+    confidence: float = 0.7,
+    blocking: bool = False,
+    status: str = "active",
+    project_id: str | None = None,
+    supersedes_id: str | None = None,
+    version: int = 1,
+    mem_id: str | None = None,
+) -> dict[str, Any]:
+    """Create and persist a scoped memory entry with mandatory redaction/sanitization."""
+    scope_val = _norm_memory_scope(scope)
+    if scope_val == dm.MemoryScope.TENANT.value and not scope_id:
+        scope_id = tenant_id
+    if scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value and not scope_id:
+        scope_id = "global"
+
+    prefix = dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
+    sanitized_text = sanitize_knowledge_text(text, target_scope=scope_val)
+    if not sanitized_text:
+        raise ValueError("memory text must be non-empty")
+
+    prov = dict(provenance or {})
+    if category:
+        prov.setdefault("category", str(category).strip())
+    if approved_by:
+        prov["approved_by"] = str(approved_by).strip()
+        prov.setdefault("approved_at", _now_iso())
+
+    if expires_at is not None and _parse_iso(expires_at) is None:
+        raise ValueError(f"invalid expires_at timestamp: {expires_at!r}")
+
+    eff_tenant = (
+        "global"
+        if scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value
+        else dm._t(tenant_id)
+    )
+    eff_project = project_id
+    if scope_val == dm.MemoryScope.PROJECT.value and not eff_project:
+        eff_project = str(scope_id).strip().lower()
+
+    with store.key_lock(_scoped_lock_key(scope_val, scope_id, tenant_id)):
+        if mem_id:
+            if not valid_memory_id(mem_id):
+                raise ValueError("invalid memory id")
+            mid = mem_id
+        else:
+            mid = _generate_scoped_mem_id(scope_val, scope_id, tenant_id)
+
+        payload: dict[str, Any] = {
+            "id": mid,
+            "kind": kind,
+            "text": sanitized_text[:dm.MEMORY_TEXT_MAX],
+            "scope_globs": _norm_globs(scope_globs if scope_globs is not None else ["**"]),
+            "source": "manual",
+            "author": (str(author).strip()[:80] if author else (str(approved_by).strip()[:80] if approved_by else None)),
+            "confidence": confidence,
+            "blocking": blocking,
+            "status": status,
+            "created_at": _now_iso(),
+            "scope": scope_val,
+            "tenant_id": eff_tenant,
+            "project_id": eff_project,
+            "version": max(1, int(version)),
+            "supersedes_id": supersedes_id,
+            "provenance": prov,
+            "expires_at": expires_at,
+            "sanitized": bool(scope_val in _BEYOND_REPO_SCOPES or sanitized_text != str(text or "").strip()),
+        }
+        validated = dm.MemoryEntry.model_validate(payload).model_dump()
+        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        store.rset_json(f"{prefix}{mid}", validated)
+        return validated
+
+
+def get_scoped_memory(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    mem_id: str,
+    *,
+    tenant_id: str = "default",
+) -> dict[str, Any] | None:
+    scope_val = _norm_memory_scope(scope)
+    dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
+    if not valid_memory_id(mem_id):
+        return None
+    raw = store.rget_json(dm.scoped_memory_key(scope_val, scope_id, mem_id, tenant_id=tenant_id))
+    return raw if isinstance(raw, dict) else None
+
+
+def list_scoped_memories(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    *,
+    tenant_id: str = "default",
+    include_expired: bool = False,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """List scoped memories for ``(scope, scope_id, tenant_id)``."""
+    scope_val = _norm_memory_scope(scope)
+    if scope_val == dm.MemoryScope.TENANT.value and not scope_id:
+        scope_id = tenant_id
+    if scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value and not scope_id:
+        scope_id = "global"
+    prefix = dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
+    keys = store.rkeys(f"{prefix}*")
+    if not keys:
+        return []
+    now = datetime.now(timezone.utc)
+    entries: list[dict[str, Any]] = []
+    for item in store.rget_json_many(keys):
+        if not (isinstance(item, dict) and item.get("id") and item.get("text")):
+            continue
+        if not include_expired and _is_entry_expired(item, now=now):
+            continue
+        if status is not None and item.get("status") != status:
+            continue
+        entries.append(item)
+    entries.sort(key=lambda e: (str(e.get("created_at") or ""), str(e.get("id") or "")), reverse=True)
+    return entries
+
+
+_SCOPED_UPDATABLE_FIELDS = _UPDATABLE_FIELDS | frozenset({"expires_at", "provenance"})
+
+
+def update_scoped_memory(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    mem_id: str,
+    patch: dict[str, Any],
+    *,
+    tenant_id: str = "default",
+) -> dict[str, Any] | None:
+    """Update a scoped memory entry, incrementing ``version`` and recording ``supersedes_id``."""
+    scope_val = _norm_memory_scope(scope)
+    if not valid_memory_id(mem_id):
+        return None
+    if not isinstance(patch, dict):
+        raise TypeError("patch must be a dict")
+    key = dm.scoped_memory_key(scope_val, scope_id, mem_id, tenant_id=tenant_id)
+    with store.key_lock(_scoped_lock_key(scope_val, scope_id, tenant_id)):
+        existing = store.rget_json(key)
+        if not isinstance(existing, dict):
+            return None
+        merged = dict(existing)
+        for field_key, value in patch.items():
+            if field_key not in _SCOPED_UPDATABLE_FIELDS:
+                continue
+            if field_key == "text" and isinstance(value, str):
+                merged["text"] = sanitize_knowledge_text(value, target_scope=scope_val)[:dm.MEMORY_TEXT_MAX]
+                if scope_val in _BEYOND_REPO_SCOPES or merged["text"] != value.strip():
+                    merged["sanitized"] = True
+            elif field_key == "scope_globs":
+                merged["scope_globs"] = _norm_globs(value)
+            elif field_key == "provenance" and isinstance(value, dict):
+                merged["provenance"] = {**(existing.get("provenance") or {}), **value}
+            elif field_key == "expires_at":
+                if value is not None and _parse_iso(value) is None:
+                    raise ValueError(f"invalid expires_at timestamp: {value!r}")
+                merged["expires_at"] = value
+            else:
+                merged[field_key] = value
+
+        prev_version = int(existing.get("version") or 1)
+        merged["version"] = prev_version + 1
+        merged["supersedes_id"] = str(existing.get("id") or mem_id)
+        validated = dm.MemoryEntry.model_validate(merged).model_dump()
+        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        store.rset_json(key, validated)
+        return validated
+
+
+def delete_scoped_memory(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    mem_id: str,
+    *,
+    tenant_id: str = "default",
+) -> bool:
+    """Delete one scoped memory entry. Returns ``True`` if removed."""
+    scope_val = _norm_memory_scope(scope)
+    dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
+    if not valid_memory_id(mem_id):
+        return False
+    with store.key_lock(_scoped_lock_key(scope_val, scope_id, tenant_id)):
+        return store.rdelete(
+            dm.scoped_memory_key(scope_val, scope_id, mem_id, tenant_id=tenant_id)
+        ) > 0
+
+
+def invalidate_scoped_memories_for_paths(
+    scope: str | dm.MemoryScope,
+    scope_id: str,
+    changed_paths: list[str],
+    *,
+    tenant_id: str = "default",
+    include_wildcards: bool = False,
+    reason: str = "path_invalidated",
+) -> list[dict[str, Any]]:
+    """Archive active scoped memories whose path globs match ``changed_paths``.
+
+    By default only invalidates entries with specific (non-``**``/``*``) globs
+    so repo-wide rules are not cleared on unrelated file edits.
+    """
+    scope_val = _norm_memory_scope(scope)
+    norm_paths = [_norm_path(p) for p in (changed_paths or []) if _norm_path(p)]
+    if not norm_paths:
+        return []
+
+    invalidated: list[dict[str, Any]] = []
+    entries = list_scoped_memories(
+        scope_val, scope_id, tenant_id=tenant_id, include_expired=False, status="active"
+    )
+    for entry in entries:
+        matched, specific = _entry_matches_paths(entry, norm_paths)
+        if not matched or (not specific and not include_wildcards):
+            continue
+        updated = update_scoped_memory(
+            scope_val,
+            scope_id,
+            str(entry["id"]),
+            {
+                "status": "archived",
+                "provenance": {
+                    "invalidated_at": _now_iso(),
+                    "invalidation_reason": reason,
+                    "invalidated_paths": norm_paths[:20],
+                },
+            },
+            tenant_id=tenant_id,
+        )
+        if updated is not None:
+            invalidated.append(updated)
+    return invalidated
+
+
+def detect_cross_scope_conflicts(
+    repo_entries: list[dict[str, Any]],
+    higher_scope_entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect contradictory directives between repository-local entries and
+    higher-scope (project / tenant / general) entries."""
+    conflicts: list[dict[str, Any]] = []
+    for repo_e in repo_entries or []:
+        if repo_e.get("kind") == "dismissed_pattern" or repo_e.get("status") == "archived":
+            continue
+        r_text = str(repo_e.get("text") or "")
+        r_pol = _rule_polarity(r_text)
+        if r_pol == "neutral":
+            continue
+        r_subj = _extract_tokens(r_text) - _POLARITY_STOPWORDS
+        r_globs = repo_e.get("scope_globs") or ["**"]
+
+        for high_e in higher_scope_entries or []:
+            if high_e.get("kind") == "dismissed_pattern" or high_e.get("status") == "archived":
+                continue
+            h_text = str(high_e.get("text") or "")
+            h_pol = _rule_polarity(h_text)
+            if h_pol == "neutral" or h_pol == r_pol:
+                continue
+            h_globs = high_e.get("scope_globs") or ["**"]
+            if not _globs_can_overlap(r_globs, h_globs):
+                continue
+            shared = sorted(r_subj & (_extract_tokens(h_text) - _POLARITY_STOPWORDS))
+            if len(shared) >= 2:
+                conflicts.append({
+                    "repo_entry": repo_e,
+                    "higher_scope_entry": high_e,
+                    "higher_scope": high_e.get("scope"),
+                    "shared_topics": shared[:6],
+                    "polarity_repo": r_pol,
+                    "polarity_higher": h_pol,
+                    "resolution": "repository_precedence",
+                })
+    return conflicts
+
+
+def promote_memory(
+    entry: dm.MemoryEntry | dict[str, Any],
+    *,
+    to_scope: str | dm.MemoryScope,
+    target_scope_id: str,
+    tenant_id: str = "default",
+    approver: str | None = None,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Promote a memory entry to a wider scope with mandatory provenance,
+    sanitization, and explicit approver enforcement for general knowledge."""
+    data = entry.model_dump() if isinstance(entry, dm.MemoryEntry) else dict(entry)
+    target_scope_val = _norm_memory_scope(to_scope)
+    source_scope_val = _norm_memory_scope(data.get("scope") or dm.MemoryScope.REPOSITORY.value)
+
+    if _SCOPE_ORDER[target_scope_val] < _SCOPE_ORDER[source_scope_val]:
+        raise ValueError(
+            f"cannot promote from {source_scope_val!r} to narrower scope {target_scope_val!r}"
+        )
+
+    merged_prov = {**(data.get("provenance") or {}), **(provenance or {})}
+    non_empty_prov = {
+        k: v for k, v in merged_prov.items()
+        if v not in (None, "", [], {})
+    }
+    if not non_empty_prov:
+        raise ValueError("promotion requires non-empty provenance")
+
+    clean_approver = str(approver or "").strip()
+    if (
+        target_scope_val == dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value
+        and not clean_approver
+    ):
+        raise ValueError(
+            "explicit approver is required to promote to approved_general_knowledge"
+        )
+
+    raw_text = str(data.get("text") or "").strip()
+    if not raw_text:
+        raise ValueError("cannot promote empty memory text")
+
+    sanitized_text = sanitize_knowledge_text(raw_text, target_scope=target_scope_val)
+    if not sanitized_text:
+        raise ValueError("memory text is empty after sanitization")
+
+    merged_prov["promoted_from_scope"] = source_scope_val
+    if data.get("id"):
+        merged_prov["promoted_from_id"] = str(data["id"])
+    merged_prov["promoted_at"] = _now_iso()
+    if clean_approver:
+        merged_prov["approved_by"] = clean_approver
+
+    promoted = add_scoped_memory(
+        target_scope_val,
+        target_scope_id,
+        sanitized_text,
+        tenant_id=tenant_id,
+        category=str(merged_prov.get("category") or "convention"),
+        kind=data.get("kind") or "learning",
+        scope_globs=data.get("scope_globs") or ["**"],
+        provenance=merged_prov,
+        expires_at=data.get("expires_at"),
+        approved_by=clean_approver or None,
+        author=clean_approver or data.get("author"),
+        confidence=float(data.get("confidence", 0.7)),
+        blocking=bool(data.get("blocking", False)),
+        status="active",
+        supersedes_id=str(data.get("id") or "") or None,
+    )
+    # Mark sanitized=True explicitly for promoted knowledge
+    if not promoted.get("sanitized"):
+        key = dm.scoped_memory_key(
+            target_scope_val, target_scope_id, promoted["id"], tenant_id=tenant_id
+        )
+        promoted["sanitized"] = True
+        store.rset_json(key, promoted)
+    return promoted
+
+
+def retrieve_scoped_knowledge(
+    repo: str,
+    diff_files: list[str],
+    *,
+    diff_text: str = "",
+    tenant_id: str = "default",
+    project_id: str | None = None,
+    workflow_id: str | None = None,
+    cross_repo_enabled: bool = False,
+    include_general: bool = False,
+    max_chars: int = 6000,
+) -> dict[str, Any]:
+    """Retrieve scoped knowledge matching ``diff_files``.
+
+    - Cross-repository scopes (``project``, ``tenant``,
+      ``approved_general_knowledge``) are **strictly opt-in**
+      (``cross_repo_enabled=False`` by default).
+    - Enforces strict tenant isolation: ``tenant_id`` partitions ``workflow``,
+      ``repository``, ``project``, and ``tenant`` keys so Tenant A can never
+      read Tenant B's knowledge.
+    - Detects and surfaces cross-scope conflicts, preserving repository-local
+      precedence.
+    """
+    dm.memory_prefix(repo)
+    clean_tenant = dm._t(tenant_id)
+    norm_paths = [_norm_path(p) for p in (diff_files or []) if _norm_path(p)]
+    if not norm_paths or max_chars <= 0:
+        return {
+            "repo": repo.lower(),
+            "tenant_id": clean_tenant,
+            "cross_repo_enabled": bool(cross_repo_enabled),
+            "include_general": bool(cross_repo_enabled and include_general),
+            "entries": [],
+            "by_scope": {},
+            "conflicts": [],
+            "used_ids": [],
+        }
+
+    now = datetime.now(timezone.utc)
+    by_scope: dict[str, list[dict[str, Any]]] = {}
+
+    def _filter_matching(items: list[dict[str, Any]], scope_name: str) -> list[dict[str, Any]]:
+        matched_items: list[dict[str, Any]] = []
+        for entry in items:
+            if entry.get("status") != "active" or _is_entry_expired(entry, now=now):
+                continue
+            ok, _ = _entry_matches_paths(entry, norm_paths)
+            if ok:
+                tagged = dict(entry)
+                tagged["scope"] = scope_name
+                matched_items.append(tagged)
+        return matched_items
+
+    # 1. Workflow scope (tenant-isolated)
+    if workflow_id:
+        wf_entries = _filter_matching(
+            list_scoped_memories(
+                dm.MemoryScope.WORKFLOW, workflow_id, tenant_id=clean_tenant, status="active"
+            ),
+            dm.MemoryScope.WORKFLOW.value,
+        )
+        if wf_entries:
+            by_scope[dm.MemoryScope.WORKFLOW.value] = wf_entries
+
+    # 2. Repository scope (scoped store for this tenant + legacy default repo memories)
+    repo_entries = _filter_matching(
+        list_scoped_memories(
+            dm.MemoryScope.REPOSITORY, repo, tenant_id=clean_tenant, status="active"
+        ),
+        dm.MemoryScope.REPOSITORY.value,
+    )
+    seen_repo_ids = {str(e.get("id") or "") for e in repo_entries}
+    for legacy in _filter_matching(list_memories(repo, status="active"), dm.MemoryScope.REPOSITORY.value):
+        entry_tenant = str(legacy.get("tenant_id") or "default").lower()
+        if entry_tenant == clean_tenant and str(legacy.get("id") or "") not in seen_repo_ids:
+            repo_entries.append(legacy)
+            seen_repo_ids.add(str(legacy.get("id") or ""))
+    if repo_entries:
+        by_scope[dm.MemoryScope.REPOSITORY.value] = repo_entries
+
+    higher_scope_entries: list[dict[str, Any]] = []
+    if cross_repo_enabled:
+        # 3. Project scope (tenant-isolated)
+        if project_id:
+            proj_entries = _filter_matching(
+                list_scoped_memories(
+                    dm.MemoryScope.PROJECT, project_id, tenant_id=clean_tenant, status="active"
+                ),
+                dm.MemoryScope.PROJECT.value,
+            )
+            if proj_entries:
+                by_scope[dm.MemoryScope.PROJECT.value] = proj_entries
+                higher_scope_entries.extend(proj_entries)
+
+        # 4. Tenant scope (strictly isolated by tenant_id)
+        tenant_entries = _filter_matching(
+            list_scoped_memories(
+                dm.MemoryScope.TENANT, clean_tenant, tenant_id=clean_tenant, status="active"
+            ),
+            dm.MemoryScope.TENANT.value,
+        )
+        if tenant_entries:
+            by_scope[dm.MemoryScope.TENANT.value] = tenant_entries
+            higher_scope_entries.extend(tenant_entries)
+
+        # 5. Approved general knowledge (opt-in only)
+        if include_general:
+            gen_prefix = f"scmem:global:{dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value}:"
+            gen_keys = store.rkeys(f"{gen_prefix}*")
+            gen_raw = [
+                item for item in (store.rget_json_many(gen_keys) if gen_keys else [])
+                if isinstance(item, dict) and item.get("id") and item.get("text")
+            ]
+            gen_entries = _filter_matching(
+                gen_raw, dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value
+            )
+            if gen_entries:
+                by_scope[dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value] = gen_entries
+                higher_scope_entries.extend(gen_entries)
+
+    conflicts = detect_cross_scope_conflicts(repo_entries, higher_scope_entries)
+    suppressed_higher_ids = {
+        str(c["higher_scope_entry"].get("id") or "") for c in conflicts
+    }
+
+    # Precedence order: workflow > repository > project > tenant > approved_general_knowledge
+    diff_tokens = _extract_tokens(diff_text) | _extract_tokens(" ".join(norm_paths))
+    ordered_scopes = (
+        dm.MemoryScope.WORKFLOW.value,
+        dm.MemoryScope.REPOSITORY.value,
+        dm.MemoryScope.PROJECT.value,
+        dm.MemoryScope.TENANT.value,
+        dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value,
+    )
+    selected: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+    used_chars = 0
+
+    for scope_name in ordered_scopes:
+        scope_items = by_scope.get(scope_name) or []
+        if not scope_items:
+            continue
+
+        def _rank(entry: dict[str, Any]) -> tuple[float, float, str]:
+            toks = _extract_tokens(str(entry.get("text") or ""))
+            overlap = (len(toks & diff_tokens) / len(toks)) if (toks and diff_tokens) else 0.0
+            blocking_bonus = 3.0 if entry.get("blocking") else 0.0
+            conf = float(entry.get("confidence", 0.7))
+            return (blocking_bonus + overlap * 4.0 + conf * 2.0, conf, str(entry.get("id") or ""))
+
+        for entry in sorted(scope_items, key=_rank, reverse=True):
+            if scope_name in _BEYOND_REPO_SCOPES and str(entry.get("id") or "") in suppressed_higher_ids:
+                continue
+            norm_t = _norm_dedupe_text(str(entry.get("text") or ""))
+            if norm_t in seen_texts:
+                continue
+            cost = _entry_char_cost(entry)
+            if used_chars + cost > max_chars:
+                continue
+            seen_texts.add(norm_t)
+            used_chars += cost
+            selected.append(entry)
+
+    return {
+        "repo": repo.lower(),
+        "tenant_id": clean_tenant,
+        "cross_repo_enabled": bool(cross_repo_enabled),
+        "include_general": bool(cross_repo_enabled and include_general),
+        "entries": selected,
+        "by_scope": by_scope,
+        "conflicts": conflicts,
+        "used_ids": [str(e["id"]) for e in selected],
     }

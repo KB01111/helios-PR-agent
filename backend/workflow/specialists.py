@@ -10,13 +10,19 @@ Returned roles are always in the canonical table order below, deduplicated.
 
 from __future__ import annotations
 
+import posixpath
 from typing import Iterable
 
 __all__ = [
     "ROLES",
+    "ALL_ROLES",
+    "EXTENDED_ROLES",
+    "DEPENDENCY_ROLE",
     "ROLE_TABLE",
     "ROLE_ORDER",
     "ROLE_DESCRIPTIONS",
+    "ALL_ROLE_DESCRIPTIONS",
+    "EXTENDED_ROLE_DESCRIPTIONS",
     "REVIEW_PASS_ROLES",
     "select_roles",
     "classify_paths",
@@ -56,12 +62,59 @@ ROLE_DESCRIPTIONS: dict[str, str] = {
     "learning_agent": "Learn from recorded reviewer outcomes to inform future routing.",
 }
 
+DEPENDENCY_ROLE = "dependency_agent"
+
+#: Full mission-role table including additive P2 specialist roles (preserving
+#: ``ROLES`` and ``ROLE_DESCRIPTIONS`` for core mission-table compatibility).
+ALL_ROLES: tuple[str, ...] = (
+    "review_aggregator",
+    "finding_validator",
+    "risk_and_task_planner",
+    "correctness_reviewer",
+    "architecture_reviewer",
+    "security_reviewer",
+    "dependency_agent",
+    "performance_reviewer",
+    "test_and_regression_agent",
+    "coding_agent",
+    "independent_fix_verifier",
+    "learning_agent",
+)
+
+EXTENDED_ROLES = ALL_ROLES
+
+ALL_ROLE_DESCRIPTIONS: dict[str, str] = {
+    **ROLE_DESCRIPTIONS,
+    "dependency_agent": (
+        "Analyze dependency manifests, lockfiles, advisories, license policy, "
+        "supply-chain risks, and breaking major upgrades."
+    ),
+}
+
+EXTENDED_ROLE_DESCRIPTIONS = ALL_ROLE_DESCRIPTIONS
+
 _HIGH_RISK = frozenset({"high", "critical"})
 
 _ARCHITECTURE_FLAGS = frozenset({"api_change", "contract", "dependency", "cross_service"})
 _SECURITY_FLAGS = frozenset({"auth", "secret", "permission", "workflow", "security_sensitive"})
+_DEPENDENCY_FLAGS = frozenset({"dependencies", "lockfile"})
 _PERFORMANCE_FLAGS = frozenset({"perf_sensitive", "query", "hot_path"})
 _TEST_FLAGS = frozenset({"db_migration", "concurrency", "public_api"})
+
+_MANIFEST_BASENAMES = frozenset({
+    "requirements.txt",
+    "pyproject.toml",
+    "package.json",
+    "cargo.toml",
+})
+_LOCKFILE_BASENAMES = frozenset({
+    "poetry.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "cargo.lock",
+    "packages.lock.json",
+})
 
 
 def _norm_flags(flags: Iterable[str] | str) -> set[str]:
@@ -115,6 +168,8 @@ def select_roles(
         selected.add("architecture_reviewer")
     if flag_set & _SECURITY_FLAGS:
         selected.add("security_reviewer")
+    if flag_set & _DEPENDENCY_FLAGS:
+        selected.add(DEPENDENCY_ROLE)
     if perf_relevant or (flag_set & _PERFORMANCE_FLAGS):
         selected.add("performance_reviewer")
     if has_confirmed_findings or (flag_set & _TEST_FLAGS):
@@ -126,7 +181,7 @@ def select_roles(
     if has_outcome_history:
         selected.add("learning_agent")
 
-    return [role for role in ROLES if role in selected]
+    return [role for role in ALL_ROLES if role in selected]
 
 
 #: Roles that own a *separate* focused review pass (their own prompt and LLM
@@ -142,6 +197,7 @@ REVIEW_PASS_ROLES: tuple[str, ...] = (
     "performance_reviewer",
     "test_and_regression_agent",
     "architecture_reviewer",
+    "dependency_agent",
 )
 
 # Path-classifier flags (``impact.classify_path``) translated into the flag
@@ -155,6 +211,8 @@ _PATH_FLAG_TO_ROLE_FLAGS: dict[str, tuple[str, ...]] = {
     "db": ("db_migration",),
     "perf": ("perf_sensitive",),
     "broad_change": ("api_change",),
+    "dependencies": ("dependencies",),
+    "lockfile": ("lockfile",),
 }
 
 #: Security contributions are scored per *family*, not per flag: one file sets
@@ -201,6 +259,16 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
             continue
         kind, path_flags = classify_path(path)
         flags |= path_flags
+        base = posixpath.basename(path.replace("\\", "/")).lower()
+        if base in _LOCKFILE_BASENAMES:
+            flags.add("dependencies")
+            flags.add("lockfile")
+        elif (
+            base in _MANIFEST_BASENAMES
+            or base.endswith(".csproj")
+            or (base.startswith("requirements") and base.endswith(".txt"))
+        ):
+            flags.add("dependencies")
         if kind not in ("test", "docs"):
             changed_code_files += 1
             flags.add("public_api")
