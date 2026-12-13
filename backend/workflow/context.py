@@ -46,7 +46,6 @@ __all__ = [
     "load_manifest",
     "AgentTaskSpec",
     "AgentTaskResult",
-    "select_specialists",
 ]
 
 LEDGER_CAP = 500
@@ -768,54 +767,3 @@ class AgentTaskResult(BaseModel):
     unresolved_questions: list[Any] = Field(default_factory=list)
     completion_status: str = "completed"
 
-
-_ROLE_ORDER = [
-    "primary_reviewer",
-    "impact",
-    "security",
-    "performance",
-    "architecture",
-    "concurrency",
-    "data",
-    "test",
-    "design",
-    "independent_verifier",
-    "coding_agent",
-]
-
-_FLAG_ROLES: dict[str, set[str]] = {
-    "security": {"security_sensitive", "security", "auth", "auth_change",
-                 "crypto", "secrets", "permissions"},
-    "performance": {"perf_sensitive", "performance", "perf", "hot_path"},
-    "data": {"db_change", "database", "data", "migration", "schema_change", "sql"},
-    "concurrency": {"concurrency", "threading", "async_change", "race", "locks"},
-    "design": {"ui_change", "ui", "frontend", "design", "ux", "styles"},
-    "architecture": {"architecture", "architecture_change", "refactor",
-                     "cross_cutting", "design_change"},
-    "test": {"test_change", "tests", "testing", "test_coverage", "test"},
-    "impact": {"impact", "api_change", "public_api", "cross_file",
-               "dependency_change", "shared_library", "breaking_change"},
-    "coding_agent": {"coding", "coding_agent", "fix_required", "needs_fix",
-                     "patch_required", "implementation"},
-    "independent_verifier": {"high_risk", "critical_risk", "independent_verification",
-                             "verify_independently", "independent_verifier"},
-}
-
-
-def select_specialists(risk_band: str, flags: Any = ()) -> list[str]:
-    """Deterministic role selection. ``primary_reviewer`` always runs;
-    high/critical risk always adds ``independent_verifier``."""
-    band = str(risk_band or "").strip().lower()
-    raw = flags or ()
-    if isinstance(raw, str):
-        raw = [raw]
-    norm = {str(f).strip().lower() for f in raw}
-    roles: set[str] = {"primary_reviewer"}
-    for role, triggers in _FLAG_ROLES.items():
-        if norm & triggers:
-            roles.add(role)
-    if band in ("high", "critical"):
-        roles.add("independent_verifier")
-    if band == "critical":
-        roles.add("independent_verifier")
-    return [r for r in _ROLE_ORDER if r in roles]

@@ -37,9 +37,9 @@ import {
   useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Finding, type FixRun, type PrDetail as PrDetailData, type Walkthrough } from "@/lib/api";
-import { navigate, useLocation } from "@/lib/router";
+import { navigate, useLocation, useSearchParam } from "@/lib/router";
 import { trackReviewRun, useReviewSettled } from "@/lib/review-tracker";
-import { AiFixDialog, BAND } from "./inbox";
+import { AiFixDialog, BAND, FixVerificationList } from "./inbox";
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
 const SEV_EDGE: Record<Finding["severity"], string> = {
@@ -91,13 +91,21 @@ function effortBadge(wt: Walkthrough | null | undefined): string | null {
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
+const FINDING_FILTERS = ["open", "resolved", "dismissed", "all"] as const;
+type FindingFilter = (typeof FINDING_FILTERS)[number];
+
 export default function PrDetailPage() {
   const { path } = useLocation();
   const api = useApi();
   const { busy, run } = useAction();
   const toast = useToast();
   const parsed = useMemo(() => parsePath(path), [path]);
-  const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
+  const [findingsParam, setFindingsParam] = useSearchParam("findings");
+  // The findings tab lives in the URL so a link (or the back button) restores it.
+  const findingFilter: FindingFilter = (FINDING_FILTERS as readonly string[]).includes(findingsParam)
+    ? (findingsParam as FindingFilter)
+    : "open";
+  const setFindingFilter = (value: FindingFilter) => setFindingsParam(value === "open" ? "" : value);
   const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);
   const [dismissReason, setDismissReason] = useState("");
   const [fixTarget, setFixTarget] = useState<{ scope: "single" | "all-critical" | "all-major" | "all"; finding?: Finding } | null>(null);
@@ -170,6 +178,9 @@ export default function PrDetailPage() {
   const effort = effortBadge(wt);
   const designRun = detail.latest_design_run ?? null;
   const screenshots = Array.isArray(designRun?.screenshots) ? designRun!.screenshots : [];
+  // Specialist passes are reported per review run, so read them from the run the
+  // detail endpoint already returns rather than inventing a second fetch.
+  const specialists = detail.latest_run?.specialists ?? null;
 
   const setState = async (f: Finding, state: "dismissed" | "resolved" | "open", reason?: string) => {
     const ok = await run(f.fingerprint, () => api.setFinding(repo, prNumber, f.fingerprint, state, reason), state === "dismissed" ? "Finding dismissed & taught to repo memory" : `Finding marked ${state}`);
@@ -320,7 +331,7 @@ export default function PrDetailPage() {
       </Card>
 
       {/* Workflow intelligence */}
-      <PrIntelligence data={workflowQ.data} loading={workflowQ.loading} />
+      <PrIntelligence data={workflowQ.data} loading={workflowQ.loading} specialists={specialists} />
 
       {/* Walkthrough */}
       <Card className="p-5">
@@ -461,6 +472,7 @@ export default function PrDetailPage() {
                     </div>
                     {fx.summary && <p className="leading-relaxed text-foreground/90">{fx.summary}</p>}
                     {fx.error && <p className="text-destructive">{fx.error}</p>}
+                    <FixVerificationList verification={fx.verification} iterations={fx.iterations} />
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(fx.files_changed ?? []).map((file) => <CodeChip key={file} className="text-[10px]">{file}</CodeChip>)}
                       {fx.pr_url && <a href={fx.pr_url} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 font-medium text-primary-ink hover:underline">Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" /></a>}

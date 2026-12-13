@@ -18,7 +18,6 @@ from .context import (
     load_manifest,
     persist_manifest,
     project,
-    select_specialists,
 )
 from .findings import (
     Evidence,
@@ -48,7 +47,6 @@ __all__ = [
     "load_manifest",
     "AgentTaskSpec",
     "AgentTaskResult",
-    "select_specialists",
     "Evidence",
     "ValidationState",
     "RemediationState",

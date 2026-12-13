@@ -144,6 +144,16 @@ private repos, the GitHub token needs `repo` scope.
   dashboard for status, coverage and publication results. On GitHub, later
   pushes update the same review history comment with the new commit and scope.
   An incremental request for an already-reviewed commit returns without adding a comment.
+  Every review prompt carries role guidance for the kinds of file the diff touches
+  (security, performance, regression tests, architecture). Repos can opt into
+  separate **specialist passes** for those roles (`specialists.enabled` in
+  `.pragent.yaml`), which run concurrently, are checkpointed per role, merge
+  before Pass C deduplication, and record their coverage on the review.
+- **Verified AI fixes (`backend/autofix/`)** — the AI coding agent's LLM-authored edits
+  are checked by a separate read-only verifier (`{verdict, confidence, objections}`)
+  and retried once when rejected, bounded by `workflow/repair.RepairLoop`. A fix is
+  never reported as verified on its own author's word, and findings stay open until a
+  later review confirms the fix. Runs record the per-file verdicts the dashboard shows.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking

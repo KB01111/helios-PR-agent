@@ -41,6 +41,7 @@ try:  # cwd=backend
     from memory import service as memory_service
     from redaction import redact_text
     from review.pipeline import extract_json, strip_code_fences
+    from workflow.repair import RepairLoop, RepairOutcome
     from sandboxes.providers_review import (
         llm_key_for,
     )
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.redaction import redact_text  # type: ignore[no-redef]
     from backend.review.pipeline import extract_json, strip_code_fences  # type: ignore[no-redef]
+    from backend.workflow.repair import RepairLoop, RepairOutcome  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         llm_key_for,
     )
@@ -61,6 +63,10 @@ GITHUB_API = "https://api.github.com"
 
 _MAX_FILE_BYTES = 200_000
 _MAX_FILES_PER_FIX = 8
+#: Generate -> verify -> retry attempts per file for LLM-authored edits (the
+#: default RepairLoop bound). Two is enough to act on verifier objections without
+#: turning one fix into a long loop on a free-tier model.
+_MAX_FIX_ITERATIONS = 2
 
 _FIX_SYSTEM_PROMPT = (
     "You are PR Agent's AI Coding Agent. Given a source file and one or more review findings "
@@ -314,6 +320,7 @@ async def _generate_llm_edits(
     instruction: str,
     memories: list[dict[str, Any]],
     *,
+    objections: list[str] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     chain = llm_router.route_chain()
@@ -358,6 +365,15 @@ async def _generate_llm_edits(
         parts.append(f"Additional fix instruction:\n{redact_text(instruction.strip())}")
     if mem_lines:
         parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
+    if objections:
+        parts.append(
+            "An independent verifier rejected the previous attempt for this file. "
+            "Address every objection or return {\"summary\": \"...\", \"edits\": []} if no safe fix exists:\n"
+            + llm_router.untrusted_block(
+                "verifier-objections",
+                "\n".join(f"- {redact_text(str(item))[:400]}" for item in objections[:6]),
+            )
+        )
     parts.append(
         "Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n"
         + llm_router.untrusted_block("file-content", f"```\n{numbered}\n```")
@@ -389,6 +405,125 @@ async def _generate_llm_edits(
     edits = parsed.get("edits") if isinstance(parsed.get("edits"), list) else []
     summary = str(parsed.get("summary") or "").strip()
     return edits, summary
+
+
+async def _llm_fix_with_verification(
+    *,
+    repo: str,
+    pr_num: int,
+    file_path: str,
+    original: str,
+    base_content: str,
+    findings: list[dict[str, Any]],
+    instruction: str,
+    memories: list[dict[str, Any]],
+    verifications: list[dict[str, Any]],
+    client: httpx.AsyncClient,
+) -> tuple[str, bool, list[str], list[str]]:
+    """Generate LLM edits, verify them independently, and retry on objections.
+
+    Returns ``(content, applied, summaries, errors)``. Verification never decides
+    whether a finding is resolved -- findings stay open until a later review
+    confirms the fix -- it decides whether the produced change is reported as
+    verified, and supplies objections for one bounded retry.
+    """
+    try:  # local import keeps the fix engine importable without the verifier
+        from .verify import verify_fix, verification_enabled
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.autofix.verify import verify_fix, verification_enabled  # type: ignore[no-redef]
+
+    loop = RepairLoop(max_iterations=_MAX_FIX_ITERATIONS)
+    loop.start(file_path)
+    content = base_content
+    summaries: list[str] = []
+    errors: list[str] = []
+    objections: list[str] = []
+    applied = False
+    verifier_on = verification_enabled()
+
+    for attempt in range(1, _MAX_FIX_ITERATIONS + 1):
+        edits, llm_summary = await _generate_llm_edits(
+            repo,
+            pr_num,
+            file_path,
+            content,
+            findings,
+            instruction,
+            memories,
+            objections=objections,
+            client=client,
+        )
+        if not edits:
+            if llm_summary:
+                errors.append(f"{file_path}: {llm_summary}")
+            break
+        patched, count = apply_text_edits(content, edits)
+        if count <= 0 or patched == content:
+            errors.append(f"Generated edits for {file_path} did not match verbatim file content")
+            break
+        content = patched
+        applied = True
+        if llm_summary:
+            summaries.append(llm_summary)
+
+        if not verifier_on:
+            verifications.append({
+                "file": file_path,
+                "verdict": "unverified",
+                "confidence": 0.0,
+                "objections": ["independent verification disabled (REVIEW_FIX_VERIFICATION=0)"],
+                "attempts": attempt,
+                "available": False,
+            })
+            return content, applied, summaries, errors
+
+        verdict = await verify_fix(
+            repo=repo,
+            pr_number=pr_num,
+            file_path=file_path,
+            findings=findings,
+            original=original,
+            proposed=content,
+            instruction=instruction,
+            client=client,
+        )
+        verifications.append({
+            "file": file_path,
+            "verdict": verdict.verdict,
+            "confidence": verdict.confidence,
+            "objections": list(verdict.objections),
+            "attempts": attempt,
+            "available": verdict.available,
+            "reason": verdict.reason,
+        })
+        if verdict.verified:
+            return content, applied, summaries, errors
+
+        decision = loop.record(
+            RepairOutcome(
+                iteration=attempt,
+                head_sha=file_path,
+                verified=False,
+                progress=True,
+                ci_state="unavailable",
+                # A verifier that could not answer is unknown evidence (None),
+                # never a rejection: only a real verdict drives a retry.
+                independent_verification=False if verdict.available else None,
+                failure_signature=" | ".join(verdict.objections) or verdict.verdict,
+                remaining_open=1,
+            )
+        )
+        if decision.action.value != "CONTINUE":
+            if not verdict.available:
+                errors.append(
+                    f"{file_path}: change left unverified ({verdict.reason or 'verifier unavailable'})"
+                )
+            elif not verdict.objections:
+                errors.append(f"{file_path}: fix not independently verified ({verdict.verdict})")
+            break
+        objections = list(verdict.objections)
+
+    return content, applied, summaries, errors
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +885,7 @@ async def run_pr_fix(
         summaries: list[str] = []
         fixed_fps: list[str] = []
         errors: list[str] = []
+        verifications: list[dict[str, Any]] = []
         tree_index = await _load_tree_index(http, repo, head_sha, headers)
 
         for file_path, file_findings in list(by_file.items())[:_MAX_FILES_PER_FIX]:
@@ -806,30 +942,27 @@ async def run_pr_fix(
 
             if needs_llm or (not ordered and instruction.strip()):
                 retrieved = memory_service.retrieve_for_diff(repo, [file_path], current_content[:4000], max_chars=1500)
-                edits, llm_summary = await _generate_llm_edits(
-                    repo,
-                    pr_num,
-                    file_path,
-                    current_content,
-                    [f for _, f in needs_llm],
-                    instruction,
-                    retrieved.get("rules") or [],
+                # LLM edits are not attributable to individual findings, so those
+                # findings stay open for the next review pass either way. The
+                # verifier decides whether this change is reported as verified
+                # and supplies the objections for one bounded retry.
+                patched, llm_applied, llm_summaries, llm_errors = await _llm_fix_with_verification(
+                    repo=repo,
+                    pr_num=pr_num,
+                    file_path=file_path,
+                    original=original,
+                    base_content=current_content,
+                    findings=[f for _, f in needs_llm],
+                    instruction=instruction,
+                    memories=retrieved.get("rules") or [],
+                    verifications=verifications,
                     client=http,
                 )
-                if edits:
-                    patched, count = apply_text_edits(current_content, edits)
-                    if count > 0 and patched != current_content:
-                        current_content = patched
-                        applied_here = True
-                        # LLM edits are not attributable to individual findings
-                        # and are not independently verified per finding, so
-                        # leave those findings open for the next review pass.
-                        if llm_summary:
-                            summaries.append(llm_summary)
-                    else:
-                        errors.append(f"Generated edits for {file_path} did not match verbatim file content")
-                elif llm_summary:
-                    errors.append(f"{file_path}: {llm_summary}")
+                if llm_applied and patched != current_content:
+                    current_content = patched
+                    applied_here = True
+                summaries.extend(llm_summaries)
+                errors.extend(llm_errors)
 
             if applied_here and current_content != original:
                 updated_files[file_path] = current_content
@@ -869,6 +1002,8 @@ async def run_pr_fix(
                 diff=full_diff,
                 author=author,
                 created_at=now_iso,
+                verification=verifications,
+                iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
             )
             return _save_fix_run(run)
 
@@ -964,6 +1099,8 @@ async def run_pr_fix(
                 error=str(exc)[:500],
                 author=author,
                 created_at=now_iso,
+                verification=verifications,
+                iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
             )
             return _save_fix_run(run)
 
@@ -1006,5 +1143,7 @@ async def run_pr_fix(
             pr_number_created=created_pr_number,
             author=author,
             created_at=now_iso,
+            verification=verifications,
+            iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
         )
         return _save_fix_run(run)

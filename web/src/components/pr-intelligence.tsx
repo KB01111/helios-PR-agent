@@ -7,8 +7,8 @@
 // - Unknown coverage is labelled "Coverage unknown", unknown/absent values say
 //   "Not reported" rather than being guessed.
 import { CheckCircle, ShieldCheck, Warning } from "@phosphor-icons/react";
-import { Badge, Card, CodeChip, Empty, KeyValueList, Skeleton, StatusPill, relTime, type Tone } from "@/components/ui";
-import type { WorkflowEvent, WorkflowIntelligence } from "@/lib/api";
+import { Badge, Card, CodeChip, KeyValueList, Skeleton, StatusPill, relTime, type Tone } from "@/components/ui";
+import type { WorkflowEvent, WorkflowIntelligence, WorkflowSpecialists } from "@/lib/api";
 
 const MAX_EVENTS = 20;
 
@@ -18,6 +18,18 @@ function clean(value: unknown): string | null {
 
 function humanize(value: string): string {
   return value.replace(/[_-]+/g, " ").trim();
+}
+
+/** Friendly names for the specialist roles the engine reports. */
+const ROLE_LABELS: Record<string, string> = {
+  security_reviewer: "Security",
+  performance_reviewer: "Performance",
+  test_and_regression_agent: "Regression tests",
+  architecture_reviewer: "Architecture",
+};
+
+function roleLabel(role: string): string {
+  return ROLE_LABELS[role] ?? humanize(role);
 }
 
 /** Epoch seconds or ms, or a date string -> epoch ms; null when unparseable/absent. */
@@ -78,6 +90,71 @@ function countBy(values: (string | null)[]): [string, number][] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
+/**
+ * Focused review passes for the PR's latest run (opt-in per repo).
+ * Renders nothing when the engine did not report a plan, and says so plainly
+ * when it reported one that was switched off.
+ */
+export function SpecialistPasses({ specialists }: { specialists: WorkflowSpecialists | null | undefined }) {
+  if (!specialists || typeof specialists !== "object") return null;
+  const run = Array.isArray(specialists.roles_run) ? specialists.roles_run.filter(Boolean) : [];
+  const failed = Array.isArray(specialists.roles_failed) ? specialists.roles_failed.filter(Boolean) : [];
+  const skipped = Array.isArray(specialists.roles_skipped) ? specialists.roles_skipped.filter(Boolean) : [];
+  const added = typeof specialists.findings_added === "number" ? specialists.findings_added : null;
+  const riskBand = clean(specialists.risk_band);
+  const enabled = specialists.enabled === true;
+
+  return (
+    <section aria-label="Specialist review passes">
+      <h3 className="text-sm font-semibold text-foreground">Specialist passes</h3>
+      {!enabled ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Off for this repository — reviews use the single-pass engine
+          {skipped.length ? ` with guidance for: ${skipped.map(roleLabel).join(", ")}` : ""}. Enable
+          <span className="font-medium text-foreground"> Deep specialist passes</span> in the repository config to add focused
+          security, performance, regression and architecture passes.
+        </p>
+      ) : (
+        <div className="mt-2 grid gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground">Ran:</span>
+            {run.length ? (
+              run.map((role) => (
+                <Badge key={role} tone="success">
+                  {roleLabel(role)}
+                </Badge>
+              ))
+            ) : (
+              <span className="text-muted-foreground">
+                no focused pass was justified by this diff
+              </span>
+            )}
+            {failed.map((role) => (
+              <Badge key={role} tone="warning">
+                {roleLabel(role)} unavailable
+              </Badge>
+            ))}
+          </div>
+          {skipped.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-muted-foreground">Guidance only:</span>
+              {skipped.map((role) => (
+                <Badge key={role}>{roleLabel(role)}</Badge>
+              ))}
+            </div>
+          )}
+          <p className="text-muted-foreground">
+            {riskBand ? `Risk band ${riskBand}. ` : ""}
+            {added === null
+              ? "Added findings were not reported."
+              : `${added} candidate finding${added === 1 ? "" : "s"} from focused passes, before deduplication.`}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** True only when the payload actually reports something verifiable. */
 function hasWorkflowData(data: WorkflowIntelligence): boolean {
   return (
@@ -95,7 +172,15 @@ function hasWorkflowData(data: WorkflowIntelligence): boolean {
   );
 }
 
-export function PrIntelligence({ data, loading = false }: { data: WorkflowIntelligence | null | undefined; loading?: boolean }) {
+export function PrIntelligence({
+  data,
+  loading = false,
+  specialists = null,
+}: {
+  data: WorkflowIntelligence | null | undefined;
+  loading?: boolean;
+  specialists?: WorkflowSpecialists | null;
+}) {
   if (loading && data == null) {
     return (
       <Card className="p-5" aria-busy="true">
@@ -119,10 +204,18 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
         <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
           <ShieldCheck className="size-4 text-primary-ink" aria-hidden="true" /> Workflow intelligence
         </h2>
-        <Empty title="Workflow data not available yet — no verified workflow state for this PR" icon={<ShieldCheck className="size-5" aria-hidden="true" />}>
-          The workflow endpoint returned no verified state for this pull request, so nothing is being inferred here. Stage, gate, coverage and
-          reviewer status will appear above once the backend reports them.
-        </Empty>
+        {specialists ? (
+          <div className="mt-3 border-t border-border/70 pt-3">
+            <SpecialistPasses specialists={specialists} />
+          </div>
+        ) : null}
+        <p className="mt-3 flex items-start gap-1.5 border-t border-border/70 pt-3 text-xs text-muted-foreground">
+          <Warning className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span>
+            No verified workflow state for this pull request, so nothing is inferred here. Stage, gate and coverage appear
+            once the backend reports them.
+          </span>
+        </p>
       </Card>
     );
   }
@@ -393,6 +486,12 @@ export function PrIntelligence({ data, loading = false }: { data: WorkflowIntell
           )}
         </section>
       </div>
+
+      {specialists ? (
+        <div className="mt-5 border-t border-border/70 pt-4">
+          <SpecialistPasses specialists={specialists} />
+        </div>
+      ) : null}
 
       {/* Timeline */}
       <section aria-label="Workflow timeline" className="mt-5">

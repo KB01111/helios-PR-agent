@@ -33,6 +33,7 @@ from review import (
     publish_review,
     render_pragent_yaml,
     render_summary_comment,
+    run_specialist_pass,
     run_structured_review,
     save_pr_findings,
     set_finding_state,
@@ -576,6 +577,32 @@ def test_merge_agent_and_repo_config_and_auto_review_filters():
     assert should_auto_review({"draft": False, "base_ref": "main", "title": "Fix bug"}, m2)[0] is True
 
 
+def test_specialists_config_defaults_off_round_trips_and_renders():
+    # Default: focused passes are off, and the merged config says so explicitly.
+    assert RepoConfig().specialists.enabled is False
+    assert merge_agent_and_repo_config({"id": "a"}, None)["specialists"] == {
+        "enabled": False,
+        "max_passes": 2,
+        "roles": [],
+    }
+
+    rc = parse_pragent_yaml(
+        "specialists:\n  enabled: true\n  max_passes: 3\n  roles: [security_reviewer]\n",
+        use_pyyaml=False,
+    )
+    assert rc.specialists.enabled is True
+    assert rc.specialists.max_passes == 3
+    assert merge_agent_and_repo_config({"id": "a"}, rc)["specialists"]["roles"] == ["security_reviewer"]
+
+    rendered = render_pragent_yaml(rc)
+    assert "specialists:" in rendered
+    assert "enabled: true" in rendered
+    assert "max_passes: 3" in rendered
+
+    # Out-of-range values are clamped instead of failing the whole config.
+    assert RepoConfig.model_validate({"specialists": {"max_passes": 99}}).specialists.max_passes == 3
+
+
 # ---------------------------------------------------------------------------
 # 3. JSON extraction, Pass A retry/fallback, Pass B prompt & Pass C verification
 # ---------------------------------------------------------------------------
@@ -690,6 +717,211 @@ def test_pass_b_injects_path_instructions_and_memories_and_retries():
     assert findings[0].severity == "critical"
     assert findings[0].category == "security"
     assert findings[0].learning_ids == ["mem42"]
+
+
+# ---------------------------------------------------------------------------
+# Specialist role guidance / opt-in focused passes
+# ---------------------------------------------------------------------------
+
+
+def _focus_prompt(parsed, focus, *, focused=False):
+    captured: list[str] = []
+
+    async def mock_llm(messages, _json_mode):
+        captured.append(messages[0]["content"])
+        return json.dumps({"findings": []})
+
+    asyncio.run(
+        generate_findings(
+            parsed,
+            {"repo": "o/r", "pr_number": 1},
+            focus=focus,
+            focused=focused,
+            llm_call=mock_llm,
+        )
+    )
+    return captured[0]
+
+
+def test_pass_b_focus_block_names_roles_and_renders_in_priority_order():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    prompt = _focus_prompt(parsed, ["performance_reviewer", "security_reviewer"])
+    # The general pass carries *guidance*, not a focused pass, so the two
+    # headers stay distinguishable in logs and prompts.
+    assert "Role guidance for this diff: security_reviewer, performance_reviewer" in prompt
+    assert "Specialist review:" not in prompt
+    # Only the requested roles' guidance is present.
+    assert "Security focus:" in prompt and "Performance focus:" in prompt
+    assert "Regression focus:" not in prompt
+
+
+def test_pass_b_focused_pass_uses_the_specialist_header():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    prompt = _focus_prompt(parsed, ["security_reviewer"], focused=True)
+    assert "Specialist review: security_reviewer" in prompt
+    assert "Role guidance for this diff:" not in prompt
+
+
+def test_pass_b_without_focus_has_no_role_block():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    prompt = _focus_prompt(parsed, None)
+    assert "Specialist review:" not in prompt
+    assert "Role guidance for this diff:" not in prompt
+
+
+def test_plan_for_diff_is_opt_in_and_reports_the_guidance_roles(monkeypatch):
+    from review import specialists as review_specialists
+
+    monkeypatch.delenv("REVIEW_SPECIALIST_PASSES", raising=False)
+    off = review_specialists.plan_for_diff(
+        paths=["backend/auth.py"], merged_config={"specialists": {"enabled": False}}
+    )
+    assert off["roles"] == []  # nosec B101
+    assert off["focus"] == ["security_reviewer"]  # guidance is free, passes are not
+
+    on = review_specialists.plan_for_diff(
+        paths=["backend/auth.py"],
+        merged_config={"specialists": {"enabled": True, "max_passes": 2}},
+    )
+    assert on["roles"] == ["security_reviewer"]  # nosec B101
+    assert on["risk_band"] == "high"  # nosec B101
+
+
+def test_plan_for_diff_env_kill_switch_wins_over_repo_config(monkeypatch):
+    from review import specialists as review_specialists
+
+    monkeypatch.setenv("REVIEW_SPECIALIST_PASSES", "0")
+    plan = review_specialists.plan_for_diff(
+        paths=["backend/auth.py"],
+        merged_config={"specialists": {"enabled": True, "max_passes": 2}},
+    )
+    assert plan["roles"] == []  # nosec B101
+
+
+def test_run_specialist_pass_rejects_unknown_role():
+    parsed = parse_unified_diff(SAMPLE_DIFF)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            run_specialist_pass(
+                "not_a_role", parsed, {"repo": "o/r", "pr_number": 1},
+                budgeted_diff="", llm_call=lambda *a: None,
+            )
+        )
+
+
+def _specialist_review(monkeypatch, enabled: bool, fail_security: bool = False):
+    """End-to-end review whose fake LLM answers each specialist pass distinctly.
+
+    Focused passes are opted in through `.pragent.yaml` -- the real switch -- so
+    this exercises base-branch config loading too.
+    """
+    head = "c" * 40
+    repo = "acme/spec"
+    cfg_yaml = b"specialists:\n  enabled: true\n  max_passes: 2\n"
+    diff = """\
+diff --git a/backend/auth.py b/backend/auth.py
+--- a/backend/auth.py
++++ b/backend/auth.py
+@@ -1,3 +1,4 @@
++import os
+ def verify_token(token):
+-    return True
++    return token == os.environ.get("TOKEN")
+"""
+    calls: list[str] = []
+
+    def gh(method, url, headers, params, body=None):
+        if url.endswith("/contents/.pragent.yaml"):
+            if not enabled:
+                return _FakeResp(404)
+            return _FakeResp(200, {"sha": "cfgspec", "content": base64.b64encode(cfg_yaml).decode()})
+        if url.endswith("/pulls/51") and (headers or {}).get("Accept") == "application/vnd.github.diff":
+            return _FakeResp(200, text=diff)
+        if url.endswith("/pulls/51"):
+            return _FakeResp(200, {
+                "number": 51, "title": "Token check", "body": "", "state": "open", "draft": False,
+                "head": {"sha": head, "ref": "feat", "repo": {"full_name": repo}},
+                "base": {"sha": "b" * 40, "ref": "main"},
+                "user": {"login": "dev"}, "html_url": f"https://github.com/{repo}/pull/51",
+            })
+        if "/compare/" in url:
+            return _FakeResp(404)
+        if method == "GET" and url.endswith("/issues/51/comments"):
+            return _FakeResp(200, [])
+        if method == "POST" and url.endswith("/pulls/51/reviews"):
+            return _FakeResp(201, {"id": 1})
+        if method == "GET" and "/check-runs" in url:
+            return _FakeResp(200, {"total_count": 0, "check_runs": []})
+        if method == "POST" and url.endswith("/check-runs"):
+            return _FakeResp(201, {"id": 5})
+        if "pulls/51/files" in url:
+            return _FakeResp(200, [])
+        return _FakeResp(200, [])
+
+    async def llm(messages, _json_mode):
+        system = messages[0]["content"]
+        if "PR walkthrough" in system:
+            return json.dumps({"summary": "Token check.", "effort": 1, "file_table": [], "sequence_diagram": None})
+        marker = "Specialist review: "
+        if marker in system:
+            # A focused pass, not the general one: the marker only appears at
+            # the head of a specialist prompt (docs/HELIOS_WORKFLOW.md).
+            role = system.split(marker, 1)[1].split("\n", 1)[0].split(",", 1)[0].strip()
+            calls.append(role)
+            if fail_security and role == "security_reviewer":
+                raise RuntimeError("provider unavailable")
+            return json.dumps({"findings": [{
+                "file": "backend/auth.py", "start_line": 3, "end_line": 3, "side": "RIGHT",
+                "severity": "major", "category": "security",
+                "title": f"env token comparison ({role})",
+                "body": "Compare secrets in constant time.",
+                "confidence": 0.9, "learning_ids": [],
+            }]})
+        return json.dumps({"findings": []})
+
+    result = asyncio.run(
+        run_structured_review(
+            {"id": "reviewer"},
+            {"repo": repo, "pr_number": 51, "sha": head, "base_ref": "main",
+             "base_sha": "b" * 40, "github_token": "tok"},
+            github_client=_MockGitHubClient(gh),
+            llm_call=llm,
+        )
+    )
+    return result, calls
+
+
+def test_review_runs_no_specialist_pass_unless_the_repo_opts_in(monkeypatch):
+    result, calls = _specialist_review(monkeypatch, enabled=False)
+    assert calls == []  # nosec B101
+    report = result["specialists"]
+    assert report["enabled"] is False  # nosec B101
+    # Guidance is free, so the general pass still carries the security block.
+    assert report["focus_roles"] == ["security_reviewer"]  # nosec B101
+    assert report["roles_skipped"] == ["security_reviewer"]  # nosec B101
+
+
+def test_review_merges_and_dedupes_specialist_findings(monkeypatch):
+    result, calls = _specialist_review(monkeypatch, enabled=True)
+    assert calls == ["security_reviewer"]  # nosec B101
+    report = result["specialists"]
+    assert report["enabled"] is True  # nosec B101
+    assert report["roles_run"] == ["security_reviewer"]  # nosec B101
+    assert report["roles_failed"] == []  # nosec B101
+    assert report["findings_added"] == 1  # nosec B101
+    # The specialist finding reaches the published review exactly once.
+    titles = [f["title"] for f in result["new_findings"]]
+    assert titles.count("env token comparison (security_reviewer)") == 1  # nosec B101
+
+
+def test_failing_specialist_pass_degrades_honestly(monkeypatch):
+    result, calls = _specialist_review(monkeypatch, enabled=True, fail_security=True)
+    assert calls == ["security_reviewer"]  # nosec B101
+    assert result["status"] in ("completed", "completed_no_comment")  # nosec B101
+    report = result["specialists"]
+    assert report["roles_run"] == []  # nosec B101
+    assert report["roles_failed"] == ["security_reviewer"]  # nosec B101
+    assert any("partial specialist coverage" in line for line in result["logs"])  # nosec B101
 
 
 def test_pass_c_verifier_hallucinations_fences_profiles_dismissals_and_fingerprints():

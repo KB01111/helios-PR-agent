@@ -56,7 +56,7 @@ additive; the existing readiness score/check publication is unchanged
 | `repair.py` | Bounded repair-loop planner (default max 3 iterations; stops on repeated failure signature, stale head, unavailable CI/verification, exhausted budget, no progress, human-required) |
 | `reviewer_memory.py` | Measured per-provider precision/duplicate-rate/latency from outcomes only. Hints affect validation order/waiting only — metrics can never mark a finding correct, and there is no instruction-ingestion path |
 | `evalbench.py` | Precision/recall/duplicate-rate evaluator over caller-supplied expected/found keys (denominators of 0 → `None`, never fake numbers) plus a synthetic seeded-defect catalog. Historical PR #38/#40/#41 replay fixtures are **not** included — they must be curated from real PR data |
-| `specialists.py` | Mission role activation (`review_aggregator`, `finding_validator`, `risk_and_task_planner`, correctness/architecture/security/performance/test/coding/independent-verifier/learning) by deterministic risk/flags only |
+| `specialists.py` | Mission role activation (`review_aggregator`, `finding_validator`, `risk_and_task_planner`, correctness/architecture/security/performance/test/coding/independent-verifier/learning) by deterministic risk/flags only. Also `classify_paths` (path-only risk band + flags), `focus_roles` (the guidance the single review prompt always carries) and `plan_specialist_passes` (capped, priority-ordered passes) |
 
 ### Wiring (shadow mode)
 
@@ -93,6 +93,36 @@ additive; the existing readiness score/check publication is unchanged
   `external_review_collected` ledger event. The workflow endpoint returns it
   as `collection`, and a complete collection counts as collected evidence
   for the shadow gate.
+
+## Review subagents and verified fixes
+
+The review engine is no longer one generic pass per batch: `specialists.py`
+decides which roles a diff justifies, and the pipeline renders their guidance
+into the review prompt.
+
+- **Always on, free:** every Pass B call carries the role-focus block for the
+  roles the changed paths select (`security_reviewer`, `performance_reviewer`,
+  `test_and_regression_agent`, `architecture_reviewer`), headed
+  `Role guidance for this diff: …`. No extra LLM call.
+- **Opt-in focused passes:** `specialists.enabled: true` in `.pragent.yaml`
+  (or `REVIEW_SPECIALIST_PASSES=1` for an operator) runs each selected role as
+  its own strict-schema pass over the highest-risk diff batch, headed
+  `Specialist review: <role>`, concurrently under `REVIEW_CONCURRENCY`,
+  checkpointed per role, merged before Pass C so fingerprints dedupe. A failing
+  pass is logged and recorded as a coverage gap — it never fails the review.
+  Budget: `specialists.max_passes` (default 2, +1 at critical, 1 on a partial
+  run, capped at 3); `specialists.roles` narrows the set.
+  `REVIEW_SPECIALIST_PASSES=0` disables it even where a repo opted in.
+- **Verified fixes:** `backend/autofix/verify.py` asks a separate, read-only
+  pass whether an LLM-authored edit resolves the finding (strict
+  `{verdict, confidence, objections}`), and `workflow/repair.RepairLoop` bounds
+  the retry (2 attempts, stopping on repeated objections). Verification never
+  marks a finding resolved — findings still close only when a later review
+  confirms the fix. `REVIEW_FIX_VERIFICATION=0` turns it off.
+- **Run reporting:** `run_structured_review` returns
+  `specialists: {enabled, risk_band, focus_roles, roles_run, roles_failed,
+  roles_skipped, findings_added}`; `main.py` stores it on the run record and
+  the web PR page renders it next to merge readiness.
 
 ## Execution backends (`backend/sandboxes/execution.py`)
 
@@ -144,6 +174,8 @@ and unavailable/timed-out executions can never satisfy
 | `CSB_API_KEY` / `CODESANDBOX_API_TOKEN` | CodeSandbox API token (secret; runtime-settings recognized) |
 | `HELIOS_CODESANDBOX_HELPER`, `HELIOS_NODE_BIN` | Overrides for helper path / node binary |
 | `HELIOS_BOT_LOGINS` | Edge worker: comma-separated own-bot logins never forwarded (default `pr-agent[bot]`) |
+| `REVIEW_SPECIALIST_PASSES` | `1` forces focused review passes on for every repo, `0` disables them; unset follows `.pragent.yaml` |
+| `REVIEW_FIX_VERIFICATION` | `0` disables independent verification of LLM-authored fixes (on by default) |
 
 ## Known limitations (explicit, not hidden)
 
@@ -183,3 +215,9 @@ and unavailable/timed-out executions can never satisfy
     review-only until the spending limit is raised (account action, not code).
 11. The edge worker's own-bot default (`pr-agent[bot]`) must be overridden
     via `HELIOS_BOT_LOGINS` if the deployed GitHub App login differs.
+12. Focused review passes see the highest-risk diff batch only; when the diff
+    was split, the remaining batches are covered by the general pass and the
+    gap is stated in the pass's coverage note rather than silently reviewed.
+13. Fix verification judges a candidate edit from the finding, the original
+    windows and the diff. It is evidence about this change, not proof of
+    correctness, and it never closes a finding by itself.
