@@ -34,6 +34,7 @@ try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
     import github_app
     import store
+    import llm_router
     from sandboxes.providers_review import (
         GITHUB_API,
         _find_previous_review_comment,
@@ -44,7 +45,7 @@ try:  # cwd=backend / PYTHONPATH=backend
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import github_app  # type: ignore[no-redef]
-    from backend import store  # type: ignore[no-redef]
+    from backend import llm_router, store  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         GITHUB_API,
         _find_previous_review_comment,
@@ -1424,7 +1425,7 @@ async def _post_review_decision(
     agent_name: str,
     reason: str,
 ) -> bool:
-    """Post a body-only decision review when the decision changes for ``head_sha``; never raises.
+    """Post a body-only review when the decision changes for a head; never raises.
 
     Tracks the last confirmed decision per ``(repo, pr_number, head_sha)`` so consecutive
     repeats are suppressed while a genuine flip (e.g. ``REQUEST_CHANGES -> APPROVE ->
@@ -1433,28 +1434,8 @@ async def _post_review_decision(
     """
     if not github_token or not head_sha or event not in ("APPROVE", "REQUEST_CHANGES"):
         return False
-    base_key = f"review-decision:{_norm_repo(repo)}#{int(pr_number)}@{head_sha}"
-    state_key = f"{base_key}:last"
-    inflight_key = f"{base_key}:inflight"
-    try:
-        last_state = await asyncio.to_thread(store.rget, state_key)
-        if last_state in (event, f"422:{event}"):
-            return False
-        if not await store.arset(inflight_key, event, ex=120, nx=True):
-            return False
-    except Exception as exc:
-        log.warning("review.publisher: could not claim review decision (%s)", type(exc).__name__)
-        return False
-
-    async def _release_inflight() -> None:
-        try:
-            await asyncio.to_thread(store.rdelete, inflight_key)
-        except Exception as cleanup_exc:
-            log.warning(
-                "review.publisher: failed to clear inflight decision lock (%s); will expire via TTL",
-                type(cleanup_exc).__name__,
-            )
-
+    key = f"review-decision:{_norm_repo(repo)}#{int(pr_number)}@{head_sha}"
+    refused = f"{key}:refused:{event}"
     marker = f"<!-- pr-agent-decision:{head_sha}:{event} -->"
     verb = "Approved" if event == "APPROVE" else "Changes requested"
     payload = {
@@ -1463,32 +1444,27 @@ async def _post_review_decision(
         "body": f"\U0001f916 {agent_name}: {verb} \u2014 {reason}\n\n{marker}",
     }
     try:
-        resp = await client.post(
-            f"{GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/reviews",
-            headers={
-                "Authorization": f"Bearer {github_token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            json=payload,
-        )
+        # Serialize transitions for this head. The lease releases even on POST errors.
+        async with store.akey_lock(f"{key}:lock", lease_s=120):
+            if await store.arget(key) == event or await store.arget(refused):
+                return False
+            resp = await client.post(
+                f"{GITHUB_API}/repos/{repo}/pulls/{int(pr_number)}/reviews",
+                headers={
+                    "Authorization": f"Bearer {github_token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                json=payload,
+            )
+            if resp.status_code in (200, 201):
+                await store.arset(key, event, ex=dm.FINDING_TTL_S)
+                return True
+            if resp.status_code == 422:
+                await store.arset(refused, "1", ex=dm.FINDING_TTL_S)
     except Exception as exc:
-        log.warning("review.publisher: review decision post raised %s", type(exc).__name__)
-        await _release_inflight()
+        log.warning("review.publisher: review decision failed (%s)", type(exc).__name__)
         return False
-    if resp.status_code in (200, 201):
-        try:
-            await store.arset(state_key, event, ex=dm.FINDING_TTL_S)
-        except Exception as exc:
-            log.warning("review.publisher: could not persist decision state (%s)", type(exc).__name__)
-        await _release_inflight()
-        return True
-    if resp.status_code == 422:  # 422 is permanent for this head+event; remember without retrying.
-        try:
-            await store.arset(state_key, f"422:{event}", ex=dm.FINDING_TTL_S)
-        except Exception as exc:
-            log.warning("review.publisher: could not persist 422 decision state (%s)", type(exc).__name__)
-    await _release_inflight()
     log.info("review.publisher: %s review for %s#%s returned HTTP %s", event, repo, pr_number, resp.status_code)
     return False
 
@@ -1633,8 +1609,9 @@ async def run_structured_review(
 
     # Check LLM key upfront unless a custom llm_call is injected (e.g. unit tests)
     if llm_call is None:
-        _, _, llm_key, llm_key_env = resolve_llm_runtime()
-        if not llm_key:
+        routes = llm_router.route_chain()
+        if not any(llm_router.llm_key_for(route.provider)[0] for route in routes):
+            _, llm_key_env = llm_router.llm_key_for(routes[0].provider)
             logs.append(f"review_only: {llm_key_env} missing — cannot call LLM.")
             return _review_result(status="failed", logs=logs)
 
@@ -2020,9 +1997,11 @@ async def run_structured_review(
         ]
         if external_requested:
             try:
+                eligible = [df for df in parsed_diff.files if _file_allowed(df.path, path_filters)]
+                scan_diff = ParsedDiff(files=eligible, files_by_path={df.path: df for df in eligible})
                 ext_findings, ext_status = await asyncio.to_thread(
                     run_external_scanners,
-                    parsed_diff,
+                    scan_diff,
                     external_requested,
                     logs=logs,
                     path_filter=lambda p: _file_allowed(p, path_filters),

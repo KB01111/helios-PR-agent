@@ -332,6 +332,9 @@ function countBy(values: (string | null)[]): [string, number][] {
 }
 
 export function IntelligencePage({ active }: { active: boolean }) {
+  const backend = useApp((s) => s.backendUrl);
+  const session = useApp((s) => s.secrets.api);
+  const fieldId = React.useId();
   const picked = useApp((s) => s.pickedRepos);
   const [repo, setRepo] = React.useState("");
   const [pr, setPr] = React.useState("");
@@ -359,9 +362,9 @@ export function IntelligencePage({ active }: { active: boolean }) {
     setRepo((cur) => (!cur.trim() && picked.length ? picked[0] : cur));
   }, [picked]);
 
-  React.useEffect(() => {
-    // Switching repo or PR invalidates any in-flight workflow request and clears
-    // prior PR state so stale responses can never overwrite the new selection.
+  React.useLayoutEffect(() => {
+    // Switching repo, PR, backend, or session invalidates any in-flight workflow request
+    // and clears prior PR state so stale responses can never overwrite the new selection.
     targetGenRef.current += 1;
     wfLoadSeqRef.current += 1;
     setWf(null);
@@ -372,14 +375,14 @@ export function IntelligencePage({ active }: { active: boolean }) {
     setSelectedNodeId(null);
     setConfirmCancel(false);
     setOpFeedback(null);
-  }, [repo, pr]);
+  }, [repo, pr, backend, session]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     askReqRef.current += 1;
+    setAnswer(null);
     askingRef.current = false;
     setAsking(false);
-    setAnswer(null);
-  }, [repo]);
+  }, [repo, backend, session]);
 
   React.useEffect(
     () => () => {
@@ -592,11 +595,12 @@ export function IntelligencePage({ active }: { active: boolean }) {
         }
       >
         <FieldGrid>
-          <Field label="Repository" hint="owner/name">
-            <Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" />
+          <Field htmlFor={`${fieldId}-repo`} label="Repository" hint="owner/name">
+            <Input id={`${fieldId}-repo`} value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" />
           </Field>
-          <Field label="Pull request">
+          <Field htmlFor={`${fieldId}-pr`} label="Pull request">
             <Input
+              id={`${fieldId}-pr`}
               value={pr}
               onChange={(e) => setPr(e.target.value.replace(/[^0-9]/g, ""))}
               placeholder="123"
@@ -1587,9 +1591,9 @@ export function IntelligencePage({ active }: { active: boolean }) {
           </ButtonRow>
         }
       >
-        <Field label="Question">
+        <Field htmlFor={`${fieldId}-question`} label="Question">
           <Input
-            value={question}
+            id={`${fieldId}-question`} value={question}
             onChange={(e) => setQuestion(e.target.value)}
             placeholder="Where is merge readiness computed?"
             onKeyDown={(e) => {

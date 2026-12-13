@@ -531,28 +531,23 @@ async def _call_primary_route(
             )
         return response
 
+    def _content(response: Any) -> str:
+        try:
+            return _extract_choice_content(response.json())
+        except ValueError as exc:
+            raise LLMCallError("Invalid JSON in LLM response") from exc
+
     own = client is None
     http_client = client or gh_http.client(timeout=120.0)
     try:
         resp = await _post(http_client, send_model, json_mode)
-        if llm_provider == "opencode_go" and send_model == "deepseek-v4.1-flash-free" and resp.status_code == 429:
-            free_model = "google/gemma-4-26b-a4b-it:free"
-            free_provider, _, free_key, _ = resolve_llm_runtime(provider="openrouter", model=free_model)
-            if free_key:
-                llm_provider = free_provider
-                llm_key = free_key
-                llm_url, free_headers, send_model = llm_chat_request(free_provider, free_model, repo, pr_number)
-                req_headers = {"Authorization": f"Bearer {free_key}", "Content-Type": "application/json", **free_headers}
-                if logs is not None:
-                    logs.append("review: OpenCode free quota exhausted; using the configured OpenRouter free route.")
-                resp = await _post(http_client, send_model, json_mode)
         # Some free models/endpoints reject response_format; retry once without it.
         if json_mode and resp.status_code in (400, 422):
             if logs is not None:
                 logs.append(f"review: model '{send_model}' rejected json_object mode (HTTP {resp.status_code}); retrying plain prompt.")
             resp = await _post(http_client, send_model, False)
 
-        content = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
+        content = _content(resp) if resp.status_code == 200 else ""
 
         if (
             llm_provider == "openrouter"
@@ -566,7 +561,7 @@ async def _call_primary_route(
                 )
             resp = await _post(http_client, OPENROUTER_FALLBACK_MODEL, False)
             if resp.status_code == 200:
-                content = _extract_choice_content(resp.json())
+                content = _content(resp)
 
         if resp.status_code != 200:
             snippet = _sanitize_error_snippet(resp, llm_key)
@@ -574,7 +569,7 @@ async def _call_primary_route(
                 f"LLM call failed HTTP {resp.status_code}" + (f" ({snippet})" if snippet else "")
             )
         if not (content and content.strip()):
-            raise LLMCallError("LLM call returned empty response (HTTP 200)")
+            raise LLMCallError("LLM returned empty content")
         return content
     finally:
         if own and hasattr(http_client, "aclose"):

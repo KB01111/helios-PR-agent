@@ -206,6 +206,16 @@ def test_review_openrouter_request_is_unchanged(monkeypatch):
     assert not any(FAKE_KEY in line for line in logs)  # nosec B101
 
 
+def test_structured_review_accepts_fallback_key_alone(monkeypatch):
+    calls = []
+    _install_fake_httpx(monkeypatch, calls)
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("LLM_FALLBACK_CHAIN", "commandcode")
+    monkeypatch.setenv("COMMANDCODE_API_KEY", FAKE_KEY)
+    assert _review()["status"] == "completed"
+    assert "commandcode.ai" in _llm_post(calls)["url"]
+
+
 def test_review_commandcode_strips_prefix_and_uses_alias_key(monkeypatch):
     calls = []
     _install_fake_httpx(monkeypatch, calls)
@@ -226,10 +236,11 @@ def test_opencode_free_model_uses_console_endpoint():
 
 
 def test_exhausted_opencode_free_quota_uses_configured_free_fallback(monkeypatch):
-    from review.pipeline import call_llm
+    from review.pipeline import LLMCallError, call_llm
 
     monkeypatch.setenv("LLM_PROVIDER", "opencode_go")
     monkeypatch.setenv("LLM_MODEL", "deepseek-v4.1-flash-free")
+    monkeypatch.setenv("LLM_FALLBACK_CHAIN", "openrouter:google/gemma-4-26b-a4b-it:free")
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "opencode-key")
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
     calls = []
@@ -245,6 +256,12 @@ def test_exhausted_opencode_free_quota_uses_configured_free_fallback(monkeypatch
     assert calls[-1] == (
         "https://openrouter.ai/api/v1/chat/completions", "Bearer openrouter-key", "google/gemma-4-26b-a4b-it:free"
     )
+
+    calls.clear()
+    monkeypatch.delenv("LLM_FALLBACK_CHAIN")
+    with pytest.raises(LLMCallError, match="429"):
+        asyncio.run(call_llm([], repo="owner/repo", pr_number=1, client=Client()))
+    assert len(calls) == 1
 
 
 def test_openrouter_free_retries_timed_out_model_call_once(monkeypatch):

@@ -86,6 +86,8 @@ class MergeSignals(BaseModel):
     pr_state: str = "open"
     base_ref: str = ""
     head_ref: str = ""
+    manifest_files: list[str] | None = Field(default=None, exclude=True)
+    base_sha: str = Field(default="", exclude=True)
     head_verified: bool = True
     incomplete_signals: list[str] = Field(default_factory=list)
 
@@ -814,7 +816,18 @@ async def collect_signals(
                         })
     _ = agent_config
 
+    manifest_files = None
+    if files is not None and "files" not in incomplete_signals:
+        paths = [row.get("filename") for row in files]
+        if (all(isinstance(path, str) and path.strip() for path in paths)
+                and len(set(paths)) == len(paths) == pr.get("changed_files", len(paths))):
+            manifest_files = paths
+        else:
+            _mark_incomplete("files")
+
     signals = MergeSignals(
+        manifest_files=manifest_files,
+        base_sha=str(base_obj.get("sha") or ""),
         has_conflicts=has_conflicts,
         failing_checks=failing_checks,
         pending_checks=pending_checks,

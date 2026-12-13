@@ -1233,7 +1233,7 @@ function WikiWorkspaceContent({
                 </StatusPill>
                 {bundle.config && (
                   <Badge tone={bundle.config.source === "repo" ? "info" : "neutral"}>
-                    {bundle.config.source === "repo" ? ".pragent.yaml active" : "Default policy"}
+                    {bundle.config.source === "repo" ? `${bundle.config.filename ?? "Repository config"} active` : "Default policy"}
                   </Badge>
                 )}
                 {wikiIndex?.indexed_at && (
@@ -2199,7 +2199,7 @@ function PolicySection({
   const branch = appRepo?.default_branch || "main";
   const githubEditUrl =
     config?.source === "repo"
-      ? `https://github.com/${repo}/edit/${encodeURIComponent(branch)}/.pragent.yaml`
+      ? `https://github.com/${repo}/edit/${encodeURIComponent(branch)}/${encodeURIComponent(config.filename ?? ".pragent.yaml")}`
       : `https://github.com/${repo}/new/${encodeURIComponent(branch)}?filename=.pragent.yaml`;
 
   return (
@@ -2209,15 +2209,15 @@ function PolicySection({
         description={
           config
             ? config.source === "repo"
-              ? "Loaded directly from .pragent.yaml in the repository."
-              : "No .pragent.yaml found in repository — showing active agent defaults."
+              ? `Loaded from ${config.filename ?? "the repository"}.`
+              : "No supported configuration found in repository — showing active agent defaults."
             : "Repository configuration could not be loaded."
         }
         icon={<ShieldCheck />}
         badge={
           config && (
             <Badge tone={config.source === "repo" ? "success" : "neutral"}>
-              {config.source === "repo" ? ".pragent.yaml active" : "Default config"}
+              {config.source === "repo" ? `${config.filename ?? "Repository config"} active` : "Default config"}
             </Badge>
           )
         }

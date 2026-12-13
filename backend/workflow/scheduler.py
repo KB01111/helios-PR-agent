@@ -510,7 +510,6 @@ async def run_collection(
         )
     summary = _summarize(result, head_sha)
     summary["finding_count"] = len([f for f in merged_findings if f.validation_status != "DELETED"])
-    st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     try:
         from .context import Ledger, LedgerEvent, StoreAdapter
 
@@ -533,6 +532,8 @@ async def run_collection(
         )
     except Exception as exc:
         log.debug("collector ledger append failed for %s#%s (%s)", repo, pr_number, type(exc).__name__)
+        raise
+    st.rset_json(result_key(repo, pr_number, head_sha), summary, ex=RESULT_TTL_S)
     pkey = pending_key(repo, pr_number)
     raw_current = st.rget(pkey)
     if raw_current is not None:

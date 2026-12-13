@@ -23,7 +23,7 @@ try:  # cwd=backend
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 try:  # cwd=backend / PYTHONPATH=backend
     import datamodel as dm
@@ -337,6 +337,8 @@ class RepoConfig(BaseModel):
     tools: list[str] = Field(default_factory=list, max_length=20)
     specialists: SpecialistsConfig = Field(default_factory=SpecialistsConfig)
     weights: dict[str, int] = Field(default_factory=dict)
+    _source_filename: str | None = PrivateAttr(default=None)
+    _invalid_gate: bool = PrivateAttr(default=False)
     # Not part of the schema: human-readable problems found while parsing
     # (unknown/misspelled keys, CodeRabbit keys that have no equivalent).
     _warnings: list[str] = PrivateAttr(default_factory=list)
@@ -358,6 +360,8 @@ class RepoConfig(BaseModel):
         if not isinstance(data, dict):
             raise ValueError("repo config must be a YAML mapping")
         out = dict(data)
+        if isinstance(out.get("workflow_gate"), str):
+            out["workflow_gate"] = out["workflow_gate"].strip().lower() or None
         reviews = out.get("reviews")
         if isinstance(reviews, dict):
             for key in ("profile", "path_filters", "path_instructions", "auto_review"):
@@ -515,7 +519,7 @@ def translate_coderabbit(data: Any) -> tuple[dict[str, Any], list[str]]:
             })
         out["pre_merge_checks"] = checks
     if isinstance(pmc, dict):
-        builtin = sorted(k for k in pmc if k != "custom_checks")
+        builtin = sorted(str(k) for k in pmc if str(k) != "custom_checks")
         if builtin:
             notes.append(
                 "CodeRabbit built-in pre-merge checks are not supported and were ignored: "
@@ -1131,8 +1135,10 @@ def render_pragent_yaml(config_dict: dict[str, Any] | RepoConfig) -> str:
 
 
 def _cached_config(cached: dict[str, Any]) -> RepoConfig:
-    warnings = cached.get("warnings") if isinstance(cached.get("warnings"), list) else []
-    return RepoConfig.model_validate(cached["config"]).with_warnings([str(w) for w in warnings])
+    warnings = cached["warnings"]
+    cfg = RepoConfig.model_validate(cached["config"]).with_warnings([str(w) for w in warnings])
+    cfg._source_filename = cached["path"]
+    return cfg
 
 
 async def load_repo_config_with_source(
@@ -1179,7 +1185,7 @@ async def load_repo_config_with_source(
     except Exception as exc:
         log.debug("review.config: absent-cache lookup failed for %s (%s)", repo, type(exc).__name__)
     cached = store.rget_json(cache_key)
-    cached_dict = cached if isinstance(cached, dict) else {}
+    cached_dict = cached if isinstance(cached, dict) and isinstance(cached.get("warnings"), list) else {}
     all_absent = True
 
     headers = {
@@ -1256,7 +1262,11 @@ async def load_repo_config_with_source(
                 parsed = parse_pragent_yaml(yaml_text, coderabbit=filename in CODERABBIT_FILENAMES)
             except Exception as exc:
                 log.warning("review.config: invalid %s in %s@%s (%s); using defaults", filename, repo, base_ref, exc)
-                return RepoConfig(), "default"
+                fallback = RepoConfig()
+                if isinstance(exc, ValidationError) and any(e["loc"] == ("workflow_gate",) for e in exc.errors()):
+                    # Invalid policy must reach gate_mode, even when the rest falls back to defaults.
+                    fallback._invalid_gate = True
+                return fallback, "default"
 
             # Store only the fields that were explicitly present (plus full validated dict
             # via exclude_unset=False? Preserve `explicit_fields` so merge knows what was set).
@@ -1271,6 +1281,7 @@ async def load_repo_config_with_source(
                 store.rset_json(cache_key, stored, ex=REPO_CONFIG_TTL_S)
             except Exception as exc:
                 log.warning("review.config: could not cache config for %s (%s)", repo, exc)
+            parsed._source_filename = filename
             return parsed, "repo"
     finally:
         if own and hasattr(client, "aclose"):
@@ -1420,7 +1431,7 @@ def merge_agent_and_repo_config(
         "merge_gate_policy": rc.merge_gate_policy.model_dump(),
         "required_approvals": int(rc.merge_gate_policy.require_approvals),
         "require_approval": bool(agent.get("require_approval", False) or int(rc.merge_gate_policy.require_approvals) > 0),
-        "workflow_gate": rc.workflow_gate if "workflow_gate" in repo_set else agent.get("workflow_gate"),
+        "workflow_gate": "invalid" if rc._invalid_gate else (rc.workflow_gate if "workflow_gate" in repo_set else agent.get("workflow_gate")),
         "workflow": rc.workflow.model_dump(),
         "external_reviews": rc.external_reviews.model_dump(),
         "verification": rc.verification.model_dump(),

@@ -633,7 +633,7 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
     <Dialog
       open={!!repo}
       onClose={onClose}
-      title={`${repo ?? ""} · .pragent.yaml`}
+      title={`${repo ?? ""} · Repository configuration`}
       description="Configure repository-level review profiles, static security scanning, auto-labels, and custom pre-merge checks."
       wide
     >
@@ -646,9 +646,9 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/60 px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               {q.data.source === "repo" ? (
-                <StatusPill tone="success">.pragent.yaml active on {branch || "default branch"}</StatusPill>
+                <StatusPill tone="success">{q.data.filename ?? "Repository config"} active on {branch || "default branch"}</StatusPill>
               ) : (
-                <StatusPill tone="neutral">Using agent defaults (no .pragent.yaml yet)</StatusPill>
+                <StatusPill tone="neutral">Using agent defaults</StatusPill>
               )}
             </div>
             <SegmentedControl

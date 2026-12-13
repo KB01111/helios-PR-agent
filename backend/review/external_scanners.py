@@ -310,7 +310,7 @@ def run_external_scanners(
                 status[tool] = "failed"
                 if logs is not None:
                     logs.append(
-                        f"scanner: `{tool}` exited with fatal status {returncode}; ignoring its output."
+                        f"scanner: `{tool}` scan incomplete (fatal exit status {returncode}); ignoring its output."
                     )
                 continue
             try:
@@ -326,6 +326,26 @@ def run_external_scanners(
                 status[tool] = "failed"
                 if logs is not None:
                     logs.append(f"scanner: `{tool}` emitted a malformed non-object SARIF report.")
+                continue
+            if tool == "semgrep" and (
+                returncode != 0
+                or any(
+                    isinstance(invocation, dict)
+                    and (
+                        invocation.get("executionSuccessful") is False
+                        or any(
+                            isinstance(n, dict) and n.get("level") == "error"
+                            for n in (invocation.get("toolExecutionNotifications") or [])
+                        )
+                    )
+                    for run_data in (sarif.get("runs") or [])
+                    if isinstance(run_data, dict)
+                    for invocation in (run_data.get("invocations") or [])
+                )
+            ):
+                status[tool] = "failed"
+                if logs is not None:
+                    logs.append(f"scanner: `semgrep` scan incomplete (exit {returncode}); results omitted.")
                 continue
             try:
                 tool_hits = findings_from_sarif(sarif, tool=tool, added_lines=added, root=str(src))
