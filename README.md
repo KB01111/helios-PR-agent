@@ -98,7 +98,25 @@ private repos, the GitHub token needs `repo` scope.
   (diff-line validation, profile confidence thresholds & nit caps, dismissed-pattern
   suppression, and finding fingerprinting for incremental `compare` reviews without
   duplicate comments). Reads `.pragent.yaml`/`.pragent.yml` from the PR's **base branch
-  only** (cached by blob SHA).
+  only** (cached by blob SHA). When neither exists, a `.coderabbit.yaml`/`.yml` is
+  translated (profile, path filters/instructions, auto review, custom pre-merge checks,
+  `auto_apply_labels`, `request_changes_workflow`, `chat.auto_reply`); unsupported keys
+  are listed in the summary comment. Unknown or misspelled `.pragent.yaml` keys are no
+  longer dropped silently: they appear under "Repository config notes" with a
+  did-you-mean hint.
+  Custom `pre_merge_checks` with `mode: error` fail closed: if the evaluator errors,
+  returns invalid JSON or skips a check, that check is reported "Not evaluated" and
+  blocks readiness until a later review evaluates it.
+  Reviews are COMMENT-only by default. Opt in with
+  `review_decision: {approve_when_clean: true, request_changes_on_blocking: true}`
+  (approve when there are no open critical/major findings and every blocking check passed;
+  request changes otherwise). Partial reviews never approve. `labels: {auto_apply: true}`
+  alone now enables auto-labels.
+  `tools: [gitleaks]` / `[semgrep]` run the real binaries when installed (`PATH` or
+  `HELIOS_GITLEAKS_BIN`/`HELIOS_SEMGREP_BIN`; semgrep config via `HELIOS_SEMGREP_CONFIG`,
+  default `p/default`) over the changed lines and import their SARIF. If a binary is
+  missing, the log says so and only the built-in regex rules run. Stored findings export
+  as SARIF 2.1.0 at `GET /repos/{owner}/{name}/pulls/{n}/findings.sarif`.
   The sticky GitHub review comment shows the ten latest reviewed commits, with full
   or incremental scope, coverage status, and completion time in UTC. The engine
   verifies ancestry and falls back to a full review after a rebase or base change.
@@ -460,6 +478,18 @@ PR-Agent's generic OpenAI route does not use; pick an OpenAI/open model id there
 OpenCode Go recommends an `x-opencode-session` header. The direct backend
 `review_only` path sends it, and local CLI runs set `LITELLM__EXTRA_HEADERS` so
 PR-Agent's LiteLLM handler forwards the same stable per-PR id.
+
+**Fallback chain (backend).** Every backend LLM call (review, `@pr-agent ask`,
+Repo Wiki, autofix) goes through one router (`backend/llm_router.py`). Set
+`LLM_FALLBACK_CHAIN` to an ordered, comma-separated list of `provider` or
+`provider:model` routes tried after the primary (for example
+`openrouter:openrouter/free,commandcode`). `LLM_ROUTING=free_first` moves free
+routes (`:free`/`-free` models, `openrouter/free`) to the front. Routes without a
+key are skipped. Cross-provider fallback only ever uses providers you list, and
+credentials are redacted before any request leaves the backend. PR titles,
+descriptions, diffs, issue bodies, file contents and chat questions are wrapped in
+`<untrusted-…>` blocks with a policy telling the model never to follow
+instructions inside them.
 
 The Upstash Box runner and the generated GitHub Actions workflow still use
 OpenRouter. The desktop app blocks Box provisioning unless the Review provider is

@@ -278,15 +278,15 @@ def test_absent_repo_config_is_cached_for_hot_paths_only():
 
     client = _CountingClient(404)
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == len(cfg_mod.CONFIG_FILENAMES)  # nosec B101 - served from the marker
+    assert len(client.calls) == len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101 - served from the marker
     # Reviews always look again so a newly added file is honoured.
     asyncio.run(cfg_mod.load_repo_config("o/r", "main", "tok", client=client))
-    assert len(client.calls) == 2 * len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == 2 * len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
     # Another base ref is not covered by the marker.
     asyncio.run(cfg_mod.load_repo_config("o/r", "release", "tok", client=client, use_absent_cache=True))
-    assert len(client.calls) == 3 * len(cfg_mod.CONFIG_FILENAMES)  # nosec B101
+    assert len(client.calls) == 3 * len(cfg_mod.ALL_CONFIG_FILENAMES)  # nosec B101
 
 
 def test_default_branch_config_push_drops_the_absent_marker():
@@ -489,7 +489,7 @@ def test_live_config_lookup_clears_ref_absence(cache_response):
     store.rset(other_key, "1")
     if cache_response is not None:
         store.rset_json(dm.repo_config_key("o/r"), {
-            "sha": "abc", "ref": "main", "path": ".pragent.yaml", "config": {"score_threshold": 70},
+            "sha": "abc", "ref": "main", "path": ".pragent.yaml", "config": {"score_threshold": 70}, "warnings": [],
         })
     payload = {"sha": "abc", "content": base64.b64encode(b"score_threshold: 70").decode()}
     _, source = asyncio.run(config.load_repo_config_with_source(
@@ -578,3 +578,25 @@ def test_memory_bootstrap_probes_unlisted_files_at_directory_limit():
     result = asyncio.run(memory.bootstrap_repo("o/r", github_token="tok", client=Client()))
     assert set(calls) == set(BOOTSTRAP_FILES)
     assert result["profile"]["test_commands"]
+
+
+def test_legacy_config_without_warnings_is_reparsed_even_for_same_sha():
+    from review import config
+
+    store.rset_json(dm.repo_config_key("o/r"), {
+        "sha": "abc", "ref": "main", "path": ".pragent.yaml", "config": {"score_threshold": 70},
+    })
+    payload = {"sha": "abc", "content": base64.b64encode(b"score_threshold: 80\nprofle: chill").decode()}
+    cfg = asyncio.run(config.load_repo_config("o/r", "main", "tok", client=_CountingClient(200, payload)))
+    assert cfg.score_threshold == 80 and any("profle" in warning for warning in cfg.warnings)
+
+
+def test_invalid_repo_gate_reaches_enforcement_instead_of_shadow():
+    from review import config
+    from workflow.gate import gate_mode
+
+    payload = {"sha": "abc", "content": base64.b64encode(b"workflow_gate: enfroce").decode()}
+    cfg = asyncio.run(config.load_repo_config("o/r", "main", "tok", client=_CountingClient(200, payload)))
+    merged = config.merge_agent_and_repo_config({}, cfg)
+    with pytest.raises(ValueError):
+        gate_mode(merged["workflow_gate"])

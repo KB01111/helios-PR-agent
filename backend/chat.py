@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
-import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -24,8 +23,10 @@ import httpx
 
 try:  # cwd=backend
     import gh_http
+    import llm_router
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
+    from backend import llm_router  # type: ignore[no-redef]
 
 
 try:  # cwd=backend
@@ -36,19 +37,9 @@ try:  # cwd=backend
     from autofix import service as autofix_service
     from memory import service as memory_service
     from sandboxes.providers_review import (
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
-        _sanitize_error_snippet,
         _split_files,
-        llm_chat_request,
         llm_key_for,
         prepare_diff,
-        resolve_llm_provider,
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
@@ -58,19 +49,9 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.autofix import service as autofix_service  # type: ignore[no-redef]
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
-        _sanitize_error_snippet,
         _split_files,
-        llm_chat_request,
         llm_key_for,
         prepare_diff,
-        resolve_llm_provider,
     )
 
 log = logging.getLogger("pr-agent.chat")
@@ -488,20 +469,15 @@ async def _answer_question(
     system_prompt: str = _ASK_SYSTEM_PROMPT,
 ) -> tuple[str, dict[str, Any]]:
     """Answer a PR question via the configured LLM provider grounded in PR diff + repo memory."""
-    llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
-    llm_key, llm_key_env = llm_key_for(llm_provider)
-    if not llm_key:
+    chain = llm_router.route_chain()
+    llm_provider = chain[0].provider
+    if not any(llm_key_for(r.provider)[0] for r in chain):
+        _, llm_key_env = llm_key_for(llm_provider)
         return (
             f"I can't answer right now because `{llm_key_env}` is not configured on the backend.",
             {"ok": False, "reason": "missing_llm_key", "provider": llm_provider},
         )
-
-    configured_model = os.environ.get("LLM_MODEL", "").strip()
-    if not configured_model or (
-        llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
-    ):
-        configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
+    configured_model = chain[0].model
 
     client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=60.0)
     async with client_cm as http:
@@ -531,73 +507,38 @@ async def _answer_question(
 
         prompt_parts = [f"Repository: {repo}", f"Pull Request: #{pr_number}"]
         if pr_title:
-            prompt_parts.append(f"Title: {pr_title}")
+            prompt_parts.append("Title: " + llm_router.untrusted_block("pr-title", pr_title))
         if path.strip():
             prompt_parts.append(f"File under discussion: {path.strip()}")
         if mem_lines:
             prompt_parts.append("Repository memories & conventions:\n" + "\n".join(mem_lines))
         if diff_snippet:
-            prompt_parts.append("PR diff snippet:\n" + diff_snippet)
-        prompt_parts.append(f"Question:\n{question.strip()}")
+            prompt_parts.append("PR diff snippet:\n" + llm_router.untrusted_block("pr-diff", diff_snippet))
+        prompt_parts.append("Question:\n" + llm_router.untrusted_block("question", question.strip()))
         user_prompt = "\n\n".join(prompt_parts)
 
-        try:
-            llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
-        except ValueError as exc:
-            return (
-                f"Sorry, I couldn't generate an answer right now ({exc}).",
-                {"ok": False, "provider": llm_provider, "model": configured_model, "error": "ValueError"},
-            )
-        req_headers = {
-            "Authorization": f"Bearer {llm_key}",
-            "Content-Type": "application/json",
-            **extra_headers,
-        }
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": llm_router.with_untrusted_policy(system_prompt)},
             {"role": "user", "content": user_prompt},
         ]
-
-        answer = ""
-        used_model = send_model
         try:
-            resp = await http.post(
-                llm_url,
-                headers=req_headers,
-                json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
+            result = await llm_router.chat_completion(
+                messages, repo=repo, pr_number=pr_number, client=http, timeout_s=55.0, routes=chain
             )
-            if resp.status_code == 200:
-                answer = _extract_choice_content(resp.json())
-            if (
-                llm_provider == "openrouter"
-                and send_model != OPENROUTER_FALLBACK_MODEL
-                and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not answer))
-            ):
-                used_model = OPENROUTER_FALLBACK_MODEL
-                resp = await http.post(
-                    llm_url,
-                    headers=req_headers,
-                    json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
-                )
-                if resp.status_code == 200:
-                    answer = _extract_choice_content(resp.json())
-            if resp.status_code != 200 or not answer:
-                snippet = _sanitize_error_snippet(resp, llm_key)
-                detail = f" ({snippet})" if snippet else ""
-                return (
-                    f"Sorry, I couldn't generate an answer right now (LLM HTTP {resp.status_code}{detail}).",
-                    {"ok": False, "provider": llm_provider, "model": used_model, "status_code": resp.status_code},
-                )
-        except Exception as exc:
-            log.warning("chat.ask: LLM call error (%s)", type(exc).__name__)
+        except llm_router.LLMRouteError as exc:
+            status = exc.status_code
+            last = exc.attempts[-1] if exc.attempts else {}
+            detail = str(last.get("detail") or "").strip()
+            reason = f"LLM HTTP {status}" if status else str(last.get("outcome") or "unavailable")
             return (
-                f"Sorry, I couldn't generate an answer right now ({type(exc).__name__}).",
-                {"ok": False, "provider": llm_provider, "model": used_model, "error": type(exc).__name__},
+                f"Sorry, I couldn't generate an answer right now ({reason}{f' ({detail})' if detail else ''}).",
+                {"ok": False, "provider": llm_provider, "model": configured_model, "status_code": status,
+                 "attempts": exc.attempts},
             )
 
         return (
-            answer,
-            {"ok": True, "provider": llm_provider, "model": used_model, "memory_ids": used_mem_ids},
+            result.content,
+            {"ok": True, "provider": result.provider, "model": result.model, "memory_ids": used_mem_ids},
         )
 
 

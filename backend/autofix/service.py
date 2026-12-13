@@ -17,8 +17,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import difflib
+import html
 import logging
-import os
 import re
 import uuid
 from collections import defaultdict
@@ -29,8 +29,10 @@ import httpx
 
 try:  # cwd=backend
     import gh_http
+    import llm_router
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import gh_http  # type: ignore[no-redef]
+    from backend import llm_router  # type: ignore[no-redef]
 
 
 try:  # cwd=backend
@@ -41,16 +43,7 @@ try:  # cwd=backend
     from redaction import redact_text
     from review.pipeline import extract_json, strip_code_fences
     from sandboxes.providers_review import (
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
-        llm_chat_request,
         llm_key_for,
-        resolve_llm_provider,
     )
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
@@ -60,16 +53,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.redaction import redact_text  # type: ignore[no-redef]
     from backend.review.pipeline import extract_json, strip_code_fences  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
-        DEFAULT_LLM_MODEL,
-        LEGACY_DEFAULT_LLM_MODELS,
-        LLM_PROVIDERS,
-        OPENROUTER_FALLBACK_MODEL,
-        _OPENROUTER_RETRY_STATUSES,
-        _extract_choice_content,
-        adapt_llm_payload,
-        llm_chat_request,
         llm_key_for,
-        resolve_llm_provider,
     )
 
 log = logging.getLogger("pr-agent.autofix")
@@ -333,17 +317,10 @@ async def _generate_llm_edits(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
-    llm_key, llm_key_env = llm_key_for(llm_provider)
-    if not llm_key:
+    chain = llm_router.route_chain()
+    if not any(llm_key_for(r.provider)[0] for r in chain):
+        _, llm_key_env = llm_key_for(chain[0].provider)
         return [], f"{llm_key_env} not configured for AI fix generation"
-
-    configured_model = os.environ.get("LLM_MODEL", "").strip()
-    if not configured_model or (
-        llm_provider != "openrouter"
-        and (configured_model == DEFAULT_LLM_MODEL or configured_model in LEGACY_DEFAULT_LLM_MODELS or configured_model.startswith("openrouter/"))
-    ):
-        configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
     # Add line numbers for reference while telling model old_text must be raw verbatim code.
     # Include windows around every finding so high-line findings still get context.
@@ -377,62 +354,37 @@ async def _generate_llm_edits(
         redact_text(f"File: {file_path}"),
     ]
     if finding_lines:
-        parts.append("Findings to fix:\n" + "\n".join(finding_lines))
+        parts.append("Findings to fix:\n" + llm_router.untrusted_block("findings", "\n".join(finding_lines)))
     if instruction.strip():
         parts.append(f"Additional fix instruction:\n{redact_text(instruction.strip())}")
     if mem_lines:
         parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
-    parts.append(f"Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n```\n{numbered}\n```")
+    parts.append(
+        "Current file content (with line numbers for reference only; omit line numbers in old_text/new_text). "
+        "Decode &lt; and &gt; to < and >, then &amp; to &, exactly once to recover the literal source "
+        "for old_text. Preserve whitespace and return unescaped source in both fields:\n"
+        + llm_router.untrusted_block("file-content", f"```\n{html.escape(numbered, quote=False)}\n```")
+    )
 
-    try:
-        llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
-    except ValueError as exc:
-        return [], f"LLM fix generation failed ({exc})"
-    req_headers = {
-        "Authorization": f"Bearer {llm_key}",
-        "Content-Type": "application/json",
-        **extra_headers,
-    }
     messages = [
-        {"role": "system", "content": _FIX_SYSTEM_PROMPT},
+        {"role": "system", "content": llm_router.with_untrusted_policy(_FIX_SYSTEM_PROMPT)},
         # Each part was redacted individually above (secrets in file content,
-        # finding bodies, instruction and memories) — join without
-        # re-redacting the whole prompt so omitted-line markers survive.
+        # finding bodies, instruction and memories); the router's own
+        # redaction pass is idempotent on already-redacted text.
         {"role": "user", "content": "\n\n".join(parts)},
     ]
-
-    client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=90.0)
     try:
-        async with client_cm as http:
-            payload: dict[str, Any] = {
-                "model": send_model,
-                "messages": messages,
-                "response_format": {"type": "json_object"},
-            }
-            if llm_provider == "omniroute":
-                payload["stream"] = False
-            resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, payload))
-            if resp.status_code in (400, 422):
-                payload.pop("response_format", None)
-                resp = await http.post(llm_url, headers=req_headers, json=adapt_llm_payload(llm_url, payload))
-            raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
-            if (
-                llm_provider == "openrouter"
-                and send_model != OPENROUTER_FALLBACK_MODEL
-                and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
-            ):
-                resp = await http.post(
-                    llm_url,
-                    headers=req_headers,
-                    json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
-                )
-                if resp.status_code == 200:
-                    raw = _extract_choice_content(resp.json())
-
-            if resp.status_code != 200 or not raw:
-                return [], f"LLM fix generation failed (HTTP {resp.status_code})"
+        result = await llm_router.chat_completion(
+            messages, repo=repo, pr_number=pr_number, json_mode=True, client=client,
+            timeout_s=85.0, routes=chain,
+        )
+    except llm_router.LLMRouteError as exc:
+        return [], f"LLM fix generation failed (HTTP {exc.status_code})" if exc.status_code else (
+            f"LLM fix generation failed ({(exc.attempts[-1].get('outcome') if exc.attempts else 'unavailable')})"
+        )
     except Exception as exc:
         return [], f"LLM fix generation failed ({type(exc).__name__})"
+    raw = result.content
 
     parsed = extract_json(raw)
     if not isinstance(parsed, dict):

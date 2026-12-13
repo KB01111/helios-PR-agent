@@ -80,6 +80,48 @@ function runStatusTone(status: string): "success" | "danger" | "warning" | "info
   return "neutral";
 }
 
+/** Compact sparkline + latest value for one analytics series (gaps skipped). */
+function TrendStat({ label, values, suffix = "" }: { label: string; values: (number | null)[]; suffix?: string }) {
+  const pts = values.map((v, i) => [i, v] as const).filter((p): p is readonly [number, number] => p[1] !== null);
+  const latest = pts.length ? pts[pts.length - 1][1] : null;
+  const first = pts.length ? pts[0][1] : null;
+  const w = 120;
+  const h = 28;
+  let path = "";
+  if (pts.length >= 2) {
+    const ys = pts.map((p) => p[1]);
+    const min = Math.min(...ys);
+    const span = Math.max(...ys) - min || 1;
+    const maxX = Math.max(1, values.length - 1);
+    path = pts
+      .map(([x, y], i) => `${i ? "L" : "M"}${((x / maxX) * w).toFixed(1)},${(h - 2 - ((y - min) / span) * (h - 4)).toFixed(1)}`)
+      .join(" ");
+  }
+  const delta = latest !== null && first !== null ? Math.round((latest - first) * 10) / 10 : null;
+  return (
+    <div className="rounded-lg border border-border/70 bg-surface-subtle/50 px-3 py-2">
+      <div className="flex items-baseline justify-between text-xs text-muted-foreground">
+        <span>{label}</span>
+        <strong className="tabular-nums text-foreground">{latest === null ? "—" : `${latest}${suffix}`}</strong>
+      </div>
+      {path ? (
+        <svg viewBox={`0 0 ${w} ${h}`} className="mt-1 h-7 w-full text-primary" preserveAspectRatio="none" aria-hidden>
+          <path d={path} fill="none" stroke="currentColor" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+        </svg>
+      ) : (
+        <p className="mt-1 text-[11px] text-muted-foreground">Not enough data yet</p>
+      )}
+      {delta !== null && pts.length >= 2 && (
+        <p className="text-[11px] tabular-nums text-muted-foreground">
+          {delta > 0 ? "+" : ""}
+          {delta}
+          {suffix} vs. first day
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function OverviewPage() {
   const api = useApi();
   const { busy, run } = useAction();
@@ -460,6 +502,28 @@ export default function OverviewPage() {
                   </span>
                 </div>
               </div>
+
+              {(analytics.history?.length ?? 0) >= 2 && (() => {
+                const history = analytics.history!;
+                const firstDate = history[0]?.date;
+                const lastDate = history[history.length - 1]?.date;
+                const spanLabel =
+                  firstDate && lastDate && firstDate !== lastDate
+                    ? `${history.length} snapshots (${firstDate} – ${lastDate})`
+                    : `${history.length} snapshots`;
+                return (
+                  <div className="grid gap-2 border-t border-border/70 pt-4">
+                    <p className="text-xs font-medium text-foreground/90">
+                      Trend · {spanLabel}
+                    </p>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <TrendStat label="Avg readiness" values={history.map((d) => d.avg_score)} />
+                      <TrendStat label="Open PRs" values={history.map((d) => d.prs_open)} />
+                      <TrendStat label="Signal rate" suffix="%" values={history.map((d) => d.signal_rate)} />
+                    </div>
+                  </div>
+                );
+              })()}
 
               {topCategories.length > 0 && (
                 <div className="grid gap-2 border-t border-border/70 pt-4">

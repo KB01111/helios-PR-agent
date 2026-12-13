@@ -279,3 +279,93 @@ def evaluate_gate(
         head_sha=str(head_sha),
         incomplete=incomplete,
     )
+
+
+# ---------------------------------------------------------------------------
+# Live-signal adapter + opt-in enforcement
+# ---------------------------------------------------------------------------
+
+GATE_MODES = ("shadow", "enforce")
+
+
+def gate_mode(repo_value: Any = None) -> str:
+    """Resolve the gate mode: repo config ``workflow_gate`` > ``HELIOS_GATE_MODE`` > ``shadow``.
+
+    ``enforce`` makes the published readiness conclusion require
+    ``MERGE_READY`` *in addition to* the legacy score gate — enforcement can
+    only make the published result stricter, never looser.
+    """
+    import os
+
+    for raw in (repo_value, os.environ.get("HELIOS_GATE_MODE")):
+        value = "" if raw is None else str(raw).strip().lower()
+        if value and value not in GATE_MODES:
+            raise ValueError("workflow gate mode must be shadow or enforce")
+        if value in GATE_MODES:
+            return value
+    return "shadow"
+
+
+def _get(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def gate_from_merge_signals(
+    signals: Any,
+    *,
+    head_sha: str,
+    current_head_sha: str | None = None,
+    manifest_complete: bool,
+    review_complete: bool,
+    require_approval: bool = False,
+) -> GateDecision:
+    """Evaluate the gate from live ``MergeSignals`` (dict or model).
+
+    Mapping (all fail closed):
+
+    * critical open findings and failing ``mode: error`` custom checks are
+      critical blockers; other open major findings are soft blockers.
+    * ``collection_complete`` = PR Agent's own review is recorded for this
+      head (``review_complete``); external reviewers are not required.
+    * verification = ``targeted`` only when at least one external check
+      succeeded on head and none are failing or pending; otherwise ``none``.
+    """
+    open_blockers: list[dict[str, str]] = []
+    for f in _get(signals, "open_findings", []) or []:
+        sev = str(_get(f, "severity", "") or "").lower()
+        if sev in ("critical", "major"):
+            open_blockers.append({
+                "name": str(_get(f, "title", "") or _get(f, "fingerprint", "") or "finding"),
+                "severity": "critical" if sev == "critical" else "major",
+            })
+    for c in _get(signals, "custom_check_failures", []) or []:
+        open_blockers.append({
+            "name": f"custom check: {_get(c, 'name', 'check')}",
+            "severity": "critical" if str(_get(c, "mode", "")) == "error" else "minor",
+        })
+    for m in _get(signals, "blocking_memory_violations", []) or []:
+        open_blockers.append({"name": str(_get(m, "text", "") or "memory rule"), "severity": "critical"})
+    failing = list(_get(signals, "failing_checks", []) or [])
+    pending = list(_get(signals, "pending_checks", []) or [])
+    passed = int(_get(signals, "passed_checks", 0) or 0)
+    verification = "targeted" if passed > 0 and not failing and not pending else "none"
+    return evaluate_gate(
+        head_sha=head_sha,
+        current_head_sha=current_head_sha,
+        failing_checks=failing,
+        pending_checks=pending,
+        open_blockers=open_blockers,
+        approvals_on_head=int(_get(signals, "head_approvals", 0) or 0),
+        required_approvals=1 if require_approval else 0,
+        changes_requested=int(_get(signals, "changes_requested", 0) or 0),
+        unresolved_threads=int(_get(signals, "unresolved_threads", 0) or 0),
+        safety_flagged=bool(_get(signals, "safety_flagged", False)),
+        safety_approved=bool(_get(signals, "safety_human_approved", False)),
+        incomplete_signals=list(_get(signals, "incomplete_signals", []) or []),
+        manifest_complete=manifest_complete,
+        collection_complete=review_complete,
+        verification_level=verification,
+        has_conflicts=bool(_get(signals, "has_conflicts", False)),
+    )
