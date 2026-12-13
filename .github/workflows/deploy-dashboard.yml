@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-agent-dashboard-production
+  # Ref-scoped: a non-main dispatch (job skipped by `if` below) must not
+  # replace a pending main run in the group and leave it undeployed.
+  group: pr-agent-dashboard-production-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
