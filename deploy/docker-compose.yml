@@ -45,7 +45,8 @@ services:
       HELIOS_CODESANDBOX_EXEC: ${HELIOS_CODESANDBOX_EXEC:-0}
       SANDBOX_DEFAULT_PROVIDER: ${SANDBOX_DEFAULT_PROVIDER:-auto}
       # Visual verification (before/after UI screenshots): Vercel Sandbox capture
-      # and R2/S3 artifact storage. Empty = disabled (auto visual runs no-op).
+      # and R2/S3 artifact storage. Missing capture credentials can cause a Vercel
+      # infrastructure error. Disable automatic runs through the visual_verification policy.
       VERCEL_TOKEN: ${VERCEL_TOKEN:-}
       VERCEL_TEAM_ID: ${VERCEL_TEAM_ID:-}
       VERCEL_PROJECT_ID: ${VERCEL_PROJECT_ID:-}
@@ -55,7 +56,7 @@ services:
       HELIOS_R2_SECRET_ACCESS_KEY: ${HELIOS_R2_SECRET_ACCESS_KEY:-}
       HELIOS_R2_REGION: ${HELIOS_R2_REGION:-auto}
       # Local-FS artifact fallback; backed by the visual-artifacts volume below.
-      HELIOS_VISUAL_ARTIFACT_DIR: ${HELIOS_VISUAL_ARTIFACT_DIR:-/data/visual-artifacts}
+      HELIOS_VISUAL_ARTIFACT_DIR: /data/visual-artifacts
       HELIOS_VISUAL_SIGNING_SECRET: ${HELIOS_VISUAL_SIGNING_SECRET:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"

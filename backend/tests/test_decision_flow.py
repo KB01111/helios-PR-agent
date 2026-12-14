@@ -1,5 +1,6 @@
 """Idempotency, desktop hand-off, cloud fallback and escalation, end to end
 through the real FastAPI app (in-memory store, sandbox dispatch stubbed)."""
+import asyncio
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -262,6 +263,22 @@ def test_disabled_layer_is_a_noop(env, monkeypatch):
     env["facts"] = DOCS
     body = hook(env["client"]).json()
     assert len(body["runs"]) == 1 and "skipped" not in body
+
+
+def test_disabled_decision_gate_dispatches_while_visual_verification_waits(env, monkeypatch):
+    monkeypatch.setenv("DECIDER_ENABLED", "0")
+    dispatched = threading.Event()
+    visual_timed_out = threading.Event()
+
+    async def visual(*args):
+        if not await asyncio.to_thread(dispatched.wait, 2):
+            visual_timed_out.set()
+
+    monkeypatch.setattr(main, "_bg_trigger_visual_verify", visual)
+    monkeypatch.setattr(main, "enqueue_dispatch", lambda *args: dispatched.set())
+    response = hook(env["client"])
+    assert response.status_code == 202
+    assert dispatched.is_set() and not visual_timed_out.is_set()
 
 
 def test_autonomy_validation(env):

@@ -328,11 +328,11 @@ def _infer_route_from_path(path: str, *, framework: str = "unknown") -> str | No
     return "/" + seg.lstrip("/")
 
 
-def _is_ui_impacting_file(
+def classify_visual_file(
     item: dict[str, Any],
     *,
     ui_globs: Iterable[str] | None = None,
-    apps: list[AppTarget] = (),
+    apps: Iterable[AppTarget] = (),
 ) -> tuple[bool, str]:
     """Return ``(affects_ui, reason)`` for one changed file entry."""
     filename = _norm(str(item.get("filename") or item.get("path") or ""))
@@ -561,7 +561,7 @@ def plan_visual_verification(
         prev = _norm(str(item.get("previous_filename") or ""))
         status = str(item.get("status") or "modified").strip().lower()
 
-        affects, reason = _is_ui_impacting_file(item, ui_globs=configured_globs, apps=apps)
+        affects, reason = classify_visual_file(item, ui_globs=configured_globs, apps=apps)
         if not affects and filename in transitive_ui_importers:
             affects = True
             reason = f"imported transitively by UI module(s): {', '.join(transitive_ui_importers[filename][:3])}"

@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from typing import Any
 
 import httpx
@@ -2067,101 +2069,117 @@ def test_review_fixes_runner_cache_corruption_and_retry_timeout():
 # ---------------------------------------------------------------------------
 
 
-def test_ui_path_pre_filter_matches_only_ui_affecting_paths():
-    ui_paths = [
-        "web/src/App.tsx",
-        "web/package.json",
-        "src/components/button.tsx",
-        "e2e/helios-dogfood.spec.ts",
-        "index.html",
-        "vite.config.ts",
-        "playwright.config.ts",
-        "package-lock.json",
-        "components.json",
-    ]
-    non_ui_paths = [
-        "backend/main.py",
-        "docs/visual-intelligence.md",
-        "cloudflare-worker/worker.js",
-        "README.md",
-        ".github/workflows/ci.yml",
-        "deploy/docker-compose.yml",
-    ]
-    for p in ui_paths:
-        assert main._UI_PATH_RE.match(p), p
-    for p in non_ui_paths:
-        assert not main._UI_PATH_RE.match(p), p
+@pytest.fixture
+def auto_visual(monkeypatch):
+    repo, pr = "acme/auto-visual", 7
+    key = f"visauto:{repo}:{pr}:{HEAD_SHA}"
+    store.rdelete(key)
+    token = AsyncMock(return_value=("test-token", "app"))
+    monkeypatch.setattr(main.github_app, "token_for_repo", token)
+    monkeypatch.setattr(main, "_fetch_pr_snapshot", AsyncMock(return_value={
+        "head": {"sha": HEAD_SHA}, "base": {"ref": "release", "sha": BASE_SHA},
+    }))
+    store.rset_json(main.dm.repo_config_key(repo), {
+        "ref": "release", "config": {"visual_verification": {"mode": "off"}},
+    })
+    files = AsyncMock(return_value=[{"filename": "modules/App.vue"}])
+    monkeypatch.setattr(main, "_fetch_pr_changed_files", files)
+    run = AsyncMock(return_value={"ok": True, "report": {"status": "PASSED"}})
+    monkeypatch.setattr(main, "_run_visual_verification", run)
+    yield repo, pr, key, token, files, run
+    store.rdelete(key, main.dm.repo_config_key(repo))
 
 
-def test_bg_trigger_visual_verify_dedupes_per_head_and_skips_non_ui(monkeypatch):
-    runs: list[tuple[str, int, str]] = []
-
-    async def _fake_run(repo, pr_num, **kwargs):
-        runs.append((repo, pr_num, kwargs.get("trigger", "")))
-
-    async def _fake_token(repo, *, tenant_id=None):
-        return ("ghs_test", "app")
-
-    async def _fake_non_ui_paths(repo, pr_num, *, token):
-        return ["backend/main.py", "docs/visual-intelligence.md"]
-
-    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
-    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
-    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_non_ui_paths)
-
-    # Non-UI PR: pre-filter stops before any verification run.
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "a" * 40))
-    assert runs == []
-
-    # UI-touching PR runs exactly once per head SHA (redeliveries deduped).
-    async def _fake_ui_paths(repo, pr_num, *, token):
-        return ["web/src/App.tsx", "backend/main.py"]
-
-    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_ui_paths)
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
-    assert runs == [("acme/web-app", 7, "auto")]
-
-    # A new head SHA verifies again.
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "c" * 40))
-    assert runs == [("acme/web-app", 7, "auto"), ("acme/web-app", 7, "auto")]
+def test_auto_visual_checks_base_policy_and_auth_before_claim(auto_visual):
+    repo, pr, key, token, files, run = auto_visual
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    assert store.rget(key) is None
+    files.assert_not_called()
+    store.rdelete(main.dm.repo_config_key(repo))
+    token.return_value = (None, None)
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    assert store.rget(key) is None
+    run.assert_not_called()
 
 
-def test_bg_trigger_visual_verify_respects_disabled_policy_and_missing_auth(monkeypatch):
-    runs: list[int] = []
+@pytest.mark.parametrize("files_result", [
+    [{"filename": "modules/App.vue"}],
+    [{"filename": "docs/custom.surface"}],
+    [{"filename": "data/asset", "previous_filename": "images/logo.webp"}],
+    None,
+])
+def test_auto_visual_dedupes_planner_ui_files_and_incomplete_lists(auto_visual, files_result):
+    repo, pr, key, _, files, run = auto_visual
+    store.rset_json(main.dm.repo_config_key(repo), {
+        "ref": "release", "config": {"visual_verification": {"ui_globs": ["docs/*.surface"]}},
+    })
+    files.return_value = [{"filename": "backend/main.py"}]
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    run.assert_not_called()
+    assert store.rget(key) is None
 
-    async def _fake_run(repo, pr_num, **kwargs):
-        runs.append(pr_num)
+    files.return_value = files_result
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    run.assert_awaited_once_with(repo, pr, tenant_id=None, trigger="auto", expected_head_sha=HEAD_SHA)
+    assert store.rget(key) is not None
 
-    async def _fake_token(repo, *, tenant_id=None):
-        return ("ghs_test", "app")
 
-    def _fake_cfg_disabled(repo, *, base_ref=None):
-        return ({"enabled": False, "mode": "off"}, None)
+def test_auto_visual_releases_failed_claim_only_if_owned(auto_visual):
+    repo, pr, key, _, _, run = auto_visual
+    store.rdelete(main.dm.repo_config_key(repo))
+    run.side_effect = RuntimeError("pipeline failed")
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    assert store.rget(key) is None
 
-    async def _fake_paths(repo, pr_num, *, token):
-        return ["web/src/App.tsx"]
+    async def superseded(*args, **kwargs):
+        store.rset(key, "replacement")
+        raise RuntimeError("pipeline failed after claim expired")
 
-    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
-    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_paths)
-    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    run.side_effect = superseded
+    asyncio.run(main._bg_trigger_visual_verify(repo, pr, HEAD_SHA))
+    assert store.rget(key) == "replacement"
 
-    # Policy off/disabled: nothing runs.
-    monkeypatch.setattr(main, "_load_repo_visual_config_with_error", _fake_cfg_disabled)
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "d" * 40))
-    assert runs == []
 
-    # No GitHub auth: nothing runs (no fetch, no publish is possible).
-    monkeypatch.setattr(
-        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
-    )
+@pytest.mark.parametrize("pages", [4, 30])
+def test_auto_visual_changed_files_pages_past_300_or_reports_cap(monkeypatch, pages):
+    def respond(request):
+        page = int(request.url.params["page"])
+        batch = [{"filename": f"data/{page}-{i}.py"} for i in range(100)]
+        if page == pages and pages == 4:
+            batch = [{"filename": "modules/App.vue"}]
+        return httpx.Response(200, json=batch)
 
-    async def _no_token(repo, *, tenant_id=None):
-        return ("", "none")
+    monkeypatch.setattr(main.gh_http, "client", lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    files = asyncio.run(main._fetch_pr_changed_files("acme/web-app", 7, token="test-token"))
+    if pages == 4:
+        assert len(files) == 301 and files[-1]["filename"] == "modules/App.vue"
+    else:
+        assert files is None
 
-    monkeypatch.setattr(main.github_app, "token_for_repo", _no_token)
-    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "e" * 40))
-    assert runs == []
+
+@pytest.mark.parametrize("stored_head", [HEAD_SHA, HEAD_SHA_2])
+def test_auto_visual_rejects_wrong_fallback_or_unavailable_fresh_snapshot(monkeypatch, stored_head):
+    publisher = AsyncMock(return_value=({"Authorization": "test-token"}, None))
+    monkeypatch.setattr(main, "_make_visual_publisher", publisher)
+    monkeypatch.setattr(main, "_fetch_pr_snapshot", AsyncMock(side_effect=[
+        {"base": {"ref": "release"}}, None,
+    ]))
+    monkeypatch.setattr(main._visual_mod(), "load_visual_report", lambda *args, **kwargs:
+                        SimpleNamespace(revision=_revision(head_sha=stored_head)))
+    monkeypatch.setattr(main.gh_http, "client", lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503)), **kwargs,
+    ))
+    pipeline = AsyncMock()
+    monkeypatch.setattr(main._visual_mod(), "run_visual_verification_pipeline", pipeline)
+    reason = "could not be confirmed" if stored_head == HEAD_SHA else "Could not resolve the webhook PR head"
+    with pytest.raises(main._VisualTriggerUnavailable, match=reason):
+        asyncio.run(main._run_visual_verification(
+            "acme/web-app", 7, trigger="auto", expected_head_sha=HEAD_SHA,
+        ))
+    pipeline.assert_not_called()
 
 
 def test_webhook_schedules_visual_trigger_for_code_changing_pr_actions(api_client, monkeypatch):

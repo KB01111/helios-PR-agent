@@ -56,7 +56,7 @@ from .pipeline import (
     save_visual_report,
     update_visual_publication_metadata,
 )
-from .planner import plan_visual_verification
+from .planner import classify_visual_file, plan_visual_verification
 from .reporting import (
     VISUAL_CHECK_RUN_NAME,
     VISUAL_STATUS_CONTEXT,
@@ -150,6 +150,7 @@ __all__ = [
     "make_solid_png",
     "merge_accessibility_diffs",
     "parse_axe_violations",
+    "classify_visual_file",
     "plan_visual_verification",
     "prioritize_checkpoints_for_vision",
     "publish_visual_report",
