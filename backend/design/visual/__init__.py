@@ -54,6 +54,7 @@ from .pipeline import (
     run_visual_repair_and_reverify,
     run_visual_verification_pipeline,
     save_visual_report,
+    update_visual_publication_metadata,
 )
 from .planner import plan_visual_verification
 from .reporting import (
@@ -159,6 +160,7 @@ __all__ = [
     "run_visual_repair_and_reverify",
     "run_visual_verification_pipeline",
     "save_visual_report",
+    "update_visual_publication_metadata",
     "validate_png_bytes",
     "visual_comment_marker",
 ]

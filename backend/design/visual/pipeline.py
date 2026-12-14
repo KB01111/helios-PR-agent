@@ -23,12 +23,17 @@ Also provides:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Iterable
+from urllib.parse import quote
+
+import httpx
 
 try:
     from workflow.budgets import BudgetLedger
@@ -55,6 +60,7 @@ from .comparison import (
 )
 from .models import (
     AccessibilityDiff,
+    ArtifactReference,
     BrowserRuntimeError,
     CAPTURE_PLAN_VERSION,
     CheckpointEvidence,
@@ -65,6 +71,7 @@ from .models import (
     RevisionIdentity,
     ScenarioExecutionResult,
     ScenarioSpec,
+    ScenarioStep,
     VisualApproval,
     VisualCoverageSummary,
     VisualDiffClassification,
@@ -78,7 +85,7 @@ from .models import (
 )
 from .planner import plan_visual_verification
 from .runner import BaselineCache, DualRevisionRunner, RevisionExecutor
-from .storage import VisualArtifactStore
+from .storage import ArtifactQuotaExceeded, VisualArtifactStore
 
 VISUAL_TASK_TYPES: tuple[str, ...] = (
     "visual_impact_analysis",
@@ -508,6 +515,40 @@ def record_visual_approval(
         return fresh
 
 
+def update_visual_publication_metadata(kv: Any, report: VisualVerificationReport) -> bool:
+    """Update GitHub comment/check metadata only if stored evidence digest still matches."""
+    if kv is None:
+        return False
+    tenant = _norm_tenant(report.tenant_id)
+    expected_digest = report.evidence_digest or report.compute_evidence_digest()
+    lock = _approval_lock(tenant, report.repo, report.pr_number, report.revision.head_sha)
+    with lock:
+        fresh = load_visual_report(
+            kv,
+            report.repo,
+            report.pr_number,
+            head_sha=report.revision.head_sha,
+            tenant_id=tenant,
+        )
+        if fresh is None:
+            return False
+        fresh_digest = fresh.evidence_digest or fresh.compute_evidence_digest()
+        if fresh_digest != expected_digest:
+            return False
+        if report.comment_url:
+            fresh.comment_url = report.comment_url
+        if report.check_run_id is not None:
+            fresh.check_run_id = report.check_run_id
+        if report.check_run_conclusion:
+            fresh.check_run_conclusion = report.check_run_conclusion
+        fresh.updated_at = now_iso()
+        return _kv_set_json(
+            kv,
+            visual_report_key(fresh.repo, fresh.pr_number, fresh.revision.head_sha, tenant_id=tenant),
+            fresh.model_dump(mode="json"),
+        )
+
+
 def invalidate_superseded_visual_reports(
     kv: Any,
     *,
@@ -564,6 +605,92 @@ def _coerce_base_masks(raw_masks: Iterable[Any] | None) -> list[MaskRegion]:
         except Exception:
             continue
     return out
+
+
+_MAX_TRUSTED_SCENARIO_BYTES = 256 * 1024
+
+
+def _parse_trusted_scenario_text(raw_text: str, path: str) -> list[ScenarioSpec]:
+    text = raw_text.strip()
+    if not text:
+        raise ValueError(f"Trusted scenario file '{path}' is empty.")
+    data: Any = None
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+    except ImportError:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            try:
+                from review.config import parse_yaml_subset
+            except ImportError:  # pragma: no cover
+                from backend.review.config import parse_yaml_subset  # type: ignore[no-redef]
+            data = parse_yaml_subset(text)
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and isinstance(data.get("scenarios"), list):
+        items = data["scenarios"]
+    elif isinstance(data, dict):
+        items = [data]
+    else:
+        raise ValueError(f"Trusted scenario file '{path}' must decode to an object or list.")
+    if not items:
+        raise ValueError(f"Trusted scenario file '{path}' contains no scenarios.")
+    specs: list[ScenarioSpec] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Trusted scenario entry in '{path}' must be an object.")
+        payload = dict(entry)
+        payload["trusted"] = True
+        specs.append(ScenarioSpec.model_validate(payload))
+    return specs
+
+
+async def _load_trusted_scenarios_from_revision(
+    *,
+    repo: str,
+    revision: RevisionIdentity,
+    scenario_paths: list[str],
+    file_texts: dict[str, str] | None = None,
+    github_headers: dict[str, str] | None = None,
+) -> tuple[list[ScenarioSpec], list[str]]:
+    """Load & validate configured trusted scenarios from the trusted base revision only."""
+    loaded: list[ScenarioSpec] = []
+    errors: list[str] = []
+    base_ref = revision.effective_baseline_sha
+    if not base_ref or base_ref == "0" * 40:
+        base_ref = revision.base_sha if (revision.base_sha and revision.base_sha != "0" * 40) else revision.target_branch
+    texts = file_texts or {}
+
+    async def _fetch_remote(path: str) -> str:
+        if not github_headers or not base_ref:
+            raise RuntimeError("GitHub credentials or base revision unavailable")
+        url = f"https://api.github.com/repos/{repo}/contents/{quote(path, safe='/')}?ref={quote(base_ref, safe='')}"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, headers=github_headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} fetching '{path}' at {base_ref[:12]}")
+        payload = resp.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+            raise RuntimeError(f"Unexpected GitHub contents payload for '{path}'")
+        raw_bytes = base64.b64decode(payload["content"])
+        if len(raw_bytes) > _MAX_TRUSTED_SCENARIO_BYTES:
+            raise RuntimeError(f"Trusted scenario '{path}' exceeds {_MAX_TRUSTED_SCENARIO_BYTES} byte limit")
+        return raw_bytes.decode("utf-8")
+
+    for raw_path in scenario_paths:
+        norm_p = str(raw_path or "").strip().replace("\\", "/")
+        if not norm_p or norm_p.startswith("/") or ".." in norm_p.split("/"):
+            errors.append(f"Invalid trusted scenario path: {raw_path!r}")
+            continue
+        try:
+            raw_text = texts[norm_p] if norm_p in texts else await _fetch_remote(norm_p)
+            loaded.extend(_parse_trusted_scenario_text(raw_text, norm_p))
+        except Exception as exc:
+            errors.append(f"Failed to load trusted scenario '{norm_p}': {exc}")
+    return loaded, errors
 
 
 async def run_visual_verification_pipeline(
@@ -646,6 +773,24 @@ async def run_visual_verification_pipeline(
         graph.save(g_backend)
 
     # 1 & 2. Impact analysis & planning
+    configured_scenario_paths = [
+        str(p).strip() for p in (getattr(config, "trusted_scenarios", None) or []) if str(p).strip()
+    ]
+    trusted_scenario_errors: list[str] = []
+    effective_trusted_scenarios = trusted_scenarios
+    if effective_trusted_scenarios is None and configured_scenario_paths:
+        ok_strategy_for_scenarios, _ = revision.has_required_strategy_shas()
+        if ok_strategy_for_scenarios:
+            loaded_sc, trusted_scenario_errors = await _load_trusted_scenarios_from_revision(
+                repo=repo,
+                revision=revision,
+                scenario_paths=configured_scenario_paths,
+                file_texts=file_texts,
+                github_headers=github_headers,
+            )
+            if loaded_sc and not trusted_scenario_errors:
+                effective_trusted_scenarios = loaded_sc
+
     plan = plan_visual_verification(
         repo=repo,
         changed_files=changed_files,
@@ -656,7 +801,7 @@ async def run_visual_verification_pipeline(
         files_truncated=files_truncated,
         total_changed_files=total_changed_files,
         config=config,
-        trusted_scenarios=trusted_scenarios,
+        trusted_scenarios=effective_trusted_scenarios,
         allow_local_provider=allow_local_provider,
         preferred_provider=preferred_provider,
         isolation=isolation,
@@ -740,6 +885,43 @@ async def run_visual_verification_pipeline(
             error=None if should_publish else "policy_off",
             output={"report_id": report.report_id, "digest": report.evidence_digest},
         )
+        return report, graph
+
+    # Fail closed if the selected comparison strategy lacks its required SHA or trusted_scenarios failed to load.
+    ok_strategy, strategy_err = revision.has_required_strategy_shas()
+    precheck_errors: list[str] = []
+    if not ok_strategy:
+        precheck_errors.append(strategy_err)
+    if trusted_scenario_errors:
+        precheck_errors.extend(trusted_scenario_errors)
+    if precheck_errors:
+        for nid in VISUAL_TASK_TYPES[2:-1]:
+            _finish_node(nid, SubTaskStatus.FAILED, error=precheck_errors[0])
+        cov = VisualCoverageSummary(
+            required_planned=max(1, len(plan.required_coverage) + len(plan.omitted_required_scenarios)),
+            required_completed=0,
+            optional_planned=len(plan.optional_coverage),
+            missing_reasons=precheck_errors,
+            incomplete_file_list=plan.incomplete_file_list,
+        )
+        report = VisualVerificationReport(
+            report_id=report_id,
+            tenant_id=norm_tenant,
+            installation_id=installation_id,
+            repo=repo,
+            pr_number=pr_number,
+            revision=revision,
+            policy_mode=plan.policy_mode,
+            policy_version=policy_version,
+            status=VisualVerificationStatus.INCOMPLETE,
+            plan_digest=plan.digest(),
+            plan=plan,
+            coverage=cov,
+            resource_usage=VisualResourceUsage(wall_clock_seconds=round(time.monotonic() - started, 3)),
+        )
+        report.evidence_digest = report.compute_evidence_digest()
+        await _persist_and_publish(report, allow_publish=True)
+        _finish_node("visual_evidence_publication", output={"report_id": report.report_id, "digest": report.evidence_digest})
         return report, graph
 
     # Check if budget prevents required coverage before launching browsers
@@ -1045,7 +1227,32 @@ async def run_visual_verification_pipeline(
         cand_cps = {cp.checkpoint_id: cp for cp in (cand_res.checkpoints if cand_res else [])}
         cp_ids = list(dict.fromkeys([*base_cps.keys(), *cand_cps.keys()])) or ["initial"]
 
+        def _safe_store_artifact(data: bytes, *, kind: str) -> tuple[ArtifactReference | None, str | None]:
+            nonlocal shots_captured, dedup_count
+            try:
+                ref, dedup = art_store.store_artifact(
+                    data=data,
+                    kind=kind,
+                    tenant_id=norm_tenant,
+                    installation_id=installation_id,
+                    repo=repo,
+                    pr_number=pr_number,
+                    baseline_sha=revision.effective_baseline_sha,
+                    head_sha=revision.head_sha,
+                    scenario_id=target.scenario_id,
+                    checkpoint_id=cp_id,
+                    private_repo=private_repo,
+                )
+                if kind in ("before", "after"):
+                    shots_captured += 1
+                dedup_count += int(dedup)
+                return ref, None
+            except ArtifactQuotaExceeded as exc:
+                return None, str(exc)
+
         target_verified = False
+        target_incomplete = False
+        target_quota_rejected = False
         for cp_id in cp_ids:
             b_cp = base_cps.get(cp_id)
             c_cp = cand_cps.get(cp_id)
@@ -1074,68 +1281,31 @@ async def run_visual_verification_pipeline(
             after_ref = None
             diff_ref = None
             heat_ref = None
+            cp_quota_errs: list[str] = []
             if before_bytes is not None:
-                before_ref, dedup = art_store.store_artifact(
-                    data=before_bytes,
-                    kind="before",
-                    tenant_id=norm_tenant,
-                    installation_id=installation_id,
-                    repo=repo,
-                    pr_number=pr_number,
-                    baseline_sha=revision.effective_baseline_sha,
-                    head_sha=revision.head_sha,
-                    scenario_id=target.scenario_id,
-                    checkpoint_id=cp_id,
-                    private_repo=private_repo,
-                )
-                shots_captured += 1
-                dedup_count += int(dedup)
+                before_ref, err = _safe_store_artifact(before_bytes, kind="before")
+                if err:
+                    cp_quota_errs.append(err)
             if after_bytes is not None:
-                after_ref, dedup = art_store.store_artifact(
-                    data=after_bytes,
-                    kind="after",
-                    tenant_id=norm_tenant,
-                    installation_id=installation_id,
-                    repo=repo,
-                    pr_number=pr_number,
-                    baseline_sha=revision.effective_baseline_sha,
-                    head_sha=revision.head_sha,
-                    scenario_id=target.scenario_id,
-                    checkpoint_id=cp_id,
-                    private_repo=private_repo,
-                )
-                shots_captured += 1
-                dedup_count += int(dedup)
+                after_ref, err = _safe_store_artifact(after_bytes, kind="after")
+                if err:
+                    cp_quota_errs.append(err)
             if diff_res.diff_png is not None:
-                diff_ref, dedup = art_store.store_artifact(
-                    data=diff_res.diff_png,
-                    kind="diff",
-                    tenant_id=norm_tenant,
-                    installation_id=installation_id,
-                    repo=repo,
-                    pr_number=pr_number,
-                    baseline_sha=revision.effective_baseline_sha,
-                    head_sha=revision.head_sha,
-                    scenario_id=target.scenario_id,
-                    checkpoint_id=cp_id,
-                    private_repo=private_repo,
-                )
-                dedup_count += int(dedup)
+                diff_ref, err = _safe_store_artifact(diff_res.diff_png, kind="diff")
+                if err:
+                    cp_quota_errs.append(err)
             if diff_res.heatmap_png is not None:
-                heat_ref, dedup = art_store.store_artifact(
-                    data=diff_res.heatmap_png,
-                    kind="heatmap",
-                    tenant_id=norm_tenant,
-                    installation_id=installation_id,
-                    repo=repo,
-                    pr_number=pr_number,
-                    baseline_sha=revision.effective_baseline_sha,
-                    head_sha=revision.head_sha,
-                    scenario_id=target.scenario_id,
-                    checkpoint_id=cp_id,
-                    private_repo=private_repo,
-                )
-                dedup_count += int(dedup)
+                heat_ref, err = _safe_store_artifact(diff_res.heatmap_png, kind="heatmap")
+                if err:
+                    cp_quota_errs.append(err)
+
+            if cp_quota_errs:
+                target_quota_rejected = True
+                quota_msg = f"{target.route} ({target.viewport.name}/{target.theme}/{target.browser}): {cp_quota_errs[0]}"
+                if target.required:
+                    missing_reasons.append(quota_msg)
+                else:
+                    optional_missing_reasons.append(quota_msg)
 
             ev_id = "evcp-" + hashlib.sha256(
                 f"{target.target_id}:{cp_id}:{revision.head_sha}".encode()
@@ -1181,12 +1351,18 @@ async def run_visual_verification_pipeline(
             )
             checkpoints.append(cp_evidence)
 
-            if diff_res.classification in (
-                VisualDiffClassification.UNCHANGED,
-                VisualDiffClassification.EXPECTED_VISUAL_CHANGE,
-                VisualDiffClassification.UNEXPECTED_VISUAL_CHANGE,
-                VisualDiffClassification.NEWLY_INTRODUCED_UI,
-                VisualDiffClassification.REMOVED_UI,
+            a11y_ok_for_target = (not a11y_enabled) or is_removed_route or a11y_diff.scan_complete
+            if (
+                not cp_quota_errs
+                and a11y_ok_for_target
+                and diff_res.classification
+                in (
+                    VisualDiffClassification.UNCHANGED,
+                    VisualDiffClassification.EXPECTED_VISUAL_CHANGE,
+                    VisualDiffClassification.UNEXPECTED_VISUAL_CHANGE,
+                    VisualDiffClassification.NEWLY_INTRODUCED_UI,
+                    VisualDiffClassification.REMOVED_UI,
+                )
             ):
                 target_verified = True
             elif diff_res.classification in (
@@ -1195,13 +1371,14 @@ async def run_visual_verification_pipeline(
                 VisualDiffClassification.INCOMPARABLE,
                 VisualDiffClassification.INCOMPLETE_VERIFICATION,
             ):
+                target_incomplete = True
                 gap_msg = f"{target.route} ({target.viewport.name}/{target.theme}/{target.browser}): {diff_res.classification_reason}"
                 if target.required:
                     missing_reasons.append(gap_msg)
                 else:
                     optional_missing_reasons.append(gap_msg)
 
-        if target_verified:
+        if target_verified and not target_quota_rejected and not target_incomplete:
             if target.required:
                 req_completed += 1
                 skey = target.runtime_surface.value

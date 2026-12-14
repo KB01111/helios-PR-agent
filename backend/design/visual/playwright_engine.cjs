@@ -102,17 +102,25 @@ async function runAccessibilityScan(page, browserName = "chromium") {
             const res = await axe.run(document, {
               runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
             });
-            return {
-              engine: "axe-core",
-              scan_complete: true,
-              violations: (res.violations || []).map((v) => ({
+            const MAX_NODES = 500;
+            let truncated = false;
+            const violations = (res.violations || []).map((v) => {
+              const allNodes = v.nodes || [];
+              if (allNodes.length > MAX_NODES) truncated = true;
+              return {
                 id: v.id,
                 impact: v.impact || "moderate",
                 help: v.help || "",
                 description: v.description || "",
                 helpUrl: v.helpUrl || "",
-                nodes: (v.nodes || []).slice(0, 10).map((n) => ({ target: n.target || [] })),
-              })),
+                nodes: allNodes.slice(0, MAX_NODES).map((n) => ({ target: n.target || [] })),
+              };
+            });
+            return {
+              engine: "axe-core",
+              scan_complete: !truncated,
+              truncated,
+              violations,
             };
           })()`;
           const evalRes = await cdp.send("Runtime.evaluate", {
@@ -147,17 +155,25 @@ async function runAccessibilityScan(page, browserName = "chromium") {
         const res = await axe.run(document, {
           runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
         });
-        return {
-          engine: "axe-core",
-          scan_complete: true,
-          violations: (res.violations || []).map((v) => ({
+        const MAX_NODES = 500;
+        let truncated = false;
+        const violations = (res.violations || []).map((v) => {
+          const allNodes = v.nodes || [];
+          if (allNodes.length > MAX_NODES) truncated = true;
+          return {
             id: v.id,
             impact: v.impact || "moderate",
             help: v.help || "",
             description: v.description || "",
             helpUrl: v.helpUrl || "",
-            nodes: (v.nodes || []).slice(0, 10).map((n) => ({ target: n.target || [] })),
-          })),
+            nodes: allNodes.slice(0, MAX_NODES).map((n) => ({ target: n.target || [] })),
+          };
+        });
+        return {
+          engine: "axe-core",
+          scan_complete: !truncated,
+          truncated,
+          violations,
         };
       }, axeSource);
       return result;
@@ -192,7 +208,7 @@ async function runAccessibilityScan(page, browserName = "chromium") {
         impact: "critical",
         help: "Buttons must have discernible text",
         description: "Ensures buttons have an accessible name.",
-        nodes: buttonsWithoutName.slice(0, 10),
+        nodes: buttonsWithoutName.slice(0, 500),
       });
     }
 
@@ -210,7 +226,7 @@ async function runAccessibilityScan(page, browserName = "chromium") {
         impact: "critical",
         help: "Images must have alternate text",
         description: "Ensures <img> elements have alternate text or a role of none/presentation.",
-        nodes: imgsWithoutAlt.slice(0, 10),
+        nodes: imgsWithoutAlt.slice(0, 500),
       });
     }
 
@@ -228,7 +244,7 @@ async function runAccessibilityScan(page, browserName = "chromium") {
         impact: "critical",
         help: "Form elements must have labels",
         description: "Ensures every form element has a programmatic label.",
-        nodes: unlabeledInputs.slice(0, 10),
+        nodes: unlabeledInputs.slice(0, 500),
       });
     }
 

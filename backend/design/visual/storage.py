@@ -24,6 +24,8 @@ import hmac
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -93,9 +95,19 @@ class LocalFsArtifactBackend:
     def put_bytes(self, storage_key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
         target = self._resolve(storage_key)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def get_bytes(self, storage_key: str) -> bytes | None:
         target = self._resolve(storage_key)
@@ -302,6 +314,17 @@ class VisualArtifactStore:
         self.retention_days = max(1, int(retention_days))
         self.tenant_quota_bytes = max(1024 * 1024, int(tenant_quota_bytes))
         self._last_prune_ts: float = 0.0
+        self._quota_locks_guard = threading.Lock()
+        self._quota_locks: dict[str, threading.Lock] = {}
+
+    def _tenant_lock(self, tenant_id: str) -> threading.Lock:
+        key = (tenant_id or "default").strip().lower() or "default"
+        with self._quota_locks_guard:
+            lock = self._quota_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._quota_locks[key] = lock
+            return lock
 
     def _meta_key(self, artifact_id: str) -> str:
         if not _SAFE_ID_RE.fullmatch(artifact_id):
@@ -379,19 +402,30 @@ class VisualArtifactStore:
         storage_key = f"tenants/{safe_tenant}/blobs/{content_hash[:2]}/{content_hash}.{ext}"
         artifact_id = f"va-{hashlib.sha256(f'{safe_tenant}|{safe_repo}|{pr_number}|{baseline_sha}|{head_sha}|{scenario_id}|{checkpoint_id}|{kind}|{content_hash}'.encode()).hexdigest()[:24]}"
 
-        deduplicated = self.backend.exists(storage_key)
+        deduplicated = False
         wrote_blob = False
-        charged_quota = False
-        if not deduplicated:
-            used = self._tenant_used_bytes(safe_tenant)
-            if used + len(data) > self.tenant_quota_bytes:
-                raise ArtifactQuotaExceeded(
-                    f"Tenant '{safe_tenant}' visual artifact quota exceeded ({used + len(data)} > {self.tenant_quota_bytes} bytes)."
-                )
-            self.backend.put_bytes(storage_key, data, content_type=mime_type)
-            wrote_blob = True
-            self._add_tenant_bytes(safe_tenant, len(data))
-            charged_quota = True
+        reserved_quota = False
+        with self._tenant_lock(safe_tenant):
+            deduplicated = self.backend.exists(storage_key)
+            if not deduplicated:
+                used = self._tenant_used_bytes(safe_tenant)
+                if used + len(data) > self.tenant_quota_bytes:
+                    raise ArtifactQuotaExceeded(
+                        f"Tenant '{safe_tenant}' visual artifact quota exceeded ({used + len(data)} > {self.tenant_quota_bytes} bytes)."
+                    )
+                # Reserve quota atomically before writing the blob; release on failure.
+                self._add_tenant_bytes(safe_tenant, len(data))
+                reserved_quota = True
+                try:
+                    self.backend.put_bytes(storage_key, data, content_type=mime_type)
+                    wrote_blob = True
+                except Exception:
+                    if reserved_quota:
+                        try:
+                            self._add_tenant_bytes(safe_tenant, -len(data))
+                        except Exception:
+                            pass
+                    raise
 
         days = max(1, int(retention_days or self.retention_days))
         expires_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
@@ -431,12 +465,14 @@ class VisualArtifactStore:
         try:
             self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"), ttl_s=meta_ttl)
         except Exception:
-            if wrote_blob and not self._has_other_live_references(storage_key, exclude_artifact_id=artifact_id):
-                try:
-                    if self.backend.delete_bytes(storage_key) and charged_quota:
-                        self._add_tenant_bytes(safe_tenant, -len(data))
-                except Exception:
-                    pass
+            if wrote_blob:
+                with self._tenant_lock(safe_tenant):
+                    if not self._has_other_live_references(storage_key, exclude_artifact_id=artifact_id):
+                        try:
+                            if self.backend.delete_bytes(storage_key) and reserved_quota:
+                                self._add_tenant_bytes(safe_tenant, -len(data))
+                        except Exception:
+                            pass
             raise
         if isinstance(self.backend, LocalFsArtifactBackend):
             self.maybe_prune_expired()
@@ -608,15 +644,21 @@ class VisualArtifactStore:
                 blob_absent = True
             else:
                 try:
-                    existed = self.backend.exists(ref.storage_key)
-                    if not existed:
-                        blob_absent = True
-                    else:
-                        deleted = self.backend.delete_bytes(ref.storage_key)
-                        if deleted or not self.backend.exists(ref.storage_key):
+                    with self._tenant_lock(ref.tenant_id):
+                        if self._has_other_live_references(ref.storage_key, exclude_artifact_id=ref.artifact_id):
+                            ref.expired = True
+                            ref.cleaned_up = True
+                            self._write_json(k, ref.model_dump(mode="json"))
+                            continue
+                        existed = self.backend.exists(ref.storage_key)
+                        if not existed:
                             blob_absent = True
-                            reclaimed_blobs.add(ref.storage_key)
-                            self._add_tenant_bytes(ref.tenant_id, -ref.byte_size)
+                        else:
+                            deleted = self.backend.delete_bytes(ref.storage_key)
+                            if deleted or not self.backend.exists(ref.storage_key):
+                                blob_absent = True
+                                reclaimed_blobs.add(ref.storage_key)
+                                self._add_tenant_bytes(ref.tenant_id, -ref.byte_size)
                 except Exception:
                     blob_absent = False
 

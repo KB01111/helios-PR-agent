@@ -377,7 +377,9 @@ export default function PrDetailPage() {
       <VisualChangesPanel
         repo={repo}
         prNumber={prNumber}
-        liveHeadSha={pr?.head_sha}
+        liveHeadSha={pr?.head_sha ?? null}
+        headFreshnessUnknown={!pr?.head_sha}
+        onActionComplete={reloadDetail}
       />
 
       {/* Walkthrough */}

@@ -1818,7 +1818,11 @@ def _resolve_visual_gate_inputs(
             cached_rc = store.rget_json(dm.repo_config_key(repo))
             rc_inner = cached_rc.get("config") if isinstance(cached_rc, dict) else None
             rc_ref = str(cached_rc.get("ref") or "").strip() if isinstance(cached_rc, dict) else ""
-            if isinstance(rc_inner, dict) and (not base_ref or not rc_ref or rc_ref == base_ref):
+            ref_ok = not base_ref or not rc_ref or rc_ref == base_ref
+            if ref_ok and isinstance(cached_rc, dict) and cached_rc.get("invalid_visual"):
+                # Surface invalid visual policy in base-branch YAML by failing closed instead of treating it as absent.
+                return None, "enforce", current_base_sha
+            if isinstance(rc_inner, dict) and ref_ok:
                 vis_sec = rc_inner.get("visual_verification")
                 if isinstance(vis_sec, dict):
                     if vis_sec.get("enabled") is False:

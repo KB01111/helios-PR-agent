@@ -269,6 +269,17 @@ def api_client(monkeypatch, tmp_path):
     monkeypatch.setenv("BACKEND_API_TOKEN", TOKEN)
     monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
     monkeypatch.setenv("HELIOS_VISUAL_ARTIFACT_DIR", str(tmp_path / "api-visual-artifacts"))
+    for var in (
+        "HELIOS_R2_ENDPOINT",
+        "HELIOS_R2_BUCKET",
+        "HELIOS_R2_ACCESS_KEY_ID",
+        "HELIOS_R2_SECRET_ACCESS_KEY",
+        "S3_ENDPOINT_URL",
+        "S3_BUCKET",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
     return TestClient(main.app)
 
 
@@ -1532,7 +1543,7 @@ def test_repo_config_parses_example_visual_yaml_cleanly_and_rejects_invalid():
     assert vv.mode == "advisory"
     assert vv.policy_version == "helios-visual-v1"
     assert vv.comparison_strategy == "target_branch"
-    assert vv.project_dirs == ["web", "."]
+    assert vv.project_dirs == ["web"]
     assert vv.routes == ["/", "/inbox", "/memory", "/settings", "/pulls/demo/helios/1"]
     assert vv.viewports == ["desktop", "mobile"]
     assert vv.themes == "both"
@@ -2049,3 +2060,231 @@ def test_review_fixes_runner_cache_corruption_and_retry_timeout():
     first_res = next(iter(cand.targets.values()))
     assert first_res.attempts == 2
     assert "retry timed out" in first_res.failure_reason.lower()
+
+
+def test_remaining_pr60_review_fixes(tmp_path, monkeypatch):
+    # 1. Distinct routes with identical slugs get distinct scenario IDs
+    p_slug = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[{"filename": "web/src/components/Header.tsx", "status": "modified"}],
+        repo_files=["web/package.json"],
+        config=VisualVerificationConfig(routes=["/a-b", "/a_b"], viewports=["desktop"], themes="light"),
+    )
+    assert len(p_slug.scenarios) == 2
+    assert len({s.scenario_id for s in p_slug.scenarios}) == 2
+
+    # 2. Invalid visual_verification preserves valid non-visual repo policy (e.g. workflow_gate: enforce)
+    rc = parse_pragent_yaml("workflow_gate: enforce\nvisual_verification:\n  max_screenshots: 0\n")
+    assert rc.workflow_gate == "enforce"
+    assert rc._invalid_visual is True
+    assert rc._visual_error
+
+    # 3. BaselineCache never caches or returns DETERMINISTIC_FAILURE / screenshotless captures
+    bcache = BaselineCache()
+    fail_res = RevisionTargetResult(
+        target_id="t1",
+        scenario_id="s1",
+        route="/",
+        viewport="desktop",
+        width=1440,
+        height=900,
+        theme="light",
+        browser="chromium",
+        outcome=TestOutcomeClass.DETERMINISTIC_FAILURE,
+        failure_reason="HTTP 503",
+        checkpoints=[],
+    )
+    bcache.put("k-fail", fail_res)
+    assert bcache.get("k-fail") is None
+
+    # 4. decode_png_rgba raises ArtifactValidationError on corrupt zlib payload in stdlib path
+    from design.visual.comparison import decode_png_rgba, _png_chunk, PNG_SIGNATURE
+    import builtins
+    import struct
+    bad_ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0)
+    bad_png = PNG_SIGNATURE + _png_chunk(b"IHDR", bad_ihdr) + _png_chunk(b"IDAT", b"not-zlib") + _png_chunk(b"IEND", b"")
+    real_import = builtins.__import__
+
+    def _no_pil(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("no PIL")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_pil)
+    with pytest.raises(ArtifactValidationError):
+        decode_png_rgba(bad_png)
+    monkeypatch.undo()
+
+    # 5. Missing accessibility scan does NOT credit required_completed
+    png = _make_rect_png(32, 32, bg=(255, 255, 255, 255))
+
+    async def _no_a11y_exec(role, sha, targets, _sc, _pl):
+        out = {}
+        for t in targets:
+            out[t.target_id] = RevisionTargetResult(
+                target_id=t.target_id,
+                scenario_id=t.scenario_id,
+                route=t.route,
+                viewport=t.viewport.name,
+                width=t.viewport.width,
+                height=t.viewport.height,
+                theme=t.theme,
+                browser=t.browser,
+                outcome=TestOutcomeClass.PASSED,
+                checkpoints=[
+                    RevisionCheckpointCapture(
+                        target_id=t.target_id,
+                        scenario_id=t.scenario_id,
+                        checkpoint_id="home-initial",
+                        route=t.route,
+                        viewport=t.viewport.name,
+                        width=t.viewport.width,
+                        height=t.viewport.height,
+                        theme=t.theme,
+                        browser=t.browser,
+                        png_bytes=png,
+                    )
+                ],
+                accessibility_complete=False,
+            )
+        return RevisionRunOutput(role=role, sha=sha, provider="local", build_succeeded=True, targets=out)
+
+    rep_a11y, _ = asyncio.run(
+        run_visual_verification_pipeline(
+            repo="acme/web-app",
+            pr_number=91,
+            revision=_revision(),
+            changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+            repo_files=["web/package.json"],
+            config=VisualVerificationConfig(mode="enforce", viewports=["desktop"], themes="light"),
+            executor=_no_a11y_exec,
+            artifact_store=VisualArtifactStore(backend=LocalFsArtifactBackend(tmp_path / "a11y-art")),
+        )
+    )
+    assert rep_a11y.coverage.required_completed == 0
+    assert rep_a11y.status is VisualVerificationStatus.INCOMPLETE
+
+    # 6. ArtifactQuotaExceeded mid-run preserves saved report as INCOMPLETE instead of raising
+    big_png = _make_rect_png(128, 128, bg=(10, 20, 30, 255))
+    big_png_2 = _make_rect_png(128, 128, bg=(40, 50, 60, 255))
+    quota_store = VisualArtifactStore(
+        backend=LocalFsArtifactBackend(tmp_path / "quota-pipe"),
+        tenant_quota_bytes=1024 * 1024,
+    )
+    # Pre-consume most of the 1 MiB quota so second artifact exceeds quota
+    quota_store._add_tenant_bytes("default", 1024 * 1024 - 10)
+
+    async def _ok_exec(role, sha, targets, _sc, _pl):
+        out = {}
+        for t in targets:
+            out[t.target_id] = RevisionTargetResult(
+                target_id=t.target_id,
+                scenario_id=t.scenario_id,
+                route=t.route,
+                viewport=t.viewport.name,
+                width=t.viewport.width,
+                height=t.viewport.height,
+                theme=t.theme,
+                browser=t.browser,
+                outcome=TestOutcomeClass.PASSED,
+                checkpoints=[
+                    RevisionCheckpointCapture(
+                        target_id=t.target_id,
+                        scenario_id=t.scenario_id,
+                        checkpoint_id="home-initial",
+                        route=t.route,
+                        viewport=t.viewport.name,
+                        width=t.viewport.width,
+                        height=t.viewport.height,
+                        theme=t.theme,
+                        browser=t.browser,
+                        png_bytes=big_png if role == "baseline" else big_png_2,
+                    )
+                ],
+                accessibility_complete=True,
+            )
+        return RevisionRunOutput(role=role, sha=sha, provider="local", build_succeeded=True, targets=out)
+
+    rep_quota, _ = asyncio.run(
+        run_visual_verification_pipeline(
+            repo="acme/web-app",
+            pr_number=92,
+            revision=_revision(),
+            changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+            repo_files=["web/package.json"],
+            config=VisualVerificationConfig(mode="enforce", viewports=["desktop"], themes="light"),
+            executor=_ok_exec,
+            artifact_store=quota_store,
+        )
+    )
+    assert rep_quota.status is VisualVerificationStatus.INCOMPLETE
+    assert rep_quota.coverage.required_completed == 0
+    assert any("quota exceeded" in r.lower() for r in rep_quota.coverage.missing_reasons)
+
+    # 7. merge_base strategy without merge_base_sha fails closed directly in pipeline
+    rep_mb, _ = asyncio.run(
+        run_visual_verification_pipeline(
+            repo="acme/web-app",
+            pr_number=93,
+            revision=RevisionIdentity(repo="acme/web-app", base_sha=BASE_SHA, head_sha=HEAD_SHA, comparison_strategy=ComparisonStrategy.MERGE_BASE),
+            changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+            repo_files=["web/package.json"],
+            config=VisualVerificationConfig(mode="enforce", comparison_strategy="merge_base", viewports=["desktop"], themes="light"),
+            executor=_ok_exec,
+            artifact_store=VisualArtifactStore(backend=LocalFsArtifactBackend(tmp_path / "mb-art")),
+        )
+    )
+    assert rep_mb.status is VisualVerificationStatus.INCOMPLETE
+    assert any("merge-base" in r.lower() for r in rep_mb.coverage.missing_reasons)
+
+    # 8. Configured trusted_scenarios loaded from base file_texts (and fails closed if missing)
+    sc_yaml = "scenario_id: checkout-flow\nname: Checkout Flow\nroute: /checkout\nsteps:\n  - action: navigate\n    route: /checkout\n  - action: screenshot\n    checkpoint_id: checkout-done\n"
+    rep_sc_ok, _ = asyncio.run(
+        run_visual_verification_pipeline(
+            repo="acme/web-app",
+            pr_number=94,
+            revision=_revision(),
+            changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+            repo_files=["web/package.json"],
+            file_texts={"e2e/checkout.yaml": sc_yaml},
+            config=VisualVerificationConfig(
+                mode="enforce",
+                trusted_scenarios=["e2e/checkout.yaml"],
+                viewports=["desktop"],
+                themes="light",
+            ),
+            executor=_ok_exec,
+            artifact_store=VisualArtifactStore(backend=LocalFsArtifactBackend(tmp_path / "sc-ok")),
+        )
+    )
+    assert rep_sc_ok.plan is not None
+    assert any(s.scenario_id == "checkout-flow" for s in rep_sc_ok.plan.scenarios)
+
+    rep_sc_miss, _ = asyncio.run(
+        run_visual_verification_pipeline(
+            repo="acme/web-app",
+            pr_number=95,
+            revision=_revision(),
+            changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+            repo_files=["web/package.json"],
+            config=VisualVerificationConfig(
+                mode="enforce",
+                trusted_scenarios=["e2e/missing.yaml"],
+                viewports=["desktop"],
+                themes="light",
+            ),
+            executor=_ok_exec,
+            artifact_store=VisualArtifactStore(backend=LocalFsArtifactBackend(tmp_path / "sc-miss")),
+        )
+    )
+    assert rep_sc_miss.status is VisualVerificationStatus.INCOMPLETE
+    assert any("missing.yaml" in r for r in rep_sc_miss.coverage.missing_reasons)
+
+    # 9. Configured artifact_storage policy applies retention_days/max_bytes and rejects unavailable provider
+    from review.config import VisualArtifactStorageConfig
+    store_cfg = VisualArtifactStorageConfig(provider="local", retention_days=3, max_bytes=2 * 1024 * 1024)
+    built_store = main._visual_artifact_store(store_cfg)
+    assert built_store.retention_days == 3
+    assert built_store.tenant_quota_bytes == 2 * 1024 * 1024
+    with pytest.raises(main.VisualStorageUnavailableError):
+        main._visual_artifact_store(VisualArtifactStorageConfig(provider="r2"))

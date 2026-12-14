@@ -86,15 +86,16 @@ def decode_png_rgba(data: bytes) -> tuple[int, int, bytearray]:
     """Decode PNG bytes into ``(width, height, rgba_bytes)`` safely."""
     width, height = validate_png_bytes(data)
     try:
-        from PIL import Image
+        try:
+            from PIL import Image
 
-        with Image.open(io.BytesIO(data)) as img:
-            if img.size != (width, height):
-                raise ArtifactValidationError("PNG IHDR dimensions disagree with decoded image.")
-            rgba = img.convert("RGBA")
-            return width, height, bytearray(rgba.tobytes())
-    except ImportError:
-        return _decode_png_stdlib(data)
+            with Image.open(io.BytesIO(data)) as img:
+                if img.size != (width, height):
+                    raise ArtifactValidationError("PNG IHDR dimensions disagree with decoded image.")
+                rgba = img.convert("RGBA")
+                return width, height, bytearray(rgba.tobytes())
+        except ImportError:
+            return _decode_png_stdlib(data)
     except ArtifactValidationError:
         raise
     except Exception as exc:

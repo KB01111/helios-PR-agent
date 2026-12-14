@@ -18,13 +18,13 @@ visual_verification:
   comparison_strategy: target_branch
   project_dirs:
     - web
-    - .
   ui_globs:
     - "web/src/**"
     - "src/**"
     - "**/*.css"
     - "**/*.tsx"
     - "**/*.svg"
+  # Commands run inside `web/` (use `npm run build:web` / `npm run dev:web -- --host localhost --port 5173` for the root browser frontend; root `npm run build` / `npm run dev` invoke Tauri).
   install_command: "npm ci --no-audit --no-fund"
   build_command: "npm run build"
   preview_command: "npm run dev -- --host localhost --port 5173"

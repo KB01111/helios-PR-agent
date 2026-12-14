@@ -154,6 +154,20 @@ def baseline_cache_key(
     return f"visbasecache:{digest}"
 
 
+def _is_usable_baseline_result(result: RevisionTargetResult) -> bool:
+    """Only complete, passing baseline captures (with screenshots or explicit route_missing) are cacheable."""
+    if result.outcome is not TestOutcomeClass.PASSED:
+        return False
+    if not result.checkpoints:
+        return False
+    for cp in result.checkpoints:
+        if cp.error:
+            return False
+        if not cp.route_missing and not cp.png_bytes:
+            return False
+    return True
+
+
 class BaselineCache:
     """Immutable baseline evidence cache over KV + binary storage (or in-memory for tests)."""
 
@@ -206,7 +220,7 @@ class BaselineCache:
             if not isinstance(raw_scans_complete, dict):
                 return None
             scans_complete_parsed = {str(k): bool(v) for k, v in raw_scans_complete.items()}
-            return RevisionTargetResult(
+            parsed = RevisionTargetResult(
                 target_id=str(data.get("target_id") or ""),
                 scenario_id=str(data.get("scenario_id") or ""),
                 route=str(data.get("route") or "/"),
@@ -231,17 +245,15 @@ class BaselineCache:
                 accessibility_scans_complete=scans_complete_parsed,
                 cache_hit=True,
             )
+            if not _is_usable_baseline_result(parsed):
+                return None
+            return parsed
         except (TypeError, ValueError, KeyError, AttributeError, binascii.Error, Exception):
             return None
 
     def put(self, key: str, result: RevisionTargetResult, *, ttl_s: int = 7 * 24 * 3600) -> None:
-        # Never cache infra failures, timeouts, or non-executed targets as valid baselines.
-        if result.outcome in (
-            TestOutcomeClass.INFRA_FAILURE,
-            TestOutcomeClass.TIMED_OUT,
-            TestOutcomeClass.NOT_EXECUTED,
-            TestOutcomeClass.UNKNOWN,
-        ):
+        # Never cache failed, incomplete, or screenshotless captures as reusable baselines.
+        if not _is_usable_baseline_result(result):
             return
         payload = {
             "target_id": result.target_id,
@@ -517,6 +529,13 @@ class DualRevisionRunner:
         scenarios_by_id = {s.scenario_id: s for s in plan.scenarios}
         apps_by_id = {a.app_id: a for a in plan.affected_apps}
         provider = plan.selected_provider or "unavailable"
+
+        ok_strategy, strategy_err = revision.has_required_strategy_shas()
+        if not ok_strategy:
+            return (
+                RevisionRunOutput(role="baseline", sha=revision.base_sha, provider=provider, build_succeeded=False, infra_error=strategy_err),
+                RevisionRunOutput(role="candidate", sha=revision.head_sha, provider=provider, build_succeeded=False, infra_error=strategy_err),
+            )
 
         baseline_sha = revision.effective_baseline_sha
         candidate_sha = revision.effective_candidate_sha

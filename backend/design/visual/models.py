@@ -99,6 +99,19 @@ class RevisionIdentity(BaseModel):
             return self.merge_candidate_sha
         return self.head_sha
 
+    def has_required_strategy_shas(self) -> tuple[bool, str]:
+        if self.comparison_strategy is ComparisonStrategy.MERGE_BASE and not (self.merge_base_sha or "").strip():
+            return (
+                False,
+                "Could not resolve an immutable merge-base commit SHA for comparison_strategy='merge_base'.",
+            )
+        if self.comparison_strategy is ComparisonStrategy.MERGE_CANDIDATE and not (self.merge_candidate_sha or "").strip():
+            return (
+                False,
+                "Could not resolve a clean merge-candidate commit SHA for comparison_strategy='merge_candidate'.",
+            )
+        return True, ""
+
 
 class ViewportSpec(BaseModel):
     name: Literal["desktop", "mobile", "tablet"] = "desktop"

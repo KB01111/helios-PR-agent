@@ -398,7 +398,8 @@ def _default_scenarios_for_app(
     scenarios: list[ScenarioSpec] = []
     for route in routes:
         slug = re.sub(r"[^a-z0-9]+", "-", route.strip("/").lower()).strip("-") or "home"
-        scenario_id = f"{app.app_id}:{slug}"
+        route_digest = hashlib.sha256(route.encode("utf-8")).hexdigest()[:6]
+        scenario_id = f"{app.app_id}:{slug}-{route_digest}"
         steps = [
             ScenarioStep(action="navigate", route=route),
             ScenarioStep(action="wait_for", target=ready_selector or "main, #root, body", state="visible"),

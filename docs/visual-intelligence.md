@@ -46,7 +46,7 @@ Configure visual verification under the typed `visual_verification` block in `.p
 
 ### Precedence & Security Rules
 
-1. **Base-branch `.pragent.yaml` is the trusted policy source.** Helios ALWAYS loads repository configuration from the PR's base branch — never the untrusted candidate head branch.
+1. **Trusted policy precedence (dashboard override → base-branch `.pragent.yaml`).** A saved repository visual policy (`PUT /repos/{owner}/{name}/visual/config`) takes precedence over cached base-branch `.pragent.yaml`, which serves as the fallback when no saved dashboard policy exists. Helios NEVER loads repository configuration from the untrusted candidate PR head branch.
 2. **Candidate PRs cannot weaken verification.** Unreviewed candidate masks and looser `diff_threshold` values are rejected by `enforce_trusted_masks()`. Candidate-authored tests cannot weaken required baseline assertions or determine merge eligibility.
 3. **Backward-compatible defaults.** Existing installations default to `mode: advisory` (non-blocking). Setting `mode: enforce` opts into fail-closed merge gating.
 4. **Private screenshot protection.**
@@ -108,7 +108,7 @@ Generated before/after/diff evidence from the real CSS change acceptance test is
 
 | Capability | Prerequisite |
 | --- | --- |
-| Cloud sandbox visual capture | `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` (Vercel Sandbox) **or** `UPSTASH_BOX_API_KEY` (Upstash Box) |
+| Cloud sandbox visual capture | Connected `RevisionExecutor` wired into the verification pipeline **plus** `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` (Vercel Sandbox) or `UPSTASH_BOX_API_KEY` (Upstash Box) |
 | Object storage (recommended for production) | Cloudflare R2 or S3-compatible bucket: `HELIOS_R2_ENDPOINT`, `HELIOS_R2_BUCKET`, `HELIOS_R2_ACCESS_KEY_ID`, `HELIOS_R2_SECRET_ACCESS_KEY` (falls back to `HELIOS_VISUAL_ARTIFACT_DIR` local FS) |
 | Authenticated artifact downloads | Standard tenant-scoped Bearer / Clerk session authentication on `GET /repos/{owner}/{name}/pulls/{pr_number}/visual/artifacts/{artifact_id}` (with optional HMAC signing helpers using `HELIOS_VISUAL_SIGNING_SECRET` / `BACKEND_API_TOKEN` for backend integrations) |
 | Optional AI visual analysis | Configured LLM provider API key (`OPENROUTER_API_KEY`, etc.) with multimodal vision support |
@@ -122,4 +122,4 @@ Generated before/after/diff evidence from the real CSS change acceptance test is
 - **Desktop browser-rendered frontend vs native Tauri runtime:** Browser Playwright runs verify `desktop_browser_frontend` (React SPA routing, components, and UI state). Native Tauri/WebView IPC, Windows DPAPI vault, and OS-level APIs are explicitly reported as `desktop_tauri_native: not_tested_by_browser_runner`.
 - **CodeSandbox browser execution:** Gated off by default (`HELIOS_CODESANDBOX_BROWSER_VERIFIED=1` required) until sandbox browser runtime, artifact extraction, and network isolation are verified in the target environment.
 - **Automated accessibility scanning:** `axe-core` + keyboard/focus checks catch common regressions but do not establish comprehensive WCAG compliance; manual screen-reader and assistive-technology testing remains necessary for formal compliance audits.
-- **Live cloud sandbox end-to-end capture:** Dual-revision Vercel Sandbox / Upstash Box execution requires live sandbox credentials in the deployment environment; in local/CI test environments without cloud credentials, the dual-revision runner and Playwright engine are verified directly against live local loopback servers (`127.0.0.1`).
+- **Live cloud sandbox end-to-end capture:** Dual-revision cloud capture requires both live sandbox credentials and a connected `RevisionExecutor` in the API trigger path (`POST /repos/{owner}/{name}/pulls/{pr_number}/visual/verify` currently requires a connected executor and returns `INCOMPLETE` with infrastructure-unavailable status when none is wired); in local/CI environments, the dual-revision runner and Playwright engine execute directly against live local loopback servers (`127.0.0.1`).

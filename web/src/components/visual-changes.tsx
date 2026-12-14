@@ -515,6 +515,8 @@ export interface VisualChangesPanelProps {
   repo: string;
   prNumber: number;
   liveHeadSha?: string | null;
+  headFreshnessUnknown?: boolean;
+  onActionComplete?: () => void | Promise<void>;
   apiOverride?: Api;
   initialData?: PullVisualResponse | null;
 }
@@ -523,6 +525,8 @@ export function VisualChangesPanel({
   repo,
   prNumber,
   liveHeadSha,
+  headFreshnessUnknown = false,
+  onActionComplete,
   apiOverride,
   initialData,
 }: VisualChangesPanelProps) {
@@ -608,14 +612,16 @@ export function VisualChangesPanel({
   const report: VisualVerificationReport | null = data?.report ?? null;
   const history: VisualHistoryEntry[] = data?.history ?? [];
 
+  const headUnknown = Boolean(headFreshnessUnknown || liveHeadSha === null);
   const matchesLiveHead = Boolean(
-    !liveHeadSha ||
-      !report ||
-      !report.revision.head_sha ||
-      report.revision.head_sha.toLowerCase() === liveHeadSha.toLowerCase(),
+    !headUnknown &&
+      (!liveHeadSha ||
+        !report ||
+        !report.revision.head_sha ||
+        report.revision.head_sha.toLowerCase() === liveHeadSha.toLowerCase()),
   );
 
-  const isStaleHead = Boolean(report && liveHeadSha && !matchesLiveHead && !selectedHead);
+  const isStaleHead = Boolean(report && liveHeadSha && !headUnknown && !matchesLiveHead && !selectedHead);
 
   const routes = useMemo(
     () => Array.from(new Set((report?.checkpoints ?? []).map((c) => c.route))).sort(),
@@ -659,6 +665,7 @@ export function VisualChangesPanel({
       setSelectedHead("");
       setActionMsg({ tone: "info", text: `Visual verification updated (${res.report.status}).` });
       await loadVisual();
+      await onActionComplete?.();
     } catch (err) {
       setActionMsg({ tone: "danger", text: err instanceof Error ? err.message : "Failed to trigger visual verification." });
     } finally {
@@ -691,6 +698,7 @@ export function VisualChangesPanel({
       setApproveError(null);
       setActionMsg({ tone: "info", text: "Visual changes approved for this commit and evidence digest." });
       await loadVisual(selectedHead || undefined);
+      await onActionComplete?.();
     } catch (err) {
       setApproveError(err instanceof Error ? err.message : "Approval failed. Reload evidence and retry.");
     } finally {
@@ -715,6 +723,11 @@ export function VisualChangesPanel({
             )}
             {report && <Badge tone="neutral">Policy: {report.policy_mode}</Badge>}
             {isStaleHead && <StatusPill tone="warning">Stale (newer PR head)</StatusPill>}
+            {report && headUnknown && !selectedHead && (
+              <span data-testid="visual-head-unknown">
+                <StatusPill tone="warning">Head freshness unknown</StatusPill>
+              </span>
+            )}
           </div>
           {report && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

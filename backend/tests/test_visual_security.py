@@ -76,6 +76,17 @@ def api_client(monkeypatch, tmp_path):
     monkeypatch.setenv("BACKEND_API_TOKEN", TOKEN)
     monkeypatch.setattr(main, "BACKEND_API_TOKEN", "")
     monkeypatch.setenv("HELIOS_VISUAL_ARTIFACT_DIR", str(tmp_path / "sec-visual-artifacts"))
+    for var in (
+        "HELIOS_R2_ENDPOINT",
+        "HELIOS_R2_BUCKET",
+        "HELIOS_R2_ACCESS_KEY_ID",
+        "HELIOS_R2_SECRET_ACCESS_KEY",
+        "S3_ENDPOINT_URL",
+        "S3_BUCKET",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
     return TestClient(main.app)
 
 
@@ -709,6 +720,7 @@ def test_fastapi_artifact_tenant_isolation_403_and_expired_410(api_client):
     assert r_ok.status_code == 200
     assert r_ok.headers["content-type"] == "image/png"
     assert "private" in r_ok.headers["cache-control"]
+    assert "no-store" in r_ok.headers["cache-control"]
     assert r_ok.headers["x-content-type-options"] == "nosniff"
     assert r_ok.content == png
 
@@ -895,3 +907,96 @@ def test_security_review_fixes_shared_blob_pruning_pr_scope_and_strict_local(tmp
     )
     local_cand = next(c for c in sel["candidates"] if c["provider"] == "local")
     assert "local_lacks_strict_isolation" in local_cand["reasons"] or local_cand["eligible"] is True
+
+
+def test_atomic_quota_reservation_and_unique_temp_writes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from design.visual.storage import ArtifactQuotaExceeded, LocalFsArtifactBackend, VisualArtifactStore
+
+    # Quota fits exactly one 1 MiB minimum-quota store with ~1.5x blob? Use 1 MiB quota and two 600 KiB non-PNG blobs.
+    art_store = VisualArtifactStore(
+        backend=LocalFsArtifactBackend(tmp_path / "atomic-quota"),
+        tenant_quota_bytes=1024 * 1024,
+    )
+    blob_a = b"A" * (600 * 1024)
+    blob_b = b"B" * (600 * 1024)
+
+    def _put(idx_data):
+        idx, payload = idx_data
+        return art_store.store_artifact(
+            data=payload,
+            kind="trace",
+            mime_type="application/zip",
+            tenant_id="org_concurrent",
+            repo="acme/app",
+            pr_number=12,
+            baseline_sha=BASE_SHA,
+            head_sha=HEAD_SHA,
+            scenario_id="s1",
+            checkpoint_id=f"cp-{idx}",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_put, (1, blob_a)), pool.submit(_put, (2, blob_b))]
+        ok = 0
+        quota_errs = 0
+        for f in futs:
+            try:
+                f.result()
+                ok += 1
+            except ArtifactQuotaExceeded:
+                quota_errs += 1
+    assert ok == 1
+    assert quota_errs == 1
+    assert art_store._tenant_used_bytes("org_concurrent") == len(blob_a)
+
+    # Failed backend write releases reserved quota
+    class _FailBackend(LocalFsArtifactBackend):
+        def put_bytes(self, storage_key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
+            raise OSError("disk full")
+
+    fail_store = VisualArtifactStore(backend=_FailBackend(tmp_path / "fail-write"), tenant_quota_bytes=1024 * 1024)
+    with pytest.raises(OSError, match="disk full"):
+        fail_store.store_artifact(
+            data=blob_a,
+            kind="trace",
+            mime_type="application/zip",
+            tenant_id="org_fail",
+            repo="acme/app",
+            pr_number=12,
+            baseline_sha=BASE_SHA,
+            head_sha=HEAD_SHA,
+            scenario_id="s1",
+            checkpoint_id="cp-fail",
+        )
+    assert fail_store._tenant_used_bytes("org_fail") == 0
+
+
+def test_tenant_scoped_github_lookup_in_manual_verify(api_client, monkeypatch):
+    hdrs = _seed_tenant_repo(api_client, "org_scoped", "acme/tenant-verify")
+    seen_tenants: list[str | None] = []
+
+    async def _fake_token_for_repo(repo: str, *, tenant_id: str | None = None):
+        seen_tenants.append(tenant_id)
+        return "", "none"
+
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token_for_repo)
+    monkeypatch.setattr(main.github_app, "auth_mode", lambda: "app")
+    # Seed a stored report so verify has a head SHA offline
+    from design.visual.models import ComparisonStrategy, RevisionIdentity, VisualVerificationReport, VisualVerificationStatus
+    from design.visual.pipeline import save_visual_report
+
+    rep = VisualVerificationReport(
+        report_id="visrep-tscope",
+        tenant_id="org_scoped",
+        repo="acme/tenant-verify",
+        pr_number=7,
+        revision=RevisionIdentity(repo="acme/tenant-verify", base_sha=BASE_SHA, head_sha=HEAD_SHA, comparison_strategy=ComparisonStrategy.TARGET_BRANCH),
+        status=VisualVerificationStatus.PASSED,
+    )
+    save_visual_report(main.store, rep)
+    r = api_client.post("/repos/acme/tenant-verify/pulls/7/visual/verify", headers=hdrs, json={})
+    assert r.status_code == 200
+    assert len(seen_tenants) >= 2
+    assert seen_tenants[0] == "org_scoped"
+    assert seen_tenants[1] == "org_scoped"

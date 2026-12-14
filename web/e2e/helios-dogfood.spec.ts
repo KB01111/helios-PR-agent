@@ -44,13 +44,11 @@ test.describe("Helios Web Dashboard Dogfooding", () => {
     const critical = violations.filter((v) => v.impact === "critical");
     expect(critical, `Unexpected critical a11y violations: ${JSON.stringify(critical)}`).toEqual([]);
 
-    // Switch theme (dark mode) and verify root class toggles cleanly
-    const themeBtn = page.getByRole("button", { name: /theme|dark|light|system/i }).first();
-    if (await themeBtn.isVisible().catch(() => false)) {
-      await themeBtn.click();
-    }
-    await page.evaluate(() => document.documentElement.classList.add("dark"));
-    await expect(page.locator("html")).toHaveClass(/dark/);
+    // Switch theme (dark mode) via the visible theme control and verify root class toggles cleanly
+    const darkThemeBtn = page.locator('button[aria-label="Dark theme"]:visible').first();
+    await expect(darkThemeBtn).toBeVisible();
+    await darkThemeBtn.click();
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
   });
 
   test("PR Intelligence page: workflow task graph, findings, fix verification, and interactive Visual Changes gallery", async ({ page }) => {
