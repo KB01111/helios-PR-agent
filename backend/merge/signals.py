@@ -11,6 +11,7 @@ commit status never feed back into the score or trigger a self-blocking loop.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import urllib.parse
 from typing import Any
@@ -56,6 +57,23 @@ FAILING_CHECK_CONCLUSIONS = frozenset({
     "stale",
 })
 _CODE_EXTS = decider._SRC_EXTS | decider._UI_EXTS
+
+# Checks/statuses that report information rather than CI progress. They never
+# complete (e.g. Qlty's "qlty usage" status sits at "pending" to show plan
+# usage), so counting them as pending CI wrongly marks a PR as "CI running".
+# Extend with MERGE_INFORMATIONAL_CHECKS="name one,name two" (case-insensitive).
+_INFORMATIONAL_CHECK_RE = re.compile(r"^qlty[\s/:_-]*usage$", re.IGNORECASE)
+
+
+def is_informational_check(name: str) -> bool:
+    """True for checks that never represent CI work (quota/usage indicators)."""
+    low = (name or "").strip().lower()
+    if not low:
+        return False
+    if _INFORMATIONAL_CHECK_RE.match(low):
+        return True
+    extra = os.environ.get("MERGE_INFORMATIONAL_CHECKS", "")
+    return low in {item.strip().lower() for item in extra.split(",") if item.strip()}
 
 
 class MergeSignals(BaseModel):
@@ -199,6 +217,8 @@ def _classify_checks(
         status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
         low = name.lower()
+        if is_informational_check(name):
+            continue
         if status != "completed":
             if low not in seen_pend:
                 seen_pend.add(low)
@@ -215,6 +235,8 @@ def _classify_checks(
         url = st.get("target_url")
         state = str(st.get("state") or "").strip().lower()
         low = name.lower()
+        if is_informational_check(name):
+            continue
         if state in ("failure", "error"):
             if low not in seen_fail:
                 seen_fail.add(low)

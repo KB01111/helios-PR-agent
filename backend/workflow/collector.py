@@ -661,6 +661,14 @@ def _normalize_check_run_or_annotation(raw: dict[str, Any], source_type: str) ->
     return finding
 
 
+def _is_informational_status(context: str) -> bool:
+    try:
+        from merge.signals import is_informational_check
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.merge.signals import is_informational_check  # type: ignore[no-redef]
+    return is_informational_check(context)
+
+
 def _normalize_commit_status(raw: dict[str, Any]) -> ExternalFinding:
     creator = raw.get("creator") if isinstance(raw.get("creator"), dict) else {}
     login = sanitize_external_text(creator.get("login")) or _author_login(raw)
@@ -671,7 +679,12 @@ def _normalize_commit_status(raw: dict[str, Any]) -> ExternalFinding:
     sev_map = {"error": "high", "failure": "high", "pending": "minor"}
     severity = sanitize_external_text(raw.get("severity"))
     severity = severity.lower() if severity else sev_map.get(state)
-    resolution_state = "RESOLVED" if state == "success" else "OPEN"
+    # Usage/quota indicators (e.g. "qlty usage") sit at "pending" forever and
+    # are not CI work, so they must never surface as an open item.
+    informational = _is_informational_status(context)
+    if informational:
+        severity = None
+    resolution_state = "RESOLVED" if state == "success" or informational else "OPEN"
     summary_text = sanitize_external_text(f"{context}: {state}" + (f" - {desc}" if desc else ""))
     evidence: list[str] = []
     if summary_text:

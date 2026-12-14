@@ -395,6 +395,8 @@ class Finding(BaseModel):
     source: Literal["llm", "tool", "memory"] = "llm"
     state: FindingState = "open"
     learning_ids: list[str] = Field(default_factory=list)
+    # Verbatim diff code the claim rests on; checked against the diff in Pass C.
+    evidence: str | None = Field(default=None, max_length=2000)
 
 
 def _normalize_code(span: str) -> str:

@@ -72,7 +72,9 @@ from .diff import (
 from .pipeline import (
     LLMCallError,
     LLMCallable,
+    call_llm,
     evaluate_pre_merge_checks,
+    extract_json,
     extract_linked_issue_numbers,
     fallback_walkthrough,
     generate_findings,
@@ -80,6 +82,7 @@ from .pipeline import (
     resolve_llm_runtime,
     verify_and_filter_findings,
 )
+from . import factcheck
 from .external_scanners import EXTERNAL_TOOLS, run_external_scanners
 from .scanner import SCAN_RULES, _file_allowed, scan_diff_file, scan_parsed_diff
 from .specialists import cache_key as specialist_cache_key
@@ -2338,15 +2341,45 @@ async def run_structured_review(
             memories=effective_memories,
             existing_findings=existing_findings,
             stats=verify_stats,
+            require_evidence=True,
         )
         logs.append(
             f"review_only: Pass C kept {len(new_findings)}/{verify_stats.get('input', 0)} finding(s) "
-            f"(out_of_diff={verify_stats.get('dropped_out_of_diff', 0)}, "
+            f"(ungrounded={verify_stats.get('dropped_ungrounded', 0)}, "
+            f"out_of_diff={verify_stats.get('dropped_out_of_diff', 0)}, "
             f"low_conf={verify_stats.get('dropped_low_confidence', 0)}, "
             f"dismissed={verify_stats.get('dropped_dismissed', 0)}, "
             f"dupes={verify_stats.get('dropped_duplicate', 0)}, "
             f"nit_cap={verify_stats.get('dropped_nit_cap', 0)})."
         )
+
+        # 6b. Pass D (adversarial fact-check): an independent call judges each LLM
+        #     finding against the real code at head and drops anything it refutes
+        #     or cannot confirm, so false claims never reach the PR.
+        if any(f.get("source", "llm") == "llm" for f in new_findings):
+            head_files = await factcheck.fetch_head_files(
+                gh, repo, [str(f.get("file") or "") for f in new_findings], head_sha, github_token,
+            )
+
+            async def _fact_check_llm(messages: list[dict[str, Any]]) -> str:
+                async with gate:
+                    return await call_llm(
+                        messages, repo=repo, pr_number=pr_number, json_mode=True,
+                        client=llm_client, llm_call=llm_call, logs=logs,
+                    )
+
+            fc_stats: dict[str, int] = {}
+            before = len(new_findings)
+            new_findings = await factcheck.fact_check_findings(
+                new_findings, parsed_diff, llm=_fact_check_llm, extract_json=extract_json,
+                file_contents=head_files, logs=logs, stats=fc_stats,
+            )
+            logs.append(
+                f"review_only: Pass D fact-check kept {len(new_findings)}/{before} finding(s) "
+                f"(refuted={fc_stats.get('dropped_refuted', 0)}, "
+                f"unverifiable={fc_stats.get('dropped_unverifiable', 0)}, "
+                f"errors={fc_stats.get('fact_check_errors', 0)}, files={len(head_files)})."
+            )
 
         await publication.enter_async_context(
             store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)

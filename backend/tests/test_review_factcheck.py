@@ -1,0 +1,139 @@
+"""Grounding + fact-check guards against false review claims, and informational CI checks.
+
+The review cases mirror false comments seen on a real PR: a "scale is not
+clamped" claim on code that calls ``.min(1.)``, and claims quoting code that
+is not in the diff.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from merge import signals
+from review import factcheck
+from review.diff import parse_unified_diff
+from review.pipeline import extract_json, verify_and_filter_findings
+from workflow import collector
+
+DIFF = """diff --git a/src/live.rs b/src/live.rs
+--- a/src/live.rs
++++ b/src/live.rs
+@@ -94,3 +94,4 @@ fn texture_size(w: f32, h: f32) -> (u32, u32) {
+     let budget = MAX_PIXELS as f32;
+-    let scale = (budget / (w * h)).sqrt();
++    let scale = (budget / (w * h)).sqrt().min(1.);
++    ((w * scale) as u32, (h * scale) as u32)
+ }
+"""
+
+
+def _finding(**kw):
+    base = {
+        "file": "src/live.rs", "start_line": 95, "end_line": 95, "side": "RIGHT",
+        "severity": "major", "category": "bug", "title": "Texture upscales small images",
+        "body": "scale is not clamped so small wallpapers are upscaled", "confidence": 0.9,
+    }
+    base.update(kw)
+    return base
+
+
+def test_evidence_must_appear_in_the_diff():
+    df = parse_unified_diff(DIFF).get_file("src/live.rs")
+    assert factcheck.evidence_supported(df, "let scale = (budget / (w * h)).sqrt().min(1.);")
+    assert factcheck.evidence_supported(df, "[R95] +    let scale = (budget / (w * h)).sqrt().min(1.);")
+    # Invented code, too-short fragments and empty quotes are not grounding.
+    assert not factcheck.evidence_supported(df, "let scale = budget.sqrt();")
+    assert not factcheck.evidence_supported(df, "min(")
+    assert not factcheck.evidence_supported(df, "")
+
+
+def test_pass_c_drops_findings_quoting_code_not_in_diff():
+    parsed = parse_unified_diff(DIFF)
+    stats: dict[str, int] = {}
+    kept = verify_and_filter_findings(
+        [
+            _finding(evidence="let scale = (budget / (w * h)).sqrt();  // no clamp"),
+            _finding(title="Grounded", evidence="let scale = (budget / (w * h)).sqrt().min(1.);"),
+            _finding(title="Tool hit", source="tool", start_line=96, end_line=96, evidence="nonexistent code here"),
+        ],
+        parsed, profile="assertive", require_evidence=True, stats=stats,
+    )
+    assert [f["title"] for f in kept] == ["Grounded", "Tool hit"]
+    assert stats["dropped_ungrounded"] == 1
+
+
+def _run_fc(findings, verdicts, contents=None, raise_exc=False):
+    seen: list[str] = []
+
+    async def llm(messages):
+        seen.append(messages[-1]["content"])
+        if raise_exc:
+            raise RuntimeError("provider down")
+        return json.dumps({"verdicts": verdicts})
+
+    stats: dict[str, int] = {}
+    out = asyncio.run(factcheck.fact_check_findings(
+        findings, parse_unified_diff(DIFF), llm=llm, extract_json=extract_json,
+        file_contents=contents, stats=stats,
+    ))
+    return out, stats, seen
+
+
+def test_fact_check_keeps_only_confirmed_llm_findings():
+    findings = [
+        _finding(title="Unclamped scale"),
+        _finding(title="Real bug"),
+        _finding(title="Depends on GPUI internals"),
+        _finding(title="Scanner", source="tool"),
+    ]
+    out, stats, seen = _run_fc(findings, [
+        {"id": 0, "verdict": "REFUTED", "reason": "line 95 calls .min(1.)"},
+        {"id": 1, "verdict": "CONFIRMED", "reason": "line 96 truncates"},
+        {"id": 2, "verdict": "UNVERIFIABLE", "reason": "library behaviour not shown"},
+    ], contents={"src/live.rs": "fn a() {}\nlet scale = x.min(1.);\n"})
+    assert [f["title"] for f in out] == ["Real bug", "Scanner"]
+    assert out[0]["fact_check"] == "line 96 truncates"
+    assert stats["dropped_refuted"] == 1 and stats["dropped_unverifiable"] == 1
+    # The verifier sees the real head file, not just the finding's description.
+    assert "Full file at PR head" in seen[0] and "x.min(1.)" in seen[0]
+
+
+def test_fact_check_missing_verdict_is_not_confirmation():
+    out, stats, _ = _run_fc([_finding(title="A"), _finding(title="B")],
+                            [{"id": 0, "verdict": "CONFIRMED", "reason": "ok"}])
+    assert [f["title"] for f in out] == ["A"]
+    assert stats["dropped_unverifiable"] == 1
+
+
+def test_fact_check_fails_open_when_verifier_is_down():
+    out, stats, _ = _run_fc([_finding()], [], raise_exc=True)
+    assert len(out) == 1 and stats["fact_check_errors"] == 1
+
+
+def test_qlty_usage_status_is_not_pending_ci():
+    failing, pending = signals._classify_checks(
+        [{"name": "qlty check", "status": "completed", "conclusion": "success"}],
+        [
+            {"context": "qlty usage", "state": "pending"},
+            {"context": "ci/build", "state": "pending"},
+        ],
+    )
+    assert failing == []
+    assert [p["name"] for p in pending] == ["ci/build"]
+    assert signals.is_informational_check("Qlty Usage")
+    assert signals.is_informational_check("qlty/usage")
+    assert not signals.is_informational_check("qlty check")
+
+
+def test_informational_checks_are_configurable(monkeypatch):
+    monkeypatch.setenv("MERGE_INFORMATIONAL_CHECKS", "Vendor quota, other")
+    _, pending = signals._classify_checks(
+        [{"name": "vendor quota", "status": "in_progress"}], [],
+    )
+    assert pending == []
+
+
+def test_collector_resolves_qlty_usage_status():
+    f = collector._normalize_commit_status({"context": "qlty usage", "state": "pending", "id": 7})
+    assert f.resolution_state == "RESOLVED"

@@ -55,6 +55,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         resolve_llm_provider,
     )
 
+from . import factcheck
 from .diff import DiffFile, ParsedDiff
 
 log = logging.getLogger("pr-agent.review.pipeline")
@@ -900,6 +901,11 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
     source_raw = str(raw.get("source") or "llm").strip().lower()
     source = source_raw if source_raw in ("llm", "tool", "memory") else "llm"
 
+    raw_evidence = raw.get("evidence")
+    if isinstance(raw_evidence, list):
+        raw_evidence = "\n".join(str(x) for x in raw_evidence)
+    evidence = str(raw_evidence)[:2000] if isinstance(raw_evidence, str) and raw_evidence.strip() else None
+
     raw_lids = raw.get("learning_ids") or []
     learning_ids: list[str] = []
     if isinstance(raw_lids, (str, int)):
@@ -925,6 +931,7 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
             source=source,  # type: ignore[arg-type]
             state="open",
             learning_ids=learning_ids,
+            evidence=evidence,
         )
     except Exception:
         return None
@@ -1001,6 +1008,7 @@ async def generate_findings(
             '"side": "RIGHT", "severity": "critical|major|minor|nit", '
             '"category": "bug|security|perf|maintainability|style|test|docs", '
             '"title": "Short specific title", "body": "Concrete impact & explanation", '
+            '"evidence": "the exact diff line(s) the claim rests on, copied verbatim without [R..] prefixes", '
             '"suggestion_patch": "exact replacement code for start_line..end_line or null (NO markdown fences)", '
             '"confidence": 0.85, "learning_ids": []}]}\n'
             "Strict accuracy rules:\n"
@@ -1012,7 +1020,14 @@ async def generate_findings(
             "can state the concrete input or state that triggers the bug; use 0.5-0.7 for plausible but unverified concerns.\n"
             "5. Never invent code outside the diff. If correctness depends on code you cannot see, lower the confidence "
             "and say what to verify instead of asserting a defect.\n"
-            "6. If no real issues exist, return `{\"findings\": []}`."
+            "6. `evidence` is REQUIRED: copy, character for character, the line(s) of the diff your claim is about. "
+            "Findings whose evidence is not found verbatim in the diff are discarded, and every finding is "
+            "independently fact-checked against the full file before it is posted.\n"
+            "7. Before claiming something is missing (a clamp, guard, null check, error propagation, cleanup, "
+            "event handling), search the diff for it. If it is present anywhere in the shown code, do not report it. "
+            "Do not claim how a library, OS API or framework behaves unless the diff itself shows it.\n"
+            "8. Do not report intentional behaviour, style preferences, refactors, or requests for more tests as bugs.\n"
+            "9. If no real issues exist, return `{\"findings\": []}`."
         ),
     ]
 
@@ -1237,8 +1252,13 @@ def verify_and_filter_findings(
     existing_findings: Sequence[dict[str, Any]] | None = None,
     existing_fingerprints: set[str] | None = None,
     stats: dict[str, int] | None = None,
+    require_evidence: bool = False,
 ) -> list[dict[str, Any]]:
     """Pass C: Deterministic verifier and noise filter.
+
+    - With ``require_evidence``, an LLM finding whose quoted ``evidence`` does
+      not appear verbatim in that file's diff is dropped as ungrounded
+      (``dropped_ungrounded``).
 
     - Validates `(file, end_line, side)` exists in `ParsedDiff` (adjusting minor non-suggestion
       offsets or dropping out-of-diff hallucinations so GitHub Review API won't HTTP 422).
@@ -1265,6 +1285,7 @@ def verify_and_filter_findings(
         "dropped_duplicate",
         "dropped_nit_cap",
         "dropped_style_nit",
+        "dropped_ungrounded",
         "kept",
     ):
         counters.setdefault(k, 0)
@@ -1375,6 +1396,16 @@ def verify_and_filter_findings(
         if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
             counters["dropped_style_nit"] += 1
             continue
+        # A quote that is not in the diff proves the model described code it
+        # imagined. A missing quote is tolerated here; Pass D fact-checks it.
+        if (
+            require_evidence
+            and coerced.source == "llm"
+            and coerced.evidence
+            and not factcheck.evidence_supported(df, coerced.evidence)
+        ):
+            counters["dropped_ungrounded"] += 1
+            continue
 
         code_span = df.code_span(start_line, end_line, side)
         fp = dm.finding_fingerprint(df.path, code_span, coerced.category, coerced.title)
@@ -1393,6 +1424,7 @@ def verify_and_filter_findings(
             "source": coerced.source,
             "state": "open",
             "learning_ids": list(coerced.learning_ids),
+            "evidence": coerced.evidence,
             "code_span": str(code_span or "")[:8000],
             "fingerprint": fp,
         }
