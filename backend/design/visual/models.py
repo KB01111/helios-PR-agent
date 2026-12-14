@@ -286,6 +286,8 @@ class VisualVerificationPlan(BaseModel):
     new_routes: list[str] = Field(default_factory=list)
     removed_routes: list[str] = Field(default_factory=list)
     scenarios: list[ScenarioSpec] = Field(default_factory=list)
+    omitted_required_scenarios: list[str] = Field(default_factory=list)
+    omitted_optional_scenarios: list[str] = Field(default_factory=list)
     required_coverage: list[CoverageTarget] = Field(default_factory=list)
     optional_coverage: list[CoverageTarget] = Field(default_factory=list)
     viewports: list[ViewportSpec] = Field(default_factory=list)
@@ -340,6 +342,7 @@ class ArtifactReference(BaseModel):
     created_at: str = Field(default_factory=now_iso)
     expires_at: str | None = None
     expired: bool = False
+    cleaned_up: bool = False
 
 
 class BrowserRuntimeError(BaseModel):
@@ -373,6 +376,7 @@ class AccessibilityViolation(BaseModel):
     viewport: str = "desktop"
     theme: str = "light"
     source: Literal["axe-core", "keyboard-check", "dom-fallback"] = "axe-core"
+    blocking: bool = False
     fingerprint: str = ""
 
     @model_validator(mode="after")
@@ -440,10 +444,10 @@ class CheckpointEvidence(BaseModel):
     after_artifact: ArtifactReference | None = None
     diff_artifact: ArtifactReference | None = None
     heatmap_artifact: ArtifactReference | None = None
-    changed_pixels: int = 0
+    changed_pixels: int | None = 0
     total_pixels: int = 0
-    changed_ratio: float = 0.0
-    changed_percent: float = 0.0
+    changed_ratio: float | None = 0.0
+    changed_percent: float | None = 0.0
     diff_threshold: float = 0.1
     before_dimensions: tuple[int, int] | None = None
     after_dimensions: tuple[int, int] | None = None
@@ -550,6 +554,7 @@ class VisualCoverageSummary(BaseModel):
     optional_completed: int = 0
     baseline_cache_hits: int = 0
     missing_reasons: list[str] = Field(default_factory=list)
+    optional_missing_reasons: list[str] = Field(default_factory=list)
     incomplete_file_list: bool = False
     budget_exceeded: bool = False
     provider_unavailable: bool = False
@@ -645,7 +650,7 @@ class VisualVerificationReport(BaseModel):
         return any(
             a.matches(
                 baseline_sha=self.revision.effective_baseline_sha,
-                head_sha=self.revision.effective_candidate_sha,
+                head_sha=self.revision.head_sha,
                 evidence_digest=digest,
                 policy_version=self.policy_version,
             )

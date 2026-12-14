@@ -234,8 +234,11 @@ class GitHubActionsArtifactBackend:
         self._mirror = LocalFsArtifactBackend(mirror_root) if mirror_root else None
 
     def put_bytes(self, storage_key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
-        if self._mirror is not None:
-            self._mirror.put_bytes(storage_key, data, content_type=content_type)
+        if self._mirror is None:
+            raise RuntimeError(
+                "GitHubActionsArtifactBackend cannot store binary artifacts without a configured mirror_root."
+            )
+        self._mirror.put_bytes(storage_key, data, content_type=content_type)
 
     def get_bytes(self, storage_key: str) -> bytes | None:
         return self._mirror.get_bytes(storage_key) if self._mirror else None
@@ -298,6 +301,7 @@ class VisualArtifactStore:
         )
         self.retention_days = max(1, int(retention_days))
         self.tenant_quota_bytes = max(1024 * 1024, int(tenant_quota_bytes))
+        self._last_prune_ts: float = 0.0
 
     def _meta_key(self, artifact_id: str) -> str:
         if not _SAFE_ID_RE.fullmatch(artifact_id):
@@ -319,12 +323,15 @@ class VisualArtifactStore:
         except (TypeError, ValueError):
             return None
 
-    def _write_json(self, key: str, payload: dict[str, Any], ttl_s: int | None = None) -> None:
+    def _write_json(self, key: str, payload: dict[str, Any], ttl_s: int | None = None) -> bool:
         raw = json.dumps(payload, separators=(",", ":"))
         if hasattr(self.kv, "rset"):
-            self.kv.rset(key, raw, ex=ttl_s)
+            res = self.kv.rset(key, raw, ex=ttl_s)
         else:
-            self.kv.set(key, raw)
+            res = self.kv.set(key, raw)
+        if res is False:
+            raise RuntimeError(f"Failed to persist visual artifact metadata for key '{key}'.")
+        return True
 
     def _tenant_used_bytes(self, tenant_id: str) -> int:
         rec = self._read_json(self._quota_key(tenant_id)) or {}
@@ -370,9 +377,11 @@ class VisualArtifactStore:
         ext = "png" if mime_type == "image/png" else ("zip" if mime_type == "application/zip" else "json")
         # Content-addressed storage key scoped by tenant to prevent cross-tenant side-channel leakage.
         storage_key = f"tenants/{safe_tenant}/blobs/{content_hash[:2]}/{content_hash}.{ext}"
-        artifact_id = f"va-{hashlib.sha256(f'{safe_tenant}|{safe_repo}|{pr_number}|{head_sha}|{scenario_id}|{checkpoint_id}|{kind}|{content_hash}'.encode()).hexdigest()[:24]}"
+        artifact_id = f"va-{hashlib.sha256(f'{safe_tenant}|{safe_repo}|{pr_number}|{baseline_sha}|{head_sha}|{scenario_id}|{checkpoint_id}|{kind}|{content_hash}'.encode()).hexdigest()[:24]}"
 
         deduplicated = self.backend.exists(storage_key)
+        wrote_blob = False
+        charged_quota = False
         if not deduplicated:
             used = self._tenant_used_bytes(safe_tenant)
             if used + len(data) > self.tenant_quota_bytes:
@@ -380,7 +389,9 @@ class VisualArtifactStore:
                     f"Tenant '{safe_tenant}' visual artifact quota exceeded ({used + len(data)} > {self.tenant_quota_bytes} bytes)."
                 )
             self.backend.put_bytes(storage_key, data, content_type=mime_type)
+            wrote_blob = True
             self._add_tenant_bytes(safe_tenant, len(data))
+            charged_quota = True
 
         days = max(1, int(retention_days or self.retention_days))
         expires_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
@@ -413,21 +424,59 @@ class VisualArtifactStore:
             private_repo=private_repo,
             expires_at=expires_at,
             expired=False,
+            cleaned_up=False,
         )
         # Keep metadata longer than binary retention so expired UI states remain explicit.
         meta_ttl = (days + 30) * 24 * 3600
-        self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"), ttl_s=meta_ttl)
+        try:
+            self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"), ttl_s=meta_ttl)
+        except Exception:
+            if wrote_blob and not self._has_other_live_references(storage_key, exclude_artifact_id=artifact_id):
+                try:
+                    if self.backend.delete_bytes(storage_key) and charged_quota:
+                        self._add_tenant_bytes(safe_tenant, -len(data))
+                except Exception:
+                    pass
+            raise
+        if isinstance(self.backend, LocalFsArtifactBackend):
+            self.maybe_prune_expired()
         return ref, deduplicated
 
-    def get_metadata(self, artifact_id: str, *, tenant_id: str, repo: str | None = None) -> ArtifactReference | None:
+    def _has_other_live_references(self, storage_key: str, *, exclude_artifact_id: str = "") -> bool:
+        keys = self.kv.rkeys("visart:*") if hasattr(self.kv, "rkeys") else []
+        for k in keys:
+            raw = self._read_json(k)
+            if not raw:
+                continue
+            try:
+                other = ArtifactReference.model_validate(raw)
+            except Exception:
+                continue
+            if other.artifact_id == exclude_artifact_id:
+                continue
+            if other.storage_key == storage_key and not other.cleaned_up and not self._is_expired(other):
+                return True
+        return False
+
+    def get_metadata(
+        self,
+        artifact_id: str,
+        *,
+        tenant_id: str,
+        repo: str | None = None,
+        pr_number: int | None = None,
+    ) -> ArtifactReference | None:
         raw = self._read_json(self._meta_key(artifact_id))
         if not raw:
             return None
         ref = ArtifactReference.model_validate(raw)
-        self._assert_tenant_access(ref, tenant_id=tenant_id, repo=repo)
+        self._assert_tenant_access(ref, tenant_id=tenant_id, repo=repo, pr_number=pr_number)
         if self._is_expired(ref) and not ref.expired:
             ref.expired = True
-            self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+            try:
+                self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+            except Exception:
+                pass
         return ref
 
     def read_artifact(
@@ -436,19 +485,27 @@ class VisualArtifactStore:
         *,
         tenant_id: str,
         repo: str | None = None,
+        pr_number: int | None = None,
     ) -> tuple[ArtifactReference, bytes]:
         """Read artifact metadata and binary payload with strict tenant authorization."""
-        ref = self.get_metadata(artifact_id, tenant_id=tenant_id, repo=repo)
+        ref = self.get_metadata(artifact_id, tenant_id=tenant_id, repo=repo, pr_number=pr_number)
         if ref is None:
             raise FileNotFoundError(f"Artifact {artifact_id!r} not found.")
         if ref.expired or self._is_expired(ref):
-            ref.expired = True
-            self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+            if not ref.expired:
+                ref.expired = True
+                try:
+                    self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+                except Exception:
+                    pass
             raise ArtifactExpiredError("Visual artifact binary has expired; metadata is preserved.")
         data = self.backend.get_bytes(ref.storage_key)
         if data is None:
             ref.expired = True
-            self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+            try:
+                self._write_json(self._meta_key(artifact_id), ref.model_dump(mode="json"))
+            except Exception:
+                pass
             raise ArtifactExpiredError("Visual artifact binary is no longer available in storage.")
         return ref, data
 
@@ -495,34 +552,106 @@ class VisualArtifactStore:
         except Exception:
             return False
 
+    def maybe_prune_expired(self, *, min_interval_s: int = 3600) -> int:
+        """Opportunistically prune expired artifacts when ``min_interval_s`` has elapsed."""
+        now_ts = time.monotonic()
+        if self._last_prune_ts > 0 and (now_ts - self._last_prune_ts) < max(1, min_interval_s):
+            return 0
+        self._last_prune_ts = now_ts
+        try:
+            return self.prune_expired()
+        except Exception:
+            return 0
+
     def prune_expired(self, *, now: datetime | None = None) -> int:
-        """Delete expired binaries while keeping metadata intact with ``expired=True``."""
+        """Delete expired binaries safely once no live reference points to a shared blob.
+
+        Separates expired-read denial (``ref.expired``) from cleanup completion
+        (``ref.cleaned_up``) so failed deletions stay eligible for a later retry
+        and quota is only released once the blob is confirmed absent.
+        """
         cur = now or datetime.now(timezone.utc)
         pruned = 0
         keys = self.kv.rkeys("visart:*") if hasattr(self.kv, "rkeys") else []
+        loaded: list[tuple[str, ArtifactReference]] = []
+        live_refs_by_blob: dict[str, int] = {}
+
         for k in keys:
             raw = self._read_json(k)
             if not raw:
                 continue
-            ref = ArtifactReference.model_validate(raw)
-            if ref.expired:
+            try:
+                ref = ArtifactReference.model_validate(raw)
+            except Exception:
                 continue
-            if self._is_expired(ref, now=cur):
-                deleted = self.backend.delete_bytes(ref.storage_key)
-                if deleted:
-                    self._add_tenant_bytes(ref.tenant_id, -ref.byte_size)
+            loaded.append((k, ref))
+            if not ref.cleaned_up and not ref.expired and not self._is_expired(ref, now=cur):
+                live_refs_by_blob[ref.storage_key] = live_refs_by_blob.get(ref.storage_key, 0) + 1
+
+        reclaimed_blobs: set[str] = set()
+        for k, ref in loaded:
+            if ref.cleaned_up:
+                continue
+            if not (ref.expired or self._is_expired(ref, now=cur)):
+                continue
+
+            if live_refs_by_blob.get(ref.storage_key, 0) > 0:
+                # Shared blob is still referenced by at least one live artifact; mark this ref expired & cleaned_up
+                # without deleting the blob or prematurely releasing quota.
                 ref.expired = True
+                ref.cleaned_up = True
                 self._write_json(k, ref.model_dump(mode="json"))
-                pruned += 1
+                continue
+
+            blob_absent = False
+            if ref.storage_key in reclaimed_blobs:
+                blob_absent = True
+            else:
+                try:
+                    existed = self.backend.exists(ref.storage_key)
+                    if not existed:
+                        blob_absent = True
+                    else:
+                        deleted = self.backend.delete_bytes(ref.storage_key)
+                        if deleted or not self.backend.exists(ref.storage_key):
+                            blob_absent = True
+                            reclaimed_blobs.add(ref.storage_key)
+                            self._add_tenant_bytes(ref.tenant_id, -ref.byte_size)
+                except Exception:
+                    blob_absent = False
+
+            if not blob_absent:
+                # Deletion failed; keep cleaned_up=False so a future prune retries.
+                if not ref.expired:
+                    ref.expired = True
+                    try:
+                        self._write_json(k, ref.model_dump(mode="json"))
+                    except Exception:
+                        pass
+                continue
+
+            ref.expired = True
+            ref.cleaned_up = True
+            self._write_json(k, ref.model_dump(mode="json"))
+            pruned += 1
         return pruned
 
-    def _assert_tenant_access(self, ref: ArtifactReference, *, tenant_id: str, repo: str | None = None) -> None:
+    def _assert_tenant_access(
+        self,
+        ref: ArtifactReference,
+        *,
+        tenant_id: str,
+        repo: str | None = None,
+        pr_number: int | None = None,
+    ) -> None:
         caller = (tenant_id or "default").strip().lower()
         owner = (ref.tenant_id or "default").strip().lower()
         if caller != owner:
             raise ArtifactAccessDenied("Cross-tenant access to visual artifact is forbidden.")
         if repo and ref.repo and ref.repo.lower() != repo.lower():
             raise ArtifactAccessDenied("Artifact does not belong to the requested repository.")
+        if pr_number is not None and ref.pr_number and int(ref.pr_number) != int(pr_number):
+            raise ArtifactAccessDenied("Artifact does not belong to the requested pull request.")
 
     def _is_expired(self, ref: ArtifactReference, *, now: datetime | None = None) -> bool:
         if not ref.expires_at:

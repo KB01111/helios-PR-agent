@@ -46,8 +46,11 @@ import {
 import { createStaleResponseGuard } from "@/lib/pr-intelligence-model";
 import {
   COMPARE_MODES,
+  FILTER_ALL,
   classificationTone,
   filterVisualCheckpoints,
+  formatPixelDelta,
+  formatPixelPercent,
   humanizeLabel,
   visualStatusTone,
   type CompareMode,
@@ -350,7 +353,7 @@ function CheckpointComparator({
       {mode === "diff" && (
         <div className="grid gap-3 md:grid-cols-2">
           <ArtifactFrame
-            label={`Pixel diff (${checkpoint.changed_percent.toFixed(2)}% · ${checkpoint.changed_pixels.toLocaleString()} px)`}
+            label={`Pixel diff (${formatPixelDelta(checkpoint)})`}
             artifact={checkpoint.diff_artifact}
             api={api}
             onInspect={openInspect}
@@ -368,7 +371,7 @@ function CheckpointComparator({
       {mode === "heatmap" && (
         <div className="grid gap-3 md:grid-cols-2">
           <ArtifactFrame
-            label="Perceptual diff heatmap"
+            label={checkpoint.heatmap_artifact ? "Perceptual diff heatmap" : "Pixel diff (heatmap unavailable)"}
             artifact={checkpoint.heatmap_artifact ?? checkpoint.diff_artifact}
             api={api}
             onInspect={openInspect}
@@ -443,11 +446,42 @@ function CheckpointComparator({
                   Reset
                 </Button>
               </div>
-              <span className="text-[11px] text-muted-foreground">Drag image to pan</span>
+              <span className="text-[11px] text-muted-foreground">
+                Drag image or use arrow keys to pan · +/- to zoom · 0 to reset
+              </span>
             </div>
             <div
-              className="relative h-[68vh] cursor-grab overflow-hidden rounded-lg border border-border bg-background active:cursor-grabbing"
+              tabIndex={0}
+              role="region"
+              aria-label="Zoomable screenshot canvas. Use arrow keys to pan, plus and minus to zoom, 0 to reset."
+              className="relative h-[68vh] cursor-grab overflow-hidden rounded-lg border border-border bg-background focus:outline-none focus:ring-2 focus:ring-primary active:cursor-grabbing"
               data-testid="visual-fullscreen-canvas"
+              onKeyDown={(e) => {
+                const step = e.shiftKey ? 100 : 40;
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setPan((p) => ({ ...p, x: p.x + step }));
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setPan((p) => ({ ...p, x: p.x - step }));
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setPan((p) => ({ ...p, y: p.y + step }));
+                } else if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setPan((p) => ({ ...p, y: p.y - step }));
+                } else if (e.key === "+" || e.key === "=") {
+                  e.preventDefault();
+                  setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
+                } else if (e.key === "-") {
+                  e.preventDefault();
+                  setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
+                } else if (e.key === "0") {
+                  e.preventDefault();
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                }
+              }}
               onPointerDown={(e) => {
                 dragStartRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
               }}
@@ -506,10 +540,10 @@ export function VisualChangesPanel({
 
   // Interactive filters & viewer controls
   const [compareMode, setCompareMode] = useState<CompareMode>("side-by-side");
-  const [routeFilter, setRouteFilter] = useState<string>("all");
-  const [viewportFilter, setViewportFilter] = useState<string>("all");
-  const [themeFilter, setThemeFilter] = useState<string>("all");
-  const [scenarioFilter, setScenarioFilter] = useState<string>("all");
+  const [routeFilter, setRouteFilter] = useState<string>(FILTER_ALL);
+  const [viewportFilter, setViewportFilter] = useState<string>(FILTER_ALL);
+  const [themeFilter, setThemeFilter] = useState<string>(FILTER_ALL);
+  const [scenarioFilter, setScenarioFilter] = useState<string>(FILTER_ALL);
   const [changedOnly, setChangedOnly] = useState<boolean>(false);
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<string>("");
 
@@ -518,6 +552,7 @@ export function VisualChangesPanel({
   const [actionMsg, setActionMsg] = useState<{ tone: "info" | "danger"; text: string } | null>(null);
   const [approveOpen, setApproveOpen] = useState(false);
   const [approveReason, setApproveReason] = useState("");
+  const [approveError, setApproveError] = useState<string | null>(null);
 
   const prKey = `${repo}#${prNumber}`;
 
@@ -558,10 +593,12 @@ export function VisualChangesPanel({
     setData(null);
     setSelectedHead("");
     setSelectedCheckpointId("");
-    setRouteFilter("all");
-    setViewportFilter("all");
-    setThemeFilter("all");
-    setScenarioFilter("all");
+    setRouteFilter(FILTER_ALL);
+    setViewportFilter(FILTER_ALL);
+    setThemeFilter(FILTER_ALL);
+    setScenarioFilter(FILTER_ALL);
+    setApproveOpen(false);
+    setApproveError(null);
     void loadVisual();
     return () => {
       guardRef.current?.invalidate();
@@ -571,13 +608,14 @@ export function VisualChangesPanel({
   const report: VisualVerificationReport | null = data?.report ?? null;
   const history: VisualHistoryEntry[] = data?.history ?? [];
 
-  const isStaleHead = Boolean(
-    report &&
-      liveHeadSha &&
-      report.revision.head_sha &&
-      report.revision.head_sha.toLowerCase() !== liveHeadSha.toLowerCase() &&
-      !selectedHead,
+  const matchesLiveHead = Boolean(
+    !liveHeadSha ||
+      !report ||
+      !report.revision.head_sha ||
+      report.revision.head_sha.toLowerCase() === liveHeadSha.toLowerCase(),
   );
+
+  const isStaleHead = Boolean(report && liveHeadSha && !matchesLiveHead && !selectedHead);
 
   const routes = useMemo(
     () => Array.from(new Set((report?.checkpoints ?? []).map((c) => c.route))).sort(),
@@ -618,6 +656,7 @@ export function VisualChangesPanel({
     setActionMsg(null);
     try {
       const res = await api.triggerVisualVerify(repo, prNumber);
+      setSelectedHead("");
       setActionMsg({ tone: "info", text: `Visual verification updated (${res.report.status}).` });
       await loadVisual();
     } catch (err) {
@@ -628,22 +667,32 @@ export function VisualChangesPanel({
   };
 
   const submitApproval = async () => {
-    if (!report) return;
+    if (!report || !matchesLiveHead) return;
+    if (approveReason.length > 500) {
+      setApproveError("Approval reason must be 500 characters or fewer.");
+      return;
+    }
+    const effectiveBaseline =
+      report.revision.comparison_strategy === "merge_base" && report.revision.merge_base_sha
+        ? report.revision.merge_base_sha
+        : report.revision.base_sha;
     setBusyAction("approve");
+    setApproveError(null);
     setActionMsg(null);
     try {
       await api.approveVisual(repo, prNumber, {
         head_sha: report.revision.head_sha,
-        baseline_sha: report.revision.base_sha,
+        baseline_sha: effectiveBaseline,
         evidence_digest: report.evidence_digest,
         reason: approveReason.trim(),
       });
       setApproveOpen(false);
       setApproveReason("");
+      setApproveError(null);
       setActionMsg({ tone: "info", text: "Visual changes approved for this commit and evidence digest." });
       await loadVisual(selectedHead || undefined);
     } catch (err) {
-      setActionMsg({ tone: "danger", text: err instanceof Error ? err.message : "Approval failed." });
+      setApproveError(err instanceof Error ? err.message : "Approval failed. Reload evidence and retry.");
     } finally {
       setBusyAction(null);
     }
@@ -705,8 +754,15 @@ export function VisualChangesPanel({
           <Button size="xs" variant="outline" busy={busyAction === "verify"} onClick={() => void triggerVerify()}>
             <ArrowsClockwise /> Re-verify UI
           </Button>
-          {report && report.status === "APPROVAL_REQUIRED" && (
-            <Button size="xs" variant="primary" onClick={() => setApproveOpen(true)}>
+          {report && report.status === "APPROVAL_REQUIRED" && matchesLiveHead && (
+            <Button
+              size="xs"
+              variant="primary"
+              onClick={() => {
+                setApproveError(null);
+                setApproveOpen(true);
+              }}
+            >
               <ShieldCheck /> Approve visual changes
             </Button>
           )}
@@ -786,7 +842,9 @@ export function VisualChangesPanel({
           {/* Stale / Incomplete / Non-applicable Banners */}
           {report.status === "NOT_APPLICABLE" && (
             <div className="rounded-lg border border-border bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-muted-foreground" data-testid="visual-not-applicable">
-              Confidently classified as a non-UI pull request — browser execution was skipped to save time and compute.
+              {report.policy_mode === "off"
+                ? "Visual verification is disabled for this repository (policy mode: off)."
+                : "Confidently classified as a non-UI pull request — browser execution was skipped to save time and compute."}
             </div>
           )}
 
@@ -849,25 +907,25 @@ export function VisualChangesPanel({
 
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <Select aria-label="Filter by route" value={routeFilter} onChange={(e) => setRouteFilter(e.target.value)} className="h-8 text-xs">
-                  <option value="all">All routes ({routes.length})</option>
+                  <option value={FILTER_ALL}>All routes ({routes.length})</option>
                   {routes.map((r) => (
                     <option key={r} value={r}>{r}</option>
                   ))}
                 </Select>
                 <Select aria-label="Filter by viewport" value={viewportFilter} onChange={(e) => setViewportFilter(e.target.value)} className="h-8 text-xs">
-                  <option value="all">All viewports ({viewports.length})</option>
+                  <option value={FILTER_ALL}>All viewports ({viewports.length})</option>
                   {viewports.map((v) => (
                     <option key={v} value={v}>{v}</option>
                   ))}
                 </Select>
                 <Select aria-label="Filter by theme" value={themeFilter} onChange={(e) => setThemeFilter(e.target.value)} className="h-8 text-xs">
-                  <option value="all">All themes ({themes.length})</option>
+                  <option value={FILTER_ALL}>All themes ({themes.length})</option>
                   {themes.map((t) => (
                     <option key={t} value={t}>{t}</option>
                   ))}
                 </Select>
                 <Select aria-label="Filter by scenario" value={scenarioFilter} onChange={(e) => setScenarioFilter(e.target.value)} className="h-8 text-xs">
-                  <option value="all">All scenarios ({scenarios.length})</option>
+                  <option value={FILTER_ALL}>All scenarios ({scenarios.length})</option>
                   {scenarios.map((s) => (
                     <option key={s} value={s}>{s}</option>
                   ))}
@@ -902,7 +960,7 @@ export function VisualChangesPanel({
                           {humanizeLabel(cp.classification)}
                         </Badge>
                         <span className="font-mono text-[10px]">
-                          {cp.viewport} · {cp.theme} · {cp.changed_percent.toFixed(2)}%
+                          {cp.viewport} · {cp.theme} · {formatPixelPercent(cp.changed_percent)}
                         </span>
                       </div>
                     </button>
@@ -916,7 +974,9 @@ export function VisualChangesPanel({
                     {humanizeLabel(activeCheckpoint.classification)}
                   </Badge>
                   <span className="font-mono">
-                    {activeCheckpoint.changed_percent.toFixed(2)}% ({activeCheckpoint.changed_pixels.toLocaleString()} / {activeCheckpoint.total_pixels.toLocaleString()} px)
+                    {activeCheckpoint.changed_percent != null && activeCheckpoint.changed_pixels != null
+                      ? `${activeCheckpoint.changed_percent.toFixed(2)}% (${activeCheckpoint.changed_pixels.toLocaleString()} / ${activeCheckpoint.total_pixels.toLocaleString()} px)`
+                      : "Pixel delta unavailable (incomparable dimensions)"}
                   </span>
                   <span className="text-muted-foreground">
                     {activeCheckpoint.viewport} ({activeCheckpoint.width}×{activeCheckpoint.height}) · {activeCheckpoint.theme} · {activeCheckpoint.browser}
@@ -941,10 +1001,10 @@ export function VisualChangesPanel({
                 size="xs"
                 variant="outline"
                 onClick={() => {
-                  setRouteFilter("all");
-                  setViewportFilter("all");
-                  setThemeFilter("all");
-                  setScenarioFilter("all");
+                  setRouteFilter(FILTER_ALL);
+                  setViewportFilter(FILTER_ALL);
+                  setThemeFilter(FILTER_ALL);
+                  setScenarioFilter(FILTER_ALL);
                   setChangedOnly(false);
                 }}
               >
@@ -989,8 +1049,20 @@ export function VisualChangesPanel({
               </h3>
               <div className="mt-2 grid gap-2 text-xs">
                 <div className="flex flex-wrap gap-1.5">
-                  <Badge tone={report.accessibility.blocking_new_violations > 0 ? "danger" : "success"}>
-                    {report.accessibility.new_violations.length} new a11y
+                  <Badge
+                    tone={
+                      report.accessibility.blocking_new_violations > 0
+                        ? "danger"
+                        : report.accessibility.scan_complete
+                          ? "success"
+                          : "warning"
+                    }
+                  >
+                    {report.accessibility.scan_complete
+                      ? `${report.accessibility.new_violations.length} new a11y`
+                      : report.accessibility.blocking_new_violations > 0
+                        ? `${report.accessibility.blocking_new_violations} blocking a11y (scan incomplete)`
+                        : "A11y scan incomplete"}
                   </Badge>
                   <Badge tone="neutral">{report.accessibility.preexisting_violations.length} pre-existing</Badge>
                   <Badge tone={report.browser_errors.some((e) => !e.intentional) ? "danger" : "neutral"}>
@@ -1053,7 +1125,14 @@ export function VisualChangesPanel({
       )}
 
       {/* Human Visual Approval Dialog */}
-      <Dialog open={approveOpen} onClose={() => setApproveOpen(false)} title="Approve intentional visual changes">
+      <Dialog
+        open={approveOpen}
+        onClose={() => {
+          setApproveOpen(false);
+          setApproveError(null);
+        }}
+        title="Approve intentional visual changes"
+      >
         {report && (
           <div className="grid gap-3 text-xs">
             <p className="text-muted-foreground">
@@ -1061,17 +1140,46 @@ export function VisualChangesPanel({
               head <CodeChip>{report.revision.head_sha.slice(0, 10)}</CodeChip>, and evidence digest{" "}
               <CodeChip>{report.evidence_digest.slice(0, 12)}</CodeChip>. Any new commit invalidates this approval automatically.
             </p>
-            <Input
-              aria-label="Approval reason"
-              placeholder="e.g., Intentional typography & header redesign reviewed across desktop and mobile"
-              value={approveReason}
-              onChange={(e) => setApproveReason(e.target.value)}
-            />
+            <div className="grid gap-1">
+              <Input
+                aria-label="Approval reason"
+                maxLength={500}
+                placeholder="e.g., Intentional typography & header redesign reviewed across desktop and mobile"
+                value={approveReason}
+                onChange={(e) => {
+                  setApproveReason(e.target.value);
+                  if (approveError) setApproveError(null);
+                }}
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                {approveError ? (
+                  <span role="alert" className="text-destructive">
+                    {approveError}
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">Optional context recorded in the audit log.</span>
+                )}
+                <span className="font-mono text-muted-foreground tabular-nums">{approveReason.length}/500</span>
+              </div>
+            </div>
             <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" onClick={() => setApproveOpen(false)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setApproveOpen(false);
+                  setApproveError(null);
+                }}
+              >
                 Cancel
               </Button>
-              <Button size="sm" variant="primary" busy={busyAction === "approve"} onClick={() => void submitApproval()}>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!matchesLiveHead || approveReason.length > 500}
+                busy={busyAction === "approve"}
+                onClick={() => void submitApproval()}
+              >
                 <ShieldCheck /> Confirm approval
               </Button>
             </div>

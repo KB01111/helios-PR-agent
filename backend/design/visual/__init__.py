@@ -45,6 +45,7 @@ from .models import (
 )
 from .pipeline import (
     VISUAL_TASK_TYPES,
+    VisualApprovalConflictError,
     build_visual_task_graph,
     invalidate_superseded_visual_reports,
     list_visual_history,
@@ -121,6 +122,7 @@ __all__ = [
     "ViewportSpec",
     "VisualAnalysisResult",
     "VisualApproval",
+    "VisualApprovalConflictError",
     "VisualArtifactStore",
     "VisualCoverageSummary",
     "VisualDiffClassification",

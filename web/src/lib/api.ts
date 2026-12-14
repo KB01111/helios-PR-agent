@@ -1361,10 +1361,10 @@ export interface VisualCheckpointEvidence {
   after_artifact?: VisualArtifactRef | null;
   diff_artifact?: VisualArtifactRef | null;
   heatmap_artifact?: VisualArtifactRef | null;
-  changed_pixels: number;
+  changed_pixels: number | null;
   total_pixels: number;
-  changed_ratio: number;
-  changed_percent: number;
+  changed_ratio: number | null;
+  changed_percent: number | null;
   diff_threshold: number;
   before_dimensions?: [number, number] | null;
   after_dimensions?: [number, number] | null;

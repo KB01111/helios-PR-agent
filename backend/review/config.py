@@ -387,9 +387,13 @@ class VisualVerificationConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_visual_config(self) -> "VisualVerificationConfig":
-        if not self.enabled and "mode" not in self.model_fields_set:
+        if not self.enabled:
+            if "enabled" in self.model_fields_set and "mode" in self.model_fields_set and self.mode != "off":
+                raise ValueError(
+                    "Conflicting visual_verification settings: enabled=false cannot be combined with mode != 'off'."
+                )
             self.mode = "off"
-        if self.mode == "off":
+        elif self.mode == "off":
             self.enabled = False
         cleaned_dirs: list[str] = []
         for d in self.project_dirs:

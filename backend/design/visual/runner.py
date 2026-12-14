@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -26,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Awaitable, Callable
+
+import httpx
 
 try:
     from design.capture import CaptureUnavailable, fetch_archive, preview_origin
@@ -92,6 +95,8 @@ class RevisionTargetResult:
     accessibility_violations: list[AccessibilityViolation] = field(default_factory=list)
     accessibility_complete: bool = False
     accessibility_engine: str = "axe-core"
+    accessibility_scans: dict[str, list[AccessibilityViolation]] = field(default_factory=dict)
+    accessibility_scans_complete: dict[str, bool] = field(default_factory=dict)
     cache_hit: bool = False
 
 
@@ -108,13 +113,26 @@ class RevisionRunOutput:
     cache_hits: int = 0
 
 
+def _viewport_cache_token(viewport: Any) -> str:
+    """Canonical cache token encoding full viewport dimensions, scale, and emulation flags."""
+    if isinstance(viewport, str):
+        return viewport.strip().lower()
+    name = str(getattr(viewport, "name", "desktop")).strip().lower()
+    w = int(getattr(viewport, "width", 1440))
+    h = int(getattr(viewport, "height", 900))
+    dpr = float(getattr(viewport, "device_scale_factor", 1.0))
+    is_mobile = int(bool(getattr(viewport, "is_mobile", False)))
+    has_touch = int(bool(getattr(viewport, "has_touch", False)))
+    return f"{name}:{w}x{h}@{dpr:g}:m={is_mobile}:t={has_touch}"
+
+
 def baseline_cache_key(
     *,
     repo: str,
     baseline_sha: str,
     app_dir: str,
     scenario_digest: str,
-    viewport: str,
+    viewport: Any,
     theme: str,
     browser: str,
     fixture_version: str = FIXTURE_VERSION,
@@ -126,7 +144,7 @@ def baseline_cache_key(
         baseline_sha.strip().lower(),
         (app_dir or ".").strip(),
         scenario_digest.strip(),
-        viewport.strip().lower(),
+        _viewport_cache_token(viewport),
         theme.strip().lower(),
         browser.strip().lower(),
         fixture_version.strip(),
@@ -149,54 +167,72 @@ class BaselineCache:
             return None
         try:
             data = json.loads(raw)
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(data, dict):
-            return None
-        checkpoints: list[RevisionCheckpointCapture] = []
-        for cp in data.get("checkpoints") or []:
-            png_b64 = cp.get("png_b64")
-            png_bytes = base64.b64decode(png_b64) if isinstance(png_b64, str) and png_b64 else None
-            checkpoints.append(
-                RevisionCheckpointCapture(
-                    target_id=str(cp.get("target_id") or data.get("target_id") or ""),
-                    scenario_id=str(cp.get("scenario_id") or data.get("scenario_id") or ""),
-                    checkpoint_id=str(cp.get("checkpoint_id") or "default"),
-                    route=str(cp.get("route") or data.get("route") or "/"),
-                    viewport=str(cp.get("viewport") or data.get("viewport") or "desktop"),
-                    width=int(cp.get("width") or data.get("width") or 1440),
-                    height=int(cp.get("height") or data.get("height") or 900),
-                    theme=str(cp.get("theme") or data.get("theme") or "light"),
-                    browser=str(cp.get("browser") or data.get("browser") or "chromium"),
-                    png_bytes=png_bytes,
-                    masks=[MaskRegion.model_validate(m) for m in (cp.get("masks") or [])],
-                    route_missing=bool(cp.get("route_missing")),
-                    error=str(cp.get("error") or ""),
+            if not isinstance(data, dict):
+                return None
+            raw_cps = data.get("checkpoints")
+            if raw_cps is not None and not isinstance(raw_cps, list):
+                return None
+            checkpoints: list[RevisionCheckpointCapture] = []
+            for cp in raw_cps or []:
+                if not isinstance(cp, dict):
+                    return None
+                png_b64 = cp.get("png_b64")
+                png_bytes = base64.b64decode(png_b64, validate=True) if isinstance(png_b64, str) and png_b64 else None
+                checkpoints.append(
+                    RevisionCheckpointCapture(
+                        target_id=str(cp.get("target_id") or data.get("target_id") or ""),
+                        scenario_id=str(cp.get("scenario_id") or data.get("scenario_id") or ""),
+                        checkpoint_id=str(cp.get("checkpoint_id") or "default"),
+                        route=str(cp.get("route") or data.get("route") or "/"),
+                        viewport=str(cp.get("viewport") or data.get("viewport") or "desktop"),
+                        width=int(cp.get("width") or data.get("width") or 1440),
+                        height=int(cp.get("height") or data.get("height") or 900),
+                        theme=str(cp.get("theme") or data.get("theme") or "light"),
+                        browser=str(cp.get("browser") or data.get("browser") or "chromium"),
+                        png_bytes=png_bytes,
+                        masks=[MaskRegion.model_validate(m) for m in (cp.get("masks") or [])],
+                        route_missing=bool(cp.get("route_missing")),
+                        error=str(cp.get("error") or ""),
+                    )
                 )
+            raw_scans = data.get("accessibility_scans") or {}
+            if not isinstance(raw_scans, dict):
+                return None
+            scans_parsed: dict[str, list[AccessibilityViolation]] = {
+                str(k): [AccessibilityViolation.model_validate(v) for v in (vs or [])]
+                for k, vs in raw_scans.items()
+            }
+            raw_scans_complete = data.get("accessibility_scans_complete") or {}
+            if not isinstance(raw_scans_complete, dict):
+                return None
+            scans_complete_parsed = {str(k): bool(v) for k, v in raw_scans_complete.items()}
+            return RevisionTargetResult(
+                target_id=str(data.get("target_id") or ""),
+                scenario_id=str(data.get("scenario_id") or ""),
+                route=str(data.get("route") or "/"),
+                viewport=str(data.get("viewport") or "desktop"),
+                width=int(data.get("width") or 1440),
+                height=int(data.get("height") or 900),
+                theme=str(data.get("theme") or "light"),
+                browser=str(data.get("browser") or "chromium"),
+                outcome=TestOutcomeClass(str(data.get("outcome") or "PASSED")),
+                attempts=int(data.get("attempts") or 1),
+                duration_ms=int(data.get("duration_ms") or 0),
+                failure_reason=str(data.get("failure_reason") or ""),
+                checkpoints=checkpoints,
+                assertions=[TestAssertionResult.model_validate(a) for a in (data.get("assertions") or [])],
+                browser_errors=[BrowserRuntimeError.model_validate(e) for e in (data.get("browser_errors") or [])],
+                accessibility_violations=[
+                    AccessibilityViolation.model_validate(v) for v in (data.get("accessibility_violations") or [])
+                ],
+                accessibility_complete=bool(data.get("accessibility_complete")),
+                accessibility_engine=str(data.get("accessibility_engine") or "axe-core"),
+                accessibility_scans=scans_parsed,
+                accessibility_scans_complete=scans_complete_parsed,
+                cache_hit=True,
             )
-        return RevisionTargetResult(
-            target_id=str(data.get("target_id") or ""),
-            scenario_id=str(data.get("scenario_id") or ""),
-            route=str(data.get("route") or "/"),
-            viewport=str(data.get("viewport") or "desktop"),
-            width=int(data.get("width") or 1440),
-            height=int(data.get("height") or 900),
-            theme=str(data.get("theme") or "light"),
-            browser=str(data.get("browser") or "chromium"),
-            outcome=TestOutcomeClass(str(data.get("outcome") or "PASSED")),
-            attempts=int(data.get("attempts") or 1),
-            duration_ms=int(data.get("duration_ms") or 0),
-            failure_reason=str(data.get("failure_reason") or ""),
-            checkpoints=checkpoints,
-            assertions=[TestAssertionResult.model_validate(a) for a in (data.get("assertions") or [])],
-            browser_errors=[BrowserRuntimeError.model_validate(e) for e in (data.get("browser_errors") or [])],
-            accessibility_violations=[
-                AccessibilityViolation.model_validate(v) for v in (data.get("accessibility_violations") or [])
-            ],
-            accessibility_complete=bool(data.get("accessibility_complete")),
-            accessibility_engine=str(data.get("accessibility_engine") or "axe-core"),
-            cache_hit=True,
-        )
+        except (TypeError, ValueError, KeyError, AttributeError, binascii.Error, Exception):
+            return None
 
     def put(self, key: str, result: RevisionTargetResult, *, ttl_s: int = 7 * 24 * 3600) -> None:
         # Never cache infra failures, timeouts, or non-executed targets as valid baselines.
@@ -243,6 +279,11 @@ class BaselineCache:
             "accessibility_violations": [v.model_dump(mode="json") for v in result.accessibility_violations],
             "accessibility_complete": result.accessibility_complete,
             "accessibility_engine": result.accessibility_engine,
+            "accessibility_scans": {
+                k: [v.model_dump(mode="json") for v in vs]
+                for k, vs in result.accessibility_scans.items()
+            },
+            "accessibility_scans_complete": dict(result.accessibility_scans_complete),
         }
         raw = json.dumps(payload, separators=(",", ":"))
         if self._kv is not None and hasattr(self._kv, "rset"):
@@ -364,6 +405,24 @@ def parse_engine_results(
             theme=theme,
             source="dom-fallback" if a11y_engine == "dom-fallback" else "axe-core",
         )
+        a11y_scans: dict[str, list[AccessibilityViolation]] = {}
+        a11y_scans_complete: dict[str, bool] = {}
+        raw_scans = entry.get("accessibility_scans")
+        if isinstance(raw_scans, list):
+            for s_idx, scan_item in enumerate(raw_scans):
+                if not isinstance(scan_item, dict):
+                    continue
+                s_cp = str(scan_item.get("checkpoint_id") or f"a11y-{s_idx}")
+                s_eng = str(scan_item.get("engine") or a11y_engine)
+                s_viols = parse_axe_violations(
+                    scan_item,
+                    route=route,
+                    viewport=viewport,
+                    theme=theme,
+                    source="dom-fallback" if s_eng == "dom-fallback" else "axe-core",
+                )
+                a11y_scans[s_cp] = s_viols
+                a11y_scans_complete[s_cp] = bool(scan_item.get("scan_complete"))
         assertions = []
         for a in entry.get("assertions") or []:
             if isinstance(a, dict):
@@ -397,6 +456,8 @@ def parse_engine_results(
             accessibility_violations=a11y_violations,
             accessibility_complete=bool(a11y_raw.get("scan_complete")),
             accessibility_engine=a11y_engine,
+            accessibility_scans=a11y_scans,
+            accessibility_scans_complete=a11y_scans_complete,
         )
     return out
 
@@ -426,11 +487,23 @@ class DualRevisionRunner:
         executor: RevisionExecutor | None = None,
         max_retries: int = 1,
         fixture_version: str = FIXTURE_VERSION,
+        github_headers: dict[str, str] | None = None,
+        preview_url: str = "",
+        install_command: str = "",
+        build_command: str = "",
+        preview_command: str = "",
+        extra_masks: list[MaskRegion] | None = None,
     ) -> None:
         self.baseline_cache = baseline_cache or BaselineCache()
         self.executor = executor
         self.max_retries = max(0, min(3, int(max_retries)))
         self.fixture_version = fixture_version
+        self.github_headers = dict(github_headers) if github_headers else None
+        self.preview_url = preview_url
+        self.install_command = install_command
+        self.build_command = build_command
+        self.preview_command = preview_command
+        self.extra_masks = list(extra_masks or [])
 
     async def execute(
         self,
@@ -462,6 +535,26 @@ class DualRevisionRunner:
                 RevisionRunOutput(role="candidate", sha=candidate_sha, provider=provider, build_succeeded=False, infra_error=err),
             )
 
+        # Scope added & removed routes per (app_id, route) so monorepo apps never cross-suppress each other.
+        new_routes_by_app: set[tuple[str, str]] = {
+            (app.app_id, r) for app in plan.affected_apps for r in app.new_routes
+        }
+        removed_routes_by_app: set[tuple[str, str]] = {
+            (app.app_id, r) for app in plan.affected_apps for r in app.removed_routes
+        }
+        has_app_scoped_new = bool(new_routes_by_app)
+        has_app_scoped_removed = bool(removed_routes_by_app)
+
+        def _is_new_target(t: CoverageTarget) -> bool:
+            if has_app_scoped_new:
+                return (t.app_id, t.route) in new_routes_by_app
+            return t.route in plan.new_routes
+
+        def _is_removed_target(t: CoverageTarget) -> bool:
+            if has_app_scoped_removed:
+                return (t.app_id, t.route) in removed_routes_by_app
+            return t.route in plan.removed_routes
+
         # 1. Check immutable baseline cache per target
         cached_baseline_targets: dict[str, RevisionTargetResult] = {}
         uncached_baseline_targets: list[CoverageTarget] = []
@@ -469,7 +562,7 @@ class DualRevisionRunner:
 
         for target in all_targets:
             # Newly introduced routes have no baseline counterpart — never waste sandbox time or fabricate before.png.
-            if target.route in plan.new_routes:
+            if _is_new_target(target):
                 cached_baseline_targets[target.target_id] = RevisionTargetResult(
                     target_id=target.target_id,
                     scenario_id=target.scenario_id,
@@ -506,7 +599,7 @@ class DualRevisionRunner:
                 baseline_sha=baseline_sha,
                 app_dir=app.project_dir if app else ".",
                 scenario_digest=sc.digest() if sc else target.scenario_id,
-                viewport=target.viewport.name,
+                viewport=target.viewport,
                 theme=target.theme,
                 browser=target.browser,
                 fixture_version=self.fixture_version,
@@ -519,10 +612,10 @@ class DualRevisionRunner:
             else:
                 uncached_baseline_targets.append(target)
 
-        candidate_targets = [t for t in all_targets if t.route not in plan.removed_routes]
+        candidate_targets = [t for t in all_targets if not _is_removed_target(t)]
         removed_candidate_targets: dict[str, RevisionTargetResult] = {}
         for target in all_targets:
-            if target.route in plan.removed_routes:
+            if _is_removed_target(target):
                 removed_candidate_targets[target.target_id] = RevisionTargetResult(
                     target_id=target.target_id,
                     scenario_id=target.scenario_id,
@@ -551,15 +644,25 @@ class DualRevisionRunner:
                     ],
                 )
 
+        async def _invoke_executor(role: str, sha: str, targets_to_run: list[CoverageTarget]) -> RevisionRunOutput:
+            if self.executor is not None:
+                return await self.executor(role, sha, targets_to_run, scenarios_by_id, plan)
+            return await self._dispatch_selected_provider(
+                role=role,
+                sha=sha,
+                provider=provider,
+                targets=targets_to_run,
+                scenarios_by_id=scenarios_by_id,
+                apps_by_id=apps_by_id,
+                revision=revision,
+            )
+
         async def _run_role(role: str, sha: str, targets_to_run: list[CoverageTarget]) -> RevisionRunOutput:
             if not targets_to_run:
                 return RevisionRunOutput(role=role, sha=sha, provider=provider, build_succeeded=True)
             started = time.monotonic()
             try:
-                if self.executor is not None:
-                    res = await self.executor(role, sha, targets_to_run, scenarios_by_id, plan)
-                else:
-                    res = await self._default_unavailable_executor(role, sha, provider)
+                res = await _invoke_executor(role, sha, targets_to_run)
                 res.duration_s = round(time.monotonic() - started, 3)
             except TimeoutError:
                 return RevisionRunOutput(
@@ -581,7 +684,7 @@ class DualRevisionRunner:
                 )
 
             # Bounded retry for non-deterministic candidate failures to classify LIKELY_FLAKY vs DETERMINISTIC_FAILURE
-            if role == "candidate" and self.max_retries > 0 and res.build_succeeded and not res.infra_error and self.executor is not None:
+            if role == "candidate" and self.max_retries > 0 and res.build_succeeded and not res.infra_error:
                 failed_targets = [
                     t for t in targets_to_run
                     if t.target_id in res.targets
@@ -591,10 +694,21 @@ class DualRevisionRunner:
                     )
                 ]
                 if failed_targets:
-                    retry_res = await self.executor(role, sha, failed_targets, scenarios_by_id, plan)
+                    retry_res: RevisionRunOutput | None = None
+                    retry_err_msg = ""
+                    try:
+                        retry_res = await _invoke_executor(role, sha, failed_targets)
+                    except TimeoutError:
+                        retry_err_msg = f"retry timed out after {SANDBOX_TIMEOUT_S}s"
+                    except Exception as retry_exc:
+                        retry_err_msg = f"retry failed ({type(retry_exc).__name__}): {retry_exc}"
+
+                    if retry_res is not None and (not retry_res.build_succeeded or retry_res.infra_error):
+                        retry_err_msg = retry_res.infra_error or retry_res.build_error or "retry infrastructure error"
+
                     for t in failed_targets:
                         first = res.targets[t.target_id]
-                        second = retry_res.targets.get(t.target_id)
+                        second = retry_res.targets.get(t.target_id) if (retry_res is not None and not retry_err_msg) else None
                         if second is not None:
                             def _norm_outcome(oc: TestOutcomeClass) -> str:
                                 if oc is TestOutcomeClass.PASSED:
@@ -617,6 +731,14 @@ class DualRevisionRunner:
                                 first.failure_reason = (
                                     f"Flaky UI test (failed then passed on retry): {first.failure_reason}"
                                 )
+                        else:
+                            first.attempts += 1
+                            detail = retry_err_msg or "retry returned no target result"
+                            first.failure_reason = (
+                                f"{first.failure_reason} (retry failed: {detail})"
+                                if first.failure_reason
+                                else f"Retry failed: {detail}"
+                            )
             return res
 
         can_parallel = allow_parallel and plan.expected_resources.estimated_parallelism >= 2
@@ -646,6 +768,131 @@ class DualRevisionRunner:
 
         return baseline_run, candidate_run
 
+    async def _dispatch_selected_provider(
+        self,
+        *,
+        role: str,
+        sha: str,
+        provider: str,
+        targets: list[CoverageTarget],
+        scenarios_by_id: dict[str, ScenarioSpec],
+        apps_by_id: dict[str, Any],
+        revision: RevisionIdentity,
+    ) -> RevisionRunOutput:
+        """Dispatch revision execution to the selected eligible provider."""
+        if provider == "local":
+            if self.preview_url:
+                return await run_local_playwright_origin(
+                    role=role,
+                    sha=sha,
+                    origin=self.preview_url,
+                    targets=targets,
+                    scenarios_by_id=scenarios_by_id,
+                    extra_masks=self.extra_masks,
+                )
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider=provider,
+                build_succeeded=False,
+                infra_error="Local Playwright provider requires a loopback preview_url origin.",
+            )
+
+        if provider not in ("vercel_sandbox", "upstash_box"):
+            return await self._default_unavailable_executor(role, sha, provider)
+
+        if not self.github_headers:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider=provider,
+                build_succeeded=False,
+                infra_error=f"Provider '{provider}' requires GitHub authentication headers to fetch source archive.",
+            )
+
+        repo_for_role = (revision.head_repo or revision.repo) if role == "candidate" else revision.repo
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                archive = await fetch_archive(client, repo_for_role, sha, self.github_headers)
+        except CaptureUnavailable as exc:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider=provider,
+                build_succeeded=False,
+                infra_error=str(exc),
+            )
+        except Exception as exc:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider=provider,
+                build_succeeded=False,
+                infra_error=f"Failed to fetch source archive ({type(exc).__name__}): {exc}",
+            )
+
+        # Group targets by app so each app builds & previews in its own isolated sandbox.
+        targets_by_app: dict[str, list[CoverageTarget]] = {}
+        for t in targets:
+            targets_by_app.setdefault(t.app_id, []).append(t)
+
+        combined_targets: dict[str, RevisionTargetResult] = {}
+        engine_bytes = Path(__file__).with_name("playwright_engine.cjs").read_bytes()
+
+        for app_id, app_targets in targets_by_app.items():
+            app = apps_by_id.get(app_id)
+            project_dir = getattr(app, "project_dir", ".") if app is not None else "."
+            preview_url = self.preview_url or getattr(app, "preview_url", "http://localhost:5173")
+            install_cmd = self.install_command or getattr(app, "install_command", "")
+            build_cmd = self.build_command or getattr(app, "build_command", "")
+            preview_cmd = self.preview_command or getattr(app, "preview_command", "")
+
+            safe_origin = preview_origin(preview_url)
+            plan_payload = _build_engine_plan_payload(
+                origin=safe_origin,
+                targets=app_targets,
+                scenarios_by_id=scenarios_by_id,
+                extra_masks=self.extra_masks,
+            )
+            payload = {
+                "source.tar.gz": archive,
+                "visual-plan.json": json.dumps(plan_payload).encode("utf-8"),
+                "playwright_engine.cjs": engine_bytes,
+            }
+            if provider == "vercel_sandbox":
+                app_res = await _exec_visual_vercel(
+                    role=role,
+                    sha=sha,
+                    project_dir=project_dir,
+                    install_command=install_cmd,
+                    build_command=build_cmd,
+                    preview_command=preview_cmd,
+                    preview_url=safe_origin,
+                    payload=payload,
+                )
+            else:
+                app_res = await _exec_visual_upstash(
+                    role=role,
+                    sha=sha,
+                    project_dir=project_dir,
+                    install_command=install_cmd,
+                    build_command=build_cmd,
+                    preview_command=preview_cmd,
+                    preview_url=safe_origin,
+                    payload=payload,
+                )
+            if not app_res.build_succeeded or app_res.infra_error:
+                return app_res
+            combined_targets.update(app_res.targets)
+
+        return RevisionRunOutput(
+            role=role,
+            sha=sha,
+            provider=provider,
+            build_succeeded=True,
+            targets=combined_targets,
+        )
+
     async def _default_unavailable_executor(self, role: str, sha: str, provider: str) -> RevisionRunOutput:
         return RevisionRunOutput(
             role=role,
@@ -659,6 +906,246 @@ class DualRevisionRunner:
         )
 
 
+def _build_engine_plan_payload(
+    *,
+    origin: str,
+    targets: list[CoverageTarget],
+    scenarios_by_id: dict[str, ScenarioSpec],
+    extra_masks: list[MaskRegion] | None = None,
+) -> dict[str, Any]:
+    shared_masks = list(extra_masks or [])
+    return {
+        "origin": origin,
+        "locale": "en-US",
+        "timezone": "UTC",
+        "targets": [
+            {
+                "target_id": t.target_id,
+                "scenario_id": t.scenario_id,
+                "route": t.route,
+                "viewport": t.viewport.model_dump(mode="json"),
+                "theme": t.theme,
+                "browser": t.browser,
+                "ready_selector": scenarios_by_id[t.scenario_id].ready_selector
+                if t.scenario_id in scenarios_by_id
+                else "",
+                "masks": [
+                    m.model_dump(mode="json")
+                    for m in (
+                        list(scenarios_by_id[t.scenario_id].masks if t.scenario_id in scenarios_by_id else [])
+                        + shared_masks
+                    )
+                ],
+                "expected_error_statuses": (
+                    scenarios_by_id[t.scenario_id].expected_error_statuses
+                    if t.scenario_id in scenarios_by_id
+                    else []
+                ),
+                "steps": [
+                    st.model_dump(mode="json")
+                    for st in (scenarios_by_id[t.scenario_id].steps if t.scenario_id in scenarios_by_id else [])
+                ],
+            }
+            for t in targets
+        ],
+    }
+
+
+async def _exec_visual_vercel(
+    *,
+    role: str,
+    sha: str,
+    project_dir: str,
+    install_command: str,
+    build_command: str,
+    preview_command: str,
+    preview_url: str,
+    payload: dict[str, bytes],
+) -> RevisionRunOutput:
+    from vercel import sandbox
+    from vercel.api import session
+
+    token = os.environ.get("VERCEL_TOKEN") or os.environ.get("VERCEL_API_TOKEN")
+    options = []
+    if token:
+        team = os.environ.get("VERCEL_TEAM_ID")
+        project = os.environ.get("VERCEL_PROJECT_ID")
+        if not team or not project:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider="vercel_sandbox",
+                build_succeeded=False,
+                infra_error="Set VERCEL_TEAM_ID and VERCEL_PROJECT_ID for Vercel access-token authentication.",
+            )
+
+        async def credentials():
+            return sandbox.SandboxCredentials(token=token, team_id=team, project_id=project)
+
+        options.append(sandbox.SandboxServiceOptions(credentials_factory=credentials))
+    elif not os.environ.get("VERCEL_OIDC_TOKEN"):
+        return RevisionRunOutput(
+            role=role,
+            sha=sha,
+            provider="vercel_sandbox",
+            build_succeeded=False,
+            infra_error="Vercel sandbox credentials are missing.",
+        )
+
+    async with asyncio.timeout(SANDBOX_TIMEOUT_S):
+        async with session(service_options=options):
+            async with sandbox.create_sandbox(persistent=False, execution_time_limit=SANDBOX_TIMEOUT_S) as box:
+                for name, data in payload.items():
+                    await box.fs.write_bytes(name, data)
+                script = build_sandbox_visual_script(
+                    directory=".",
+                    project_dir=project_dir,
+                    install_command=install_command,
+                    build_command=build_command,
+                    preview_command=preview_command,
+                    preview_url=preview_url,
+                    vercel=True,
+                )
+                cmd = await box.run_command(
+                    "bash",
+                    ["-c", script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if cmd.returncode not in (0, 25):
+                    err = _VISUAL_STAGE_ERRORS.get(cmd.returncode, f"Vercel sandbox exited with code {cmd.returncode}.")
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="vercel_sandbox",
+                        build_succeeded=cmd.returncode not in (23, 26),
+                        build_error=err if cmd.returncode in (23, 26) else "",
+                        infra_error="" if cmd.returncode in (23, 26) else err,
+                    )
+
+                async def _read_file(fname: str, limit: int) -> bytes:
+                    safe = Path(fname).name
+                    async with box.fs.open(safe, "rb") as f:
+                        return await f.read(limit)
+
+                raw_results = json.loads((await _read_file("visual-results.json", 2 * 1024 * 1024)).decode("utf-8"))
+                png_cache: dict[str, bytes | None] = {}
+                for entry in raw_results.get("results") or []:
+                    for cp in (entry.get("checkpoints") or []) if isinstance(entry, dict) else []:
+                        fn = str(cp.get("file") or "") if isinstance(cp, dict) else ""
+                        if fn and fn not in png_cache:
+                            try:
+                                png_cache[fn] = await _read_file(fn, 5 * 1024 * 1024)
+                            except Exception:
+                                png_cache[fn] = None
+                parsed = parse_engine_results(raw_results, lambda fn: png_cache.get(fn))
+                return RevisionRunOutput(role=role, sha=sha, provider="vercel_sandbox", build_succeeded=True, targets=parsed)
+
+
+async def _exec_visual_upstash(
+    *,
+    role: str,
+    sha: str,
+    project_dir: str,
+    install_command: str,
+    build_command: str,
+    preview_command: str,
+    preview_url: str,
+    payload: dict[str, bytes],
+) -> RevisionRunOutput:
+    from upstash_box import AsyncEphemeralBox
+
+    key = os.environ.get("UPSTASH_BOX_API_KEY")
+    if not key:
+        return RevisionRunOutput(
+            role=role,
+            sha=sha,
+            provider="upstash_box",
+            build_succeeded=False,
+            infra_error="Upstash Box credentials are missing.",
+        )
+
+    async with asyncio.timeout(SANDBOX_TIMEOUT_S):
+        box = await AsyncEphemeralBox.create(api_key=key, runtime="node", ttl=SANDBOX_TIMEOUT_S)
+        async with box:
+            try:
+                directory = box.cwd
+                with TemporaryDirectory() as temp:
+                    files = []
+                    for name, data in payload.items():
+                        p = Path(temp, name)
+                        p.write_bytes(data)
+                        files.append({"path": str(p), "destination": f"{directory}/{name}"})
+                    await box.files.upload(files)
+                script = build_sandbox_visual_script(
+                    directory=directory,
+                    project_dir=project_dir,
+                    install_command=install_command,
+                    build_command=build_command,
+                    preview_command=preview_command,
+                    preview_url=preview_url,
+                    vercel=False,
+                )
+                result = await box.exec.command("bash -c " + shell_quote(script) + '; printf "%s" "$?"')
+                code_str = str(result.result or "").strip()
+                code = int(code_str) if code_str.isdecimal() and len(code_str) < 4 else -1
+                if result.status != "completed" or code not in (0, 25):
+                    err = _VISUAL_STAGE_ERRORS.get(code, f"Upstash Box command failed (status={result.status}, code={code_str}).")
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="upstash_box",
+                        build_succeeded=code not in (23, 26),
+                        build_error=err if code in (23, 26) else "",
+                        infra_error="" if code in (23, 26) else err,
+                    )
+
+                raw_b64 = await box.files.read(f"{directory}/visual-results.json", encoding="base64", length=2 * 1024 * 1024)
+                raw_results = json.loads(base64.b64decode(raw_b64, validate=True).decode("utf-8"))
+                png_cache: dict[str, bytes | None] = {}
+                for entry in raw_results.get("results") or []:
+                    for cp in (entry.get("checkpoints") or []) if isinstance(entry, dict) else []:
+                        fn = str(cp.get("file") or "") if isinstance(cp, dict) else ""
+                        safe = Path(fn).name if fn else ""
+                        if fn and fn not in png_cache:
+                            try:
+                                b64_img = await box.files.read(f"{directory}/{safe}", encoding="base64", length=5 * 1024 * 1024)
+                                png_cache[fn] = base64.b64decode(b64_img, validate=True)
+                            except Exception:
+                                png_cache[fn] = None
+                parsed = parse_engine_results(raw_results, lambda fn: png_cache.get(fn))
+                return RevisionRunOutput(role=role, sha=sha, provider="upstash_box", build_succeeded=True, targets=parsed)
+            finally:
+                try:
+                    async with asyncio.timeout(10):
+                        await box.delete()
+                except Exception:
+                    pass
+
+
+async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
+    """Ensure a child subprocess is terminated and reaped before cleaning up its workspace."""
+    if proc.returncode is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            return
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except Exception:
+                pass
+
+
 async def run_local_playwright_origin(
     *,
     role: str,
@@ -666,6 +1153,7 @@ async def run_local_playwright_origin(
     origin: str,
     targets: list[CoverageTarget],
     scenarios_by_id: dict[str, ScenarioSpec],
+    extra_masks: list[MaskRegion] | None = None,
     timeout_s: int = 120,
 ) -> RevisionRunOutput:
     """Execute ``playwright_engine.cjs`` locally against a running loopback origin.
@@ -679,38 +1167,12 @@ async def run_local_playwright_origin(
 
     with TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        plan_payload = {
-            "origin": safe_origin,
-            "locale": "en-US",
-            "timezone": "UTC",
-            "targets": [
-                {
-                    "target_id": t.target_id,
-                    "scenario_id": t.scenario_id,
-                    "route": t.route,
-                    "viewport": t.viewport.model_dump(mode="json"),
-                    "theme": t.theme,
-                    "browser": t.browser,
-                    "ready_selector": scenarios_by_id[t.scenario_id].ready_selector
-                    if t.scenario_id in scenarios_by_id
-                    else "",
-                    "masks": [
-                        m.model_dump(mode="json")
-                        for m in (scenarios_by_id[t.scenario_id].masks if t.scenario_id in scenarios_by_id else [])
-                    ],
-                    "expected_error_statuses": (
-                        scenarios_by_id[t.scenario_id].expected_error_statuses
-                        if t.scenario_id in scenarios_by_id
-                        else []
-                    ),
-                    "steps": [
-                        st.model_dump(mode="json")
-                        for st in (scenarios_by_id[t.scenario_id].steps if t.scenario_id in scenarios_by_id else [])
-                    ],
-                }
-                for t in targets
-            ],
-        }
+        plan_payload = _build_engine_plan_payload(
+            origin=safe_origin,
+            targets=targets,
+            scenarios_by_id=scenarios_by_id,
+            extra_masks=extra_masks,
+        )
         plan_file = tmp_path / "visual-plan.json"
         plan_file.write_text(json.dumps(plan_payload), encoding="utf-8")
 
@@ -725,7 +1187,7 @@ async def run_local_playwright_origin(
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except TimeoutError:
-            proc.kill()
+            await _terminate_and_reap(proc)
             return RevisionRunOutput(
                 role=role,
                 sha=sha,
@@ -734,6 +1196,9 @@ async def run_local_playwright_origin(
                 infra_error=f"Local Playwright runner timed out after {timeout_s}s.",
                 duration_s=round(time.monotonic() - started, 3),
             )
+        except asyncio.CancelledError:
+            await _terminate_and_reap(proc)
+            raise
 
         results_file = tmp_path / "visual-results.json"
         if not results_file.is_file():

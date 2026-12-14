@@ -3395,6 +3395,7 @@ fn backend_mutate_blocking(
             || path_no_query.ends_with("/bootstrap")
             || path_no_query.ends_with("/recompute")
             || path_no_query.ends_with("/workflow/verify")
+            || path_no_query.ends_with("/visual/verify")
             || path_no_query.ends_with("/sandboxes/smoke-test"))
     {
         120
@@ -3425,6 +3426,54 @@ fn backend_mutate_blocking(
         return Err(format!("backend HTTP {}: {}", status, body.chars().take(500).collect::<String>()));
     }
     Ok(body)
+}
+
+/// GET binary visual artifact bytes with Bearer authorization (never exposing token in URL).
+#[tauri::command]
+async fn backend_fetch_binary(
+    backend_url: String,
+    path: String,
+    api_token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || backend_fetch_binary_blocking(backend_url, path, api_token))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn backend_fetch_binary_blocking(
+    backend_url: String,
+    path: String,
+    api_token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let base = backend_base(&backend_url)?;
+    let p = path.trim();
+    if !p.starts_with('/') || p.contains("..") || p.contains('\\') {
+        return Err("invalid artifact path".into());
+    }
+    let url = format!("{}{}", base, p);
+    require_secure_for_token(&url, api_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty()))?;
+    let client = backend_http_client(30)?;
+    let mut req = client.get(&url).header("Accept", "image/png, image/*, application/octet-stream");
+    if let Some(t) = api_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let res = req.send().map_err(|e| format!("backend unreachable: {}", e))?;
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = res.bytes().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>();
+        return Err(format!("HTTP {}: {}", status.as_u16(), preview));
+    }
+    Ok(serde_json::json!({
+        "content_type": content_type,
+        "data_base64": STANDARD.encode(&bytes),
+    }))
 }
 
 /// POST {backend_url}/runs/{run_id}/approve — used by the Runs approve buttons.
@@ -3511,6 +3560,7 @@ pub fn run() {
             backend_config_test,
             save_backend_env_var,
             backend_mutate,
+            backend_fetch_binary,
             backend_approve_run,
             github_list_repos,
             github_repo_status,

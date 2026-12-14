@@ -1,6 +1,10 @@
 # Helios PR Agent — Working Visual Verification Configuration Example
-# Security: Helios ALWAYS reads `.pragent.yaml` from the PR's base branch
-# (never the untrusted candidate head branch).
+# Policy precedence & security:
+# 1. A saved dashboard visual policy (`PUT /repos/{owner}/{name}/visual/config`)
+#    takes precedence over repository YAML.
+# 2. Cached base-branch `.pragent.yaml` is used as the fallback when no saved
+#    dashboard policy exists.
+# 3. The untrusted candidate PR head branch is NEVER used as a policy source.
 
 profile: chill
 merge_gate: advisory
@@ -38,7 +42,8 @@ visual_verification:
   themes: both
   browsers:
     - chromium
-  max_screenshots: 12
+  # 5 routes × 2 viewports × 2 themes = 20 normal views (30 with tablet on high-risk expansion).
+  max_screenshots: 36
   max_scenarios: 8
   execution_budget_s: 600
   diff_threshold: 0.1

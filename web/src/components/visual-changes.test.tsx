@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { VisualCheckpointEvidence } from "../lib/api";
 import {
   COMPARE_MODES,
+  FILTER_ALL,
   classificationTone,
   filterVisualCheckpoints,
+  formatPixelDelta,
+  formatPixelPercent,
   humanizeLabel,
   visualStatusTone,
 } from "../lib/visual-changes-model";
@@ -74,18 +77,24 @@ describe("visual-changes model helpers", () => {
     expect(classificationTone("UNCHANGED")).toBe("neutral");
   });
 
-  it("filters checkpoints by route, viewport, theme, scenario, and changed-only", () => {
+  it("filters checkpoints by route, viewport, theme, scenario, and changed-only without colliding with route 'all'", () => {
     const items = [
       sampleCp({ evidence_id: "1", route: "/", viewport: "desktop", theme: "light", classification: "UNCHANGED" }),
       sampleCp({ evidence_id: "2", route: "/memory", viewport: "mobile", theme: "dark", scenario_id: "web:memory", classification: "EXPECTED_VISUAL_CHANGE" }),
       sampleCp({ evidence_id: "3", route: "/memory", viewport: "desktop", theme: "dark", scenario_id: "web:memory", classification: "UNEXPECTED_VISUAL_CHANGE" }),
+      sampleCp({ evidence_id: "4", route: "all", viewport: "desktop", theme: "light", scenario_id: "web:all", classification: "EXPECTED_VISUAL_CHANGE" }),
     ];
     expect(
-      filterVisualCheckpoints(items, { route: "all", viewport: "all", theme: "all", scenario: "all", changedOnly: true }).map((c) => c.evidence_id),
-    ).toEqual(["2", "3"]);
+      filterVisualCheckpoints(items, { route: FILTER_ALL, viewport: FILTER_ALL, theme: FILTER_ALL, scenario: FILTER_ALL, changedOnly: true }).map((c) => c.evidence_id),
+    ).toEqual(["2", "3", "4"]);
+    expect(
+      filterVisualCheckpoints(items, { route: "all", viewport: FILTER_ALL, theme: FILTER_ALL, scenario: FILTER_ALL, changedOnly: false }).map((c) => c.evidence_id),
+    ).toEqual(["4"]);
     expect(
       filterVisualCheckpoints(items, { route: "/memory", viewport: "mobile", theme: "dark", scenario: "web:memory", changedOnly: false }).map((c) => c.evidence_id),
     ).toEqual(["2"]);
+    expect(formatPixelDelta({ changed_percent: null, changed_pixels: null })).toBe("Unavailable");
+    expect(formatPixelPercent(null)).toBe("N/A");
   });
 
   it("humanizes snake-case visual enums cleanly", () => {

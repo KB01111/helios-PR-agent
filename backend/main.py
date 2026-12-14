@@ -4854,6 +4854,30 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 else False
             )
 
+            vis_ctx = _tenant_ctx(request)
+            vis_base_ref = str(
+                sig_dict.get("base_ref") or report.get("base_ref") or ""
+            ).strip() or None
+            vis_base_sha = str(
+                sig_dict.get("base_sha") or report.get("base_sha") or ""
+            ).strip() or None
+            vis_cfg = _load_repo_visual_config(repo, base_ref=vis_base_ref)
+            vis_policy_mode = "off" if vis_cfg.get("enabled") is False else str(vis_cfg.get("mode") or "advisory")
+            vis_report = None
+            try:
+                vmod = _visual_mod()
+                vis_report = vmod.load_visual_report(
+                    store,
+                    repo,
+                    pr_num,
+                    head_sha=(report_head or head_sha or None),
+                    tenant_id=vis_ctx.tenant_id,
+                )
+                if vis_report is None:
+                    vis_report = vmod.load_visual_report(store, repo, pr_num, tenant_id=vis_ctx.tenant_id)
+            except Exception:
+                vis_report = None
+
             decision = evaluate_gate(
                 head_sha=report_head or head_sha or "",
                 current_head_sha=(str(task.head_sha) if task else None) or pointer_head or None,
@@ -4873,6 +4897,9 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 verification_level=verification_level,
                 verification_evidence_ok=verification_evidence_ok,
                 has_conflicts=has_conflicts,
+                visual_verification=vis_report,
+                visual_policy_mode=vis_policy_mode,
+                current_base_sha=vis_base_sha,
             )
             gate_out = {
                 "status": str(getattr(decision.status, "value", decision.status)),
@@ -6875,7 +6902,7 @@ def _visual_config_key(repo: str) -> str:
     return f"viscfg:{repo.lower()}"
 
 
-def _load_repo_visual_config(repo: str) -> dict[str, Any]:
+def _load_repo_visual_config(repo: str, *, base_ref: str | None = None) -> dict[str, Any]:
     try:
         from review.config import VisualVerificationConfig
     except ImportError:  # pragma: no cover
@@ -6886,14 +6913,23 @@ def _load_repo_visual_config(repo: str) -> dict[str, Any]:
             return VisualVerificationConfig.model_validate(saved).model_dump(mode="json")
         except Exception:
             pass
-    # Fall back to cached base-branch `.pragent.yaml` if present
+    # Fall back to cached base-branch `.pragent.yaml` (nested under `config`, matched to PR base_ref when supplied).
     cached_cfg = store.rget_json(dm.repo_config_key(repo))
-    if isinstance(cached_cfg, dict) and isinstance(cached_cfg.get("visual_verification"), dict):
-        try:
-            return VisualVerificationConfig.model_validate(cached_cfg["visual_verification"]).model_dump(mode="json")
-        except Exception:
-            pass
+    if isinstance(cached_cfg, dict):
+        cached_ref = str(cached_cfg.get("ref") or "").strip()
+        inner = cached_cfg.get("config") if isinstance(cached_cfg.get("config"), dict) else None
+        ref_ok = (not base_ref) or (cached_ref == base_ref)
+        if ref_ok and isinstance(inner, dict) and isinstance(inner.get("visual_verification"), dict):
+            try:
+                return VisualVerificationConfig.model_validate(inner["visual_verification"]).model_dump(mode="json")
+            except Exception:
+                pass
     return VisualVerificationConfig().model_dump(mode="json")
+
+
+def _visual_tenant_scope(ctx: tenancy.TenantContext) -> str:
+    """Explicit owner tenant scope for every dashboard tenant (including 'default')."""
+    return (ctx.tenant_id or "default").strip().lower() or "default"
 
 
 def _load_visual_summary_for_pr(
@@ -6903,7 +6939,7 @@ def _load_visual_summary_for_pr(
 ) -> dict[str, Any] | None:
     try:
         vmod = _visual_mod()
-        tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+        tenant_scope = _visual_tenant_scope(ctx)
         report = vmod.load_visual_report(store, repo, pr_number, tenant_id=tenant_scope)
         if report is None:
             return None
@@ -6912,6 +6948,7 @@ def _load_visual_summary_for_pr(
             "status": report.status.value,
             "policy_mode": report.policy_mode.value,
             "baseline_sha": report.revision.effective_baseline_sha,
+            "target_base_sha": report.revision.base_sha,
             "head_sha": report.revision.head_sha,
             "comparison_strategy": report.revision.comparison_strategy.value,
             "evidence_digest": report.evidence_digest,
@@ -6924,6 +6961,11 @@ def _load_visual_summary_for_pr(
             "new_a11y_violations": len(report.accessibility.new_violations),
             "mandatory_complete": report.coverage.mandatory_complete,
             "approved": report.has_valid_approval(),
+            "verified_non_ui": bool(
+                report.status.value == "NOT_APPLICABLE"
+                and report.policy_mode.value != "off"
+                and (report.plan.skipped_non_ui if report.plan is not None else False)
+            ),
             "updated_at": report.updated_at,
         }
     except Exception:
@@ -6933,10 +6975,9 @@ def _load_visual_summary_for_pr(
 class VisualApproveBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     head_sha: str = Field(min_length=7, max_length=64)
-    baseline_sha: str | None = Field(default=None, max_length=64)
-    evidence_digest: str | None = Field(default=None, max_length=128)
+    baseline_sha: str = Field(min_length=7, max_length=64)
+    evidence_digest: str = Field(min_length=8, max_length=128)
     reason: str = Field(default="", max_length=500)
-    approved_by: str | None = Field(default=None, max_length=120)
 
 
 class VisualVerifyBody(BaseModel):
@@ -6944,6 +6985,32 @@ class VisualVerifyBody(BaseModel):
     comparison_strategy: Literal["target_branch", "merge_base", "merge_candidate"] | None = None
     provider: str | None = Field(default=None, max_length=64)
     intentional_redesign: bool = False
+
+
+async def _make_visual_publisher(repo: str) -> tuple[dict[str, str] | None, Any]:
+    """Build GitHub auth headers and an idempotent visual check/comment publisher."""
+    token, auth_kind = await github_app.token_for_repo(repo)
+    if not token:
+        return None, None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    dashboard_base = (os.getenv("HELIOS_DASHBOARD_URL") or os.getenv("DASHBOARD_URL") or "").strip()
+    vmod = _visual_mod()
+
+    async def _publish(rep):
+        async with gh_http.client(timeout=20.0) as client:
+            return await vmod.publish_visual_report(
+                client,
+                report=rep,
+                headers=headers,
+                auth_kind=auth_kind or "app",
+                dashboard_base_url=dashboard_base,
+            )
+
+    return headers, _publish
 
 
 @app.get("/repos/{owner}/{name}/pulls/{pr_number}/visual")
@@ -6960,12 +7027,13 @@ def get_pull_visual(
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
     ctx = _tenant_ctx(request)
-    tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+    tenant_scope = _visual_tenant_scope(ctx)
 
     vmod = _visual_mod()
     report = vmod.load_visual_report(store, repo, pr_num, head_sha=head_sha, tenant_id=tenant_scope)
     history = vmod.list_visual_history(store, repo, pr_num, tenant_id=tenant_scope)
-    cfg = _load_repo_visual_config(repo)
+    base_ref = report.revision.target_branch if report is not None else None
+    cfg = _load_repo_visual_config(repo, base_ref=base_ref)
     return {
         "repo": repo,
         "pr_number": pr_num,
@@ -6987,7 +7055,7 @@ def get_pull_visual_history(
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
     ctx = _tenant_ctx(request)
-    tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+    tenant_scope = _visual_tenant_scope(ctx)
     vmod = _visual_mod()
     return {
         "repo": repo,
@@ -6997,7 +7065,7 @@ def get_pull_visual_history(
 
 
 @app.post("/repos/{owner}/{name}/pulls/{pr_number}/visual/approve")
-def approve_pull_visual(
+async def approve_pull_visual(
     owner: str,
     name: str,
     pr_number: int,
@@ -7013,7 +7081,9 @@ def approve_pull_visual(
     if not ctx.legacy and ctx.role == "viewer":
         raise HTTPException(status_code=403, detail="viewer role cannot approve visual changes")
 
-    approver = str(body.approved_by or ctx.user_id or "operator").strip()[:120]
+    # Audit actor MUST come from the authenticated session, never from caller-supplied body fields.
+    approver = str(ctx.user_id or ("operator" if ctx.legacy else "authenticated-user")).strip()[:120]
+    tenant_scope = _visual_tenant_scope(ctx)
     vmod = _visual_mod()
     try:
         report = vmod.record_visual_approval(
@@ -7023,14 +7093,32 @@ def approve_pull_visual(
             head_sha=body.head_sha,
             approved_by=approver,
             reason=body.reason,
-            tenant_id="default" if ctx.is_default_tenant else ctx.tenant_id,
+            tenant_id=tenant_scope,
             expected_baseline_sha=body.baseline_sha,
             expected_evidence_digest=body.evidence_digest,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except vmod.VisualApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # Publish updated Check Run + sticky comment reflecting the approved state when GitHub auth is available.
+    try:
+        _, publish_fn = await _make_visual_publisher(repo)
+        if publish_fn is not None:
+            comment_url, check_id, conclusion = await publish_fn(report)
+            if comment_url:
+                report.comment_url = comment_url
+            if check_id is not None:
+                report.check_run_id = check_id
+            if conclusion:
+                report.check_run_conclusion = conclusion
+            vmod.save_visual_report(store, report, update_latest=False)
+    except Exception:
+        pass
+
     return {"ok": True, "report": report.model_dump(mode="json")}
 
 
@@ -7057,31 +7145,36 @@ async def trigger_pull_visual_verify(
     except ImportError:  # pragma: no cover
         from backend.review.config import VisualVerificationConfig  # type: ignore[no-redef]
 
-    cfg_dict = _load_repo_visual_config(repo)
-    if body.comparison_strategy:
-        cfg_dict["comparison_strategy"] = body.comparison_strategy
-    cfg = VisualVerificationConfig.model_validate(cfg_dict)
-
+    tenant_scope = _visual_tenant_scope(ctx)
     snapshot = await _fetch_pr_snapshot(repo, pr_num)
     head_sha = ""
+    head_repo = repo
     base_sha = ""
+    merge_candidate_sha: str | None = None
     target_branch = "main"
     pr_title = ""
     pr_body = ""
     private_repo = True
     if isinstance(snapshot, dict):
         head_sha = str((snapshot.get("head") or {}).get("sha") or "")
+        head_repo = str(((snapshot.get("head") or {}).get("repo") or {}).get("full_name") or repo)
         base_sha = str((snapshot.get("base") or {}).get("sha") or "")
         target_branch = str((snapshot.get("base") or {}).get("ref") or "main")
         pr_title = str(snapshot.get("title") or "")
         pr_body = str(snapshot.get("body") or "")
         private_repo = ((snapshot.get("base") or {}).get("repo") or {}).get("private") is not False
+        raw_mc = str(snapshot.get("merge_commit_sha") or "").strip()
+        if re.fullmatch(r"[a-fA-F0-9]{40}", raw_mc) and str(snapshot.get("mergeable_state") or "").lower() != "dirty":
+            merge_candidate_sha = raw_mc
+
+    cfg_dict = _load_repo_visual_config(repo, base_ref=target_branch)
+    if body.comparison_strategy:
+        cfg_dict["comparison_strategy"] = body.comparison_strategy
+    cfg = VisualVerificationConfig.model_validate(cfg_dict)
 
     # Fallback to latest stored visual/readiness SHAs when GitHub snapshot is offline
     if not head_sha or not base_sha:
-        existing = vmod.load_visual_report(
-            store, repo, pr_num, tenant_id=None if ctx.is_default_tenant else ctx.tenant_id
-        )
+        existing = vmod.load_visual_report(store, repo, pr_num, tenant_id=tenant_scope)
         if existing is not None:
             head_sha = head_sha or existing.revision.head_sha
             base_sha = base_sha or existing.revision.base_sha
@@ -7094,38 +7187,95 @@ async def trigger_pull_visual_verify(
     if not base_sha:
         base_sha = "0" * 40
 
-    # Best-effort fetch changed files from GitHub
+    # Fetch commit-bound changed-file list via compare base_sha...head_sha (and resolve merge_base_sha).
     changed_files: list[dict[str, Any]] = []
-    files_truncated = False
-    token, _ = await github_app.token_for_repo(repo)
-    if token:
+    files_truncated = True
+    merge_base_sha: str | None = None
+    gh_headers, publish_fn = await _make_visual_publisher(repo)
+    if gh_headers and re.fullmatch(r"[a-fA-F0-9]{40}", base_sha) and re.fullmatch(r"[a-fA-F0-9]{40}", head_sha):
         try:
             async with gh_http.client(timeout=20.0) as client:
-                resp = await client.get(
-                    f"https://api.github.com/repos/{repo}/pulls/{pr_num}/files",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Accept": "application/vnd.github+json",
-                        "X-GitHub-Api-Version": "2022-11-28",
-                    },
-                    params={"per_page": 100},
+                cmp_resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/compare/{base_sha}...{head_sha}",
+                    headers=gh_headers,
                 )
-                if resp.status_code == 200 and isinstance(resp.json(), list):
-                    changed_files = resp.json()
-                    if isinstance(snapshot, dict) and isinstance(snapshot.get("changed_files"), int):
-                        files_truncated = snapshot["changed_files"] > len(changed_files)
+                if cmp_resp.status_code == 200:
+                    cmp_data = cmp_resp.json()
+                    if isinstance(cmp_data, dict) and isinstance(cmp_data.get("files"), list):
+                        changed_files = cmp_data["files"]
+                        raw_mb = str((cmp_data.get("merge_base_commit") or {}).get("sha") or "").strip()
+                        if re.fullmatch(r"[a-fA-F0-9]{40}", raw_mb):
+                            merge_base_sha = raw_mb
+                        # GitHub compare caps files at 300 entries; mark truncated if at/above cap or below snapshot count.
+                        snap_count = snapshot.get("changed_files") if isinstance(snapshot, dict) else None
+                        files_truncated = len(changed_files) >= 300 or (
+                            isinstance(snap_count, int) and snap_count > len(changed_files)
+                        )
         except Exception:
             files_truncated = True
-    else:
-        files_truncated = True
+
+    strategy = vmod.ComparisonStrategy(cfg.comparison_strategy)
+    unresolved_strategy_reason = ""
+    if strategy is vmod.ComparisonStrategy.MERGE_BASE and not merge_base_sha:
+        unresolved_strategy_reason = (
+            "Could not resolve an immutable merge-base commit SHA for comparison_strategy='merge_base'."
+        )
+    elif strategy is vmod.ComparisonStrategy.MERGE_CANDIDATE and not merge_candidate_sha:
+        unresolved_strategy_reason = (
+            "Could not resolve a clean merge-candidate commit SHA for comparison_strategy='merge_candidate'."
+        )
 
     revision = vmod.RevisionIdentity(
         repo=repo,
+        head_repo=head_repo,
         target_branch=target_branch,
         base_sha=base_sha,
+        merge_base_sha=merge_base_sha,
         head_sha=head_sha,
-        comparison_strategy=vmod.ComparisonStrategy(cfg.comparison_strategy),
+        merge_candidate_sha=merge_candidate_sha,
+        comparison_strategy=strategy,
     )
+
+    if unresolved_strategy_reason:
+        report_id = "visrep-" + hashlib.sha256(
+            f"{tenant_scope}:{repo.lower()}:{pr_num}:{base_sha}:{head_sha}:{strategy.value}".encode()
+        ).hexdigest()[:16]
+        incomplete_report = vmod.VisualVerificationReport(
+            report_id=report_id,
+            tenant_id=tenant_scope,
+            repo=repo,
+            pr_number=pr_num,
+            revision=revision,
+            policy_mode=vmod.VisualPolicyMode(cfg.mode),
+            policy_version=cfg.policy_version,
+            status=vmod.VisualVerificationStatus.INCOMPLETE,
+            coverage=vmod.VisualCoverageSummary(
+                required_planned=1,
+                required_completed=0,
+                missing_reasons=[unresolved_strategy_reason],
+                incomplete_file_list=files_truncated,
+            ),
+        )
+        incomplete_report.evidence_digest = incomplete_report.compute_evidence_digest()
+        if publish_fn is not None and incomplete_report.policy_mode is not vmod.VisualPolicyMode.OFF:
+            c_url, c_id, c_conc = await publish_fn(incomplete_report)
+            incomplete_report.comment_url = c_url
+            incomplete_report.check_run_id = c_id
+            incomplete_report.check_run_conclusion = c_conc
+        vmod.save_visual_report(store, incomplete_report)
+        return {"ok": True, "report": incomplete_report.model_dump(mode="json"), "task_graph": None}
+
+    async def _is_head_current() -> bool:
+        try:
+            fresh = await _fetch_pr_snapshot(repo, pr_num)
+            if isinstance(fresh, dict):
+                live_head = str((fresh.get("head") or {}).get("sha") or "")
+                if live_head and live_head.lower() != head_sha.lower():
+                    return False
+        except Exception:
+            pass
+        return True
+
     report, graph = await vmod.run_visual_verification_pipeline(
         repo=repo,
         pr_number=pr_num,
@@ -7133,13 +7283,16 @@ async def trigger_pull_visual_verify(
         changed_files=changed_files,
         pr_context={"title": pr_title, "body": pr_body},
         config=cfg,
-        tenant_id=ctx.tenant_id,
+        tenant_id=tenant_scope,
         private_repo=private_repo,
         files_truncated=files_truncated,
         intentional_redesign=body.intentional_redesign,
         artifact_store=_visual_artifact_store(),
         kv_store=store,
         preferred_provider=body.provider,
+        github_headers=gh_headers,
+        is_head_current=_is_head_current,
+        publish_fn=publish_fn,
     )
     return {
         "ok": True,
@@ -7159,24 +7312,26 @@ def get_pull_visual_artifact(
     """Serve an authenticated, tenant-scoped visual artifact binary (PNG/JSON/trace)."""
     _require_auth(request)
     repo = _require_repo(owner, name)
-    _require_pr_number(pr_number)
+    pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
     ctx = _tenant_ctx(request)
+    tenant_scope = _visual_tenant_scope(ctx)
 
     vmod = _visual_mod()
     art_store = _visual_artifact_store()
     try:
         ref, data = art_store.read_artifact(
             artifact_id,
-            tenant_id=ctx.tenant_id,
+            tenant_id=tenant_scope,
             repo=repo,
+            pr_number=pr_num,
         )
     except vmod.ArtifactAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except vmod.ArtifactExpiredError as exc:
         meta = None
         try:
-            meta = art_store.get_metadata(artifact_id, tenant_id=ctx.tenant_id, repo=repo)
+            meta = art_store.get_metadata(artifact_id, tenant_id=tenant_scope, repo=repo, pr_number=pr_num)
         except Exception:
             meta = None
         return JSONResponse(

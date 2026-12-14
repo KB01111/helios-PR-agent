@@ -16,8 +16,10 @@ from fastapi.testclient import TestClient
 import main
 import store
 from design.visual import (
+    AccessibilityDiff,
     AccessibilityViolation,
     ArtifactReference,
+    ArtifactValidationError,
     BaselineCache,
     BrowserRuntimeError,
     CheckpointEvidence,
@@ -37,6 +39,7 @@ from design.visual import (
     VISUAL_TASK_TYPES,
     ViewportSpec,
     VisualArtifactStore,
+    VisualCoverageSummary,
     VisualDiffClassification,
     VisualPolicyMode,
     VisualVerificationPlan,
@@ -68,6 +71,7 @@ from design.visual import (
 )
 from review.config import RepoConfig, VisualAccessibilityConfig, VisualVerificationConfig, parse_pragent_yaml
 from sandboxes.router import provider_supports_browser, select_execution_provider
+from workflow.verification import TestOutcomeClass
 from workflow.gate import GateStatus, evaluate_gate, gate_from_merge_signals
 from workflow.taskmaster import InMemoryBackend
 from workflow.verification import TestOutcomeClass as OutcomeClass
@@ -1428,8 +1432,10 @@ def test_merge_gate_enforce_and_advisory_modes():
             policy_mode=VisualPolicyMode.ENFORCE,
             status=status,
         )
-        rep.coverage.required_planned = 1
-        rep.coverage.required_completed = 1 if mandatory_complete else 0
+        rep.coverage.required_planned = 0 if status is VisualVerificationStatus.NOT_APPLICABLE else 1
+        rep.coverage.required_completed = 0 if status is VisualVerificationStatus.NOT_APPLICABLE else (1 if mandatory_complete else 0)
+        if status is VisualVerificationStatus.NOT_APPLICABLE:
+            rep.coverage.surface_coverage = {"status": "skipped_non_ui"}
         if not mandatory_complete:
             rep.coverage.missing_reasons = ["missing mobile checkpoint"]
         rep.evidence_digest = rep.compute_evidence_digest()
@@ -1708,3 +1714,338 @@ def test_visual_task_graph_has_all_10_types_acyclic_and_parallel_branches():
     assert idx["accessibility_scan"] < idx["visual_review"]
     assert idx["visual_review"] < idx["visual_finding_validation"]
     assert idx["visual_finding_validation"] < idx["visual_evidence_publication"]
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for PR #60 review fixes
+# ---------------------------------------------------------------------------
+
+
+def test_review_fixes_accessibility_node_diff_incomplete_kb_and_dedup_blocking():
+    base_v = AccessibilityViolation(
+        rule_id="color-contrast",
+        impact="serious",
+        help="Insufficient contrast",
+        targets=["#a", "#b"],
+        route="/",
+        viewport="desktop",
+        theme="light",
+    )
+    cand_v = AccessibilityViolation(
+        rule_id="color-contrast",
+        impact="serious",
+        help="Insufficient contrast",
+        targets=["#a"],
+        route="/",
+        viewport="desktop",
+        theme="light",
+    )
+    diff = diff_accessibility([base_v], [cand_v], baseline_available=True, candidate_scanned=True)
+    assert diff.new_violations == []
+    assert len(diff.preexisting_violations) == 1
+    assert diff.preexisting_violations[0].targets == ["#a"]
+    assert len(diff.resolved_violations) == 1
+    assert diff.resolved_violations[0].targets == ["#b"]
+    assert diff.blocking_new_violations == 0
+
+    # Incomplete scan still blocks when keyboard checks failed
+    inc = diff_accessibility([], [], candidate_scanned=False, keyboard_checks_failed=2)
+    assert inc.scan_complete is False
+    assert inc.blocking_new_violations == 2
+
+    # Merging identical new violations across browsers counts unique blocking fingerprints (1:1 unit)
+    new_v = AccessibilityViolation(
+        rule_id="button-name",
+        impact="critical",
+        help="Buttons must have discernible text",
+        targets=["#save"],
+        route="/",
+        viewport="desktop",
+        theme="light",
+    )
+    d1 = diff_accessibility([], [new_v], baseline_available=True, candidate_scanned=True)
+    d2 = diff_accessibility([], [new_v], baseline_available=True, candidate_scanned=True)
+    merged = merge_accessibility_diffs([d1, d2])
+    assert len(merged.new_violations) == 1
+    assert merged.blocking_new_violations == 1
+
+
+def test_review_fixes_incomparable_and_corrupt_one_sided_png():
+    a = make_solid_png(24, 48, (10, 20, 30, 255))
+    b = make_solid_png(48, 24, (10, 20, 30, 255))
+    res = compare_screenshots(a, b)
+    assert res.classification is VisualDiffClassification.INCOMPARABLE
+    assert res.changed_pixels is None
+    assert res.changed_ratio is None
+    assert res.changed_percent is None
+
+    # Valid IHDR header with no IDAT/image data must be rejected on one-sided routes
+    import struct, zlib
+    ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 6, 0, 0, 0)
+    crc = zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF
+    header_only_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + struct.pack(">I", crc)
+    with pytest.raises(ArtifactValidationError):
+        compare_screenshots(None, header_only_png, is_new_route=True)
+    with pytest.raises(ArtifactValidationError):
+        compare_screenshots(header_only_png, None, is_removed_route=True)
+
+
+def test_review_fixes_planner_nextjs_layout_rename_caps_matrix_and_provider(monkeypatch):
+    # Next.js layout file must NOT generate a /settings/layout route
+    plan_next = plan_visual_verification(
+        repo="acme/next-app",
+        changed_files=[{"filename": "app/settings/layout.tsx", "status": "modified"}],
+        repo_files=["package.json", "app/settings/layout.tsx", "app/settings/page.tsx"],
+        package_jsons={"package.json": {"dependencies": {"next": "15.0.0", "react": "19.0.0"}}},
+    )
+    assert "/settings/layout" not in plan_next.affected_routes
+
+    # Renamed page schedules baseline coverage for old route too
+    plan_rename = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[{"filename": "web/src/pages/new.tsx", "previous_filename": "web/src/pages/old.tsx", "status": "renamed"}],
+        repo_files=["web/package.json", "web/src/pages/new.tsx"],
+        package_jsons={"web/package.json": {"dependencies": {"react": "19.0.0"}}},
+    )
+    assert "/old" in plan_rename.removed_routes
+    assert "/old" in plan_rename.affected_routes
+    assert any(s.route == "/old" for s in plan_rename.scenarios)
+    assert any(s.route == "/new" for s in plan_rename.scenarios)
+
+    # max_scenarios omitting a required scenario marks plan out-of-budget / incomplete
+    cfg_cap = VisualVerificationConfig(max_scenarios=1, viewports=["desktop"], themes="light")
+    plan_cap = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[
+            {"filename": "web/src/pages/alpha.tsx", "status": "added"},
+            {"filename": "web/src/pages/beta.tsx", "status": "added"},
+        ],
+        repo_files=["web/package.json", "web/src/pages/alpha.tsx", "web/src/pages/beta.tsx"],
+        package_jsons={"web/package.json": {"dependencies": {"react": "19.0.0"}}},
+        config=cfg_cap,
+    )
+    assert plan_cap.expected_resources.within_budget is False
+    assert len(plan_cap.omitted_required_scenarios) == 1
+
+    # Firefox-only and tablet-only policies retain required coverage
+    cfg_ff = VisualVerificationConfig(browsers=["firefox"], viewports=["tablet"], themes="light")
+    plan_ff = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[{"filename": "web/src/pages/alpha.tsx", "status": "modified"}],
+        repo_files=["web/package.json", "web/src/pages/alpha.tsx"],
+        package_jsons={"web/package.json": {"dependencies": {"react": "19.0.0"}}},
+        config=cfg_ff,
+    )
+    assert len(plan_ff.required_coverage) >= 1
+    assert plan_ff.required_coverage[0].browser == "firefox"
+    assert plan_ff.required_coverage[0].viewport.name == "tablet"
+
+    # Preferred provider uses router eligibility checks (missing Vercel credentials -> not capable)
+    for var in ("VERCEL_TOKEN", "VERCEL_API_TOKEN", "VERCEL_OIDC_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    plan_prov = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[{"filename": "web/src/pages/alpha.tsx", "status": "modified"}],
+        repo_files=["web/package.json"],
+        preferred_provider="vercel_sandbox",
+    )
+    assert plan_prov.selected_provider == "vercel_sandbox"
+    assert plan_prov.provider_execution_capable is False
+
+
+def test_review_fixes_config_conflict_and_gate_edge_cases():
+    # enabled=False + mode='enforce' must be rejected
+    with pytest.raises(ValueError, match="Conflicting"):
+        VisualVerificationConfig(enabled=False, mode="enforce")
+
+    # NOT_APPLICABLE from mode=off must NOT exempt enforce gate
+    off_rep = VisualVerificationReport(
+        report_id="visrep-off",
+        repo="acme/web-app",
+        pr_number=1,
+        revision=_revision(),
+        policy_mode=VisualPolicyMode.OFF,
+        status=VisualVerificationStatus.NOT_APPLICABLE,
+        coverage=VisualCoverageSummary(surface_coverage={"status": "disabled_policy_off"}),
+    )
+    d_off = evaluate_gate(head_sha=HEAD_SHA, verification_level="full", visual_verification=off_rep, visual_policy_mode="enforce")
+    assert d_off.status is GateStatus.VERIFICATION_INCOMPLETE
+
+    # Stale NOT_APPLICABLE must NOT exempt enforce gate
+    stale_na = VisualVerificationReport(
+        report_id="visrep-stale-na",
+        repo="acme/web-app",
+        pr_number=1,
+        revision=_revision(head_sha=HEAD_SHA_2),
+        policy_mode=VisualPolicyMode.ENFORCE,
+        status=VisualVerificationStatus.NOT_APPLICABLE,
+        coverage=VisualCoverageSummary(surface_coverage={"status": "skipped_non_ui"}),
+    )
+    d_stale = evaluate_gate(head_sha=HEAD_SHA, verification_level="full", visual_verification=stale_na, visual_policy_mode="enforce")
+    assert d_stale.status is GateStatus.STALE
+
+    # MERGE_BASE strategy freshness checks target base_sha (not merge_base_sha)
+    mb_rev = RevisionIdentity(
+        repo="acme/web-app",
+        base_sha=BASE_SHA,
+        merge_base_sha="9" * 40,
+        head_sha=HEAD_SHA,
+        comparison_strategy=ComparisonStrategy.MERGE_BASE,
+    )
+    mb_rep = VisualVerificationReport(
+        report_id="visrep-mb",
+        repo="acme/web-app",
+        pr_number=1,
+        revision=mb_rev,
+        policy_mode=VisualPolicyMode.ENFORCE,
+        status=VisualVerificationStatus.PASSED,
+        coverage=VisualCoverageSummary(required_planned=1, required_completed=1),
+    )
+    d_mb = evaluate_gate(
+        head_sha=HEAD_SHA,
+        verification_level="full",
+        visual_verification=mb_rep,
+        visual_policy_mode="enforce",
+        current_base_sha=BASE_SHA,
+    )
+    assert d_mb.status is GateStatus.MERGE_READY
+
+    # Approval matches PR head_sha even when comparison_strategy is merge_candidate
+    mc_rev = RevisionIdentity(
+        repo="acme/web-app",
+        base_sha=BASE_SHA,
+        head_sha=HEAD_SHA,
+        merge_candidate_sha="8" * 40,
+        comparison_strategy=ComparisonStrategy.MERGE_CANDIDATE,
+    )
+    mc_rep = VisualVerificationReport(
+        report_id="visrep-mc",
+        repo="acme/web-app",
+        pr_number=77,
+        revision=mc_rev,
+        policy_mode=VisualPolicyMode.ENFORCE,
+        status=VisualVerificationStatus.APPROVAL_REQUIRED,
+        coverage=VisualCoverageSummary(required_planned=1, required_completed=1),
+    )
+    mc_rep.evidence_digest = mc_rep.compute_evidence_digest()
+    save_visual_report(store, mc_rep)
+    approved_mc = record_visual_approval(
+        store,
+        repo="acme/web-app",
+        pr_number=77,
+        head_sha=HEAD_SHA,
+        approved_by="reviewer",
+        expected_baseline_sha=BASE_SHA,
+        expected_evidence_digest=mc_rep.evidence_digest,
+    )
+    assert approved_mc.has_valid_approval() is True
+
+
+def test_review_fixes_analyzer_malformed_scores_and_reporting_check_patch():
+    from design.visual.analyzer import run_visual_intelligence_analysis
+
+    async def _bad_llm(*_args, **_kwargs):
+        return '{"summary": "ok", "scores": {"consistency": "n/a"}}'
+
+    res, findings = asyncio.run(
+        run_visual_intelligence_analysis(
+            pr_context={"repo": "acme/web-app", "pr_number": 1, "sha": HEAD_SHA, "base_sha": BASE_SHA},
+            checkpoints=[],
+            scenario_results=[],
+            accessibility=AccessibilityDiff(scan_complete=True),
+            browser_errors=[],
+            ui_files=[],
+            vision_enabled=True,
+            llm_call=_bad_llm,
+        )
+    )
+    assert res.available is False
+    assert findings == []
+
+    # Check Run publication HTTP 500 returns empty conclusion (never false 'success')
+    rep = VisualVerificationReport(
+        report_id="visrep-500",
+        repo="acme/web-app",
+        pr_number=2,
+        revision=_revision(),
+        policy_mode=VisualPolicyMode.ENFORCE,
+        status=VisualVerificationStatus.PASSED,
+        coverage=VisualCoverageSummary(required_planned=1, required_completed=1),
+    )
+    rep.evidence_digest = rep.compute_evidence_digest()
+
+    class _FakeResp:
+        def __init__(self, code: int, payload: Any = None):
+            self.status_code = code
+            self._payload = payload
+            self.content = b"{}" if payload is not None else b""
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class _FailClient:
+        async def get(self, url, **_kw):
+            if "comments" in url:
+                return _FakeResp(200, [])
+            return _FakeResp(200, {"check_runs": []})
+
+        async def post(self, url, **_kw):
+            if "comments" in url:
+                return _FakeResp(201, {"html_url": "https://github.com/acme/web-app/pull/2#issuecomment-1"})
+            return _FakeResp(500, {"message": "internal error"})
+
+        async def patch(self, url, **_kw):
+            return _FakeResp(500, {})
+
+    _, cid, conc = asyncio.run(
+        publish_visual_report(
+            _FailClient(),  # type: ignore[arg-type]
+            report=rep,
+            headers={"Authorization": "Bearer test"},
+        )
+    )
+    assert cid is None
+    assert conc == ""
+
+
+def test_review_fixes_runner_cache_corruption_and_retry_timeout():
+    cache = BaselineCache()
+    cache._mem["corrupt-key"] = '{"checkpoints": [null]}'
+    assert cache.get("corrupt-key") is None
+
+    # Retry TimeoutError retains first attempt evidence instead of raising
+    calls = {"n": 0}
+    plan = plan_visual_verification(
+        repo="acme/web-app",
+        changed_files=[{"filename": "web/src/pages/home.tsx", "status": "modified"}],
+        repo_files=["web/package.json"],
+        config=VisualVerificationConfig(viewports=["desktop"], themes="light"),
+    )
+
+    async def _flaky_timeout_exec(role, sha, targets, _sc, _pl):
+        calls["n"] += 1
+        if role == "candidate" and calls["n"] > 2:
+            raise TimeoutError("sandbox hung on retry")
+        out = {}
+        for t in targets:
+            out[t.target_id] = RevisionTargetResult(
+                target_id=t.target_id,
+                scenario_id=t.scenario_id,
+                route=t.route,
+                viewport=t.viewport.name,
+                width=t.viewport.width,
+                height=t.viewport.height,
+                theme=t.theme,
+                browser=t.browser,
+                outcome=TestOutcomeClass.DETERMINISTIC_FAILURE if role == "candidate" else TestOutcomeClass.PASSED,
+                failure_reason="button broken" if role == "candidate" else "",
+                accessibility_complete=True,
+            )
+        return RevisionRunOutput(role=role, sha=sha, provider="local", build_succeeded=True, targets=out)
+
+    runner = DualRevisionRunner(executor=_flaky_timeout_exec, max_retries=1)
+    _, cand = asyncio.run(runner.execute(plan=plan, revision=_revision(), allow_parallel=False))
+    first_res = next(iter(cand.targets.values()))
+    assert first_res.attempts == 2
+    assert "retry timed out" in first_res.failure_reason.lower()

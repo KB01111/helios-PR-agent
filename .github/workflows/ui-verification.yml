@@ -13,6 +13,8 @@ on:
       - "web/**"
       - "src/**"
       - "e2e/**"
+      - "index.html"
+      - "vite.config.ts"
       - "playwright.config.ts"
       - "package.json"
       - "package-lock.json"
@@ -23,6 +25,8 @@ on:
       - "web/**"
       - "src/**"
       - "e2e/**"
+      - "index.html"
+      - "vite.config.ts"
       - "playwright.config.ts"
   workflow_dispatch:
 

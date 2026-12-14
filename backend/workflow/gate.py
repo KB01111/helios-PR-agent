@@ -261,9 +261,11 @@ def evaluate_gate(
         ).strip().upper()
         v_rev = _get(visual_verification, "revision", None)
         v_head = str(_get(v_rev, "head_sha", "") or _get(visual_verification, "head_sha", "") or "").strip()
-        v_base = str(
-            (getattr(v_rev, "effective_baseline_sha", None) if v_rev is not None else None)
-            or _get(v_rev, "base_sha", "")
+        # Compare the recorded target-branch tip SHA (base_sha / target_base_sha) against the live target tip.
+        # Keep effective_baseline_sha strictly for capture provenance and approval matching.
+        v_target_base = str(
+            _get(v_rev, "base_sha", "")
+            or _get(visual_verification, "target_base_sha", "")
             or _get(visual_verification, "baseline_sha", "")
             or ""
         ).strip()
@@ -291,20 +293,36 @@ def evaluate_gate(
             if hasattr(visual_verification, "blocking_findings")
             else [f for f in (_get(visual_verification, "findings", []) or []) if _get(f, "blocking", False)]
         )
+        v_report_policy = str(
+            getattr(_get(visual_verification, "policy_mode", ""), "value", _get(visual_verification, "policy_mode", ""))
+            or ""
+        ).strip().lower()
+        v_plan = _get(visual_verification, "plan", None)
+        v_surface_cov = _get(v_cov, "surface_coverage", None) if v_cov is not None else None
+        v_surface_status = str(_get(v_surface_cov, "status", "") if v_surface_cov is not None else "").strip().lower()
+        v_verified_non_ui = (
+            v_report_policy != "off"
+            and v_surface_status != "disabled_policy_off"
+            and (
+                bool(_get(v_plan, "skipped_non_ui", False))
+                if v_plan is not None
+                else (v_surface_status == "skipped_non_ui" or bool(_get(visual_verification, "verified_non_ui", False)))
+            )
+        )
 
-        # Head or base SHA drift invalidates visual evidence
+        # Head or target-branch base SHA drift invalidates visual evidence (including NOT_APPLICABLE reports).
         v_stale = (
             v_status == "STALE"
             or (bool(v_head) and v_head.lower() != str(head_sha).lower())
-            or (bool(current_base_sha) and bool(v_base) and v_base.lower() != str(current_base_sha).lower())
+            or (bool(current_base_sha) and bool(v_target_base) and v_target_base.lower() != str(current_base_sha).lower())
         )
 
-        if v_status == "NOT_APPLICABLE":
-            pass
-        elif vis_mode == "advisory":
+        if vis_mode == "advisory":
             # Advisory mode preserves non-blocking design-review behavior and surfaces warnings only.
             if v_stale:
                 warnings.append("visual_verification_stale")
+            elif v_status == "NOT_APPLICABLE":
+                pass
             elif v_status == "FAILED":
                 warnings.append(f"visual_verification_failed ({len(v_blocking_findings)} finding(s))")
             elif v_status == "INCOMPLETE" or not v_mandatory_complete:
@@ -312,14 +330,23 @@ def evaluate_gate(
             elif v_status == "APPROVAL_REQUIRED" and not v_approved:
                 warnings.append("visual_changes_pending_human_review")
         elif vis_mode == "enforce":
-            # Enforce mode fails closed on stale, failed, incomplete, or unapproved visual evidence.
+            # Enforce mode fails closed on stale, unverified NOT_APPLICABLE, failed, incomplete, or unapproved evidence.
             if v_stale:
                 stale = True
                 blockers.append(GateBlocker(
                     code="visual_evidence_stale",
                     text="visual verification evidence is stale for the current head/base revision",
-                    evidence_ids=[x for x in (v_head, v_base) if x],
+                    evidence_ids=[x for x in (v_head, v_target_base) if x],
                 ))
+            elif v_status == "NOT_APPLICABLE":
+                if not v_verified_non_ui:
+                    verification_incomplete = True
+                    if "visual_verification_missing" not in incomplete:
+                        incomplete.append("visual_verification_missing")
+                    blockers.append(GateBlocker(
+                        code="visual_verification_missing",
+                        text="visual verification was disabled (mode: off) and did not verify this PR as non-UI",
+                    ))
             elif v_status == "PENDING":
                 waiting_ci = True
                 blockers.append(GateBlocker(

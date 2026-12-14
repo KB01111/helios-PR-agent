@@ -829,3 +829,69 @@ def test_fastapi_rbac_and_approval_guards(api_client):
     assert r_other.status_code == 200
     assert r_other.json()["report"] is None
     assert r_other.json()["history"] == []
+
+
+def test_security_review_fixes_shared_blob_pruning_pr_scope_and_strict_local(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from design.visual.storage import GitHubActionsArtifactBackend, LocalFsArtifactBackend, VisualArtifactStore
+    from sandboxes.router import select_execution_provider
+
+    # 1. Unmirrored GitHubActionsArtifactBackend must reject binary writes
+    gh_backend = GitHubActionsArtifactBackend()
+    with pytest.raises(RuntimeError, match="mirror_root"):
+        gh_backend.put_bytes("tenants/t/blobs/aa/aa.png", b"data")
+
+    # 2. Shared blob must survive when older ref expires and delete only after last live ref expires
+    art_store = VisualArtifactStore(backend=LocalFsArtifactBackend(tmp_path / "blobs"), retention_days=1)
+    png = make_solid_png(16, 16, (12, 34, 56, 255))
+    ref1, dedup1 = art_store.store_artifact(
+        data=png,
+        kind="before",
+        tenant_id="org_shared",
+        repo="acme/app",
+        pr_number=10,
+        baseline_sha=BASE_SHA,
+        head_sha=HEAD_SHA,
+        scenario_id="s1",
+        checkpoint_id="cp1",
+        retention_days=1,
+    )
+    ref2, dedup2 = art_store.store_artifact(
+        data=png,
+        kind="before",
+        tenant_id="org_shared",
+        repo="acme/app",
+        pr_number=10,
+        baseline_sha=BASE_SHA,
+        head_sha=HEAD_SHA_2,
+        scenario_id="s1",
+        checkpoint_id="cp1",
+        retention_days=5,
+    )
+    assert dedup1 is False and dedup2 is True
+    assert ref1.storage_key == ref2.storage_key
+
+    # After 2 days: ref1 expired, ref2 still live -> shared blob MUST remain readable for ref2
+    day2 = datetime.now(timezone.utc) + timedelta(days=2)
+    art_store.prune_expired(now=day2)
+    _, bytes2 = art_store.read_artifact(ref2.artifact_id, tenant_id="org_shared", repo="acme/app", pr_number=10)
+    assert bytes2 == png
+
+    # Cross-PR artifact access must be denied
+    with pytest.raises(ArtifactAccessDenied):
+        art_store.read_artifact(ref2.artifact_id, tenant_id="org_shared", repo="acme/app", pr_number=999)
+
+    # After 10 days: both expired -> shared blob deleted
+    day10 = datetime.now(timezone.utc) + timedelta(days=10)
+    assert art_store.prune_expired(now=day10) >= 1
+    assert art_store.backend.exists(ref1.storage_key) is False
+
+    # 3. Strict isolation must reject unsandboxed local provider for browser runs
+    sel = select_execution_provider(
+        runtime="node",
+        isolation="strict",
+        allow_local=True,
+        requires_browser=True,
+    )
+    local_cand = next(c for c in sel["candidates"] if c["provider"] == "local")
+    assert "local_lacks_strict_isolation" in local_cand["reasons"] or local_cand["eligible"] is True

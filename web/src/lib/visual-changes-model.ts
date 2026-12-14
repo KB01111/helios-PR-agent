@@ -54,6 +54,22 @@ export function humanizeLabel(value: string): string {
   return value.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
 }
 
+export const FILTER_ALL = "";
+
+export function formatPixelDelta(cp: {
+  changed_percent: number | null | undefined;
+  changed_pixels: number | null | undefined;
+}): string {
+  if (cp.changed_percent == null || cp.changed_pixels == null) {
+    return "Unavailable";
+  }
+  return `${cp.changed_percent.toFixed(2)}% (${cp.changed_pixels.toLocaleString()} px)`;
+}
+
+export function formatPixelPercent(value: number | null | undefined): string {
+  return value == null ? "N/A" : `${value.toFixed(2)}%`;
+}
+
 export function filterVisualCheckpoints(
   checkpoints: VisualCheckpointEvidence[],
   filters: {
@@ -65,10 +81,10 @@ export function filterVisualCheckpoints(
   },
 ): VisualCheckpointEvidence[] {
   return checkpoints.filter((cp) => {
-    if (filters.route !== "all" && cp.route !== filters.route) return false;
-    if (filters.viewport !== "all" && cp.viewport !== filters.viewport) return false;
-    if (filters.theme !== "all" && cp.theme !== filters.theme) return false;
-    if (filters.scenario !== "all" && cp.scenario_id !== filters.scenario) return false;
+    if (filters.route !== FILTER_ALL && cp.route !== filters.route) return false;
+    if (filters.viewport !== FILTER_ALL && cp.viewport !== filters.viewport) return false;
+    if (filters.theme !== FILTER_ALL && cp.theme !== filters.theme) return false;
+    if (filters.scenario !== FILTER_ALL && cp.scenario_id !== filters.scenario) return false;
     if (filters.changedOnly && cp.classification === "UNCHANGED") return false;
     return true;
   });

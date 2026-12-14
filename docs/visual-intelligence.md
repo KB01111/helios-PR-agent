@@ -71,8 +71,8 @@ python -m pytest backend/tests -q
 ### Run Real Playwright UI Dogfooding & Collect Visual Evidence
 
 ```bash
-# Install Playwright Chromium once
-cd web && npx playwright install chromium
+# Install Playwright Chromium once (subshell keeps cwd at repository root)
+(cd web && npx playwright install chromium)
 
 # Run Helios Web Dashboard Playwright suite (Desktop 1440x900 + Mobile 390x844)
 npm run test:ui:web
@@ -100,7 +100,7 @@ Generated before/after/diff evidence from the real CSS change acceptance test is
 
 - **Unprivileged execution:** `permissions: contents: read`, `persist-credentials: false`, zero production secrets or GitHub write tokens exposed to PR code.
 - **Artifact preservation:** Uploads Playwright HTML reports, screenshots, diffs, and failure traces with `if: always()` (14-day retention).
-- **Trusted enforcement path:** Operators enable `visual_verification.mode: enforce` in base-branch `.pragent.yaml` and configure branch protection / rulesets to require `Helios / Visual Verification` (audited read-only by the Branch Protection Enforcement Assistant; never mutated without explicit `admin_authorized=True`).
+- **Trusted enforcement path:** Operators enable `visual_verification.mode: enforce` via the Settings dashboard (`PUT /repos/{owner}/{name}/visual/config`, which takes precedence) or base-branch `.pragent.yaml` fallback, and configure branch protection / rulesets to require `Helios / Visual Verification` (published by the backend verification & approval paths and evaluated by the enforced merge gate; audited read-only by the Branch Protection Enforcement Assistant and never mutated without explicit `admin_authorized=True`).
 
 ---
 
@@ -110,7 +110,7 @@ Generated before/after/diff evidence from the real CSS change acceptance test is
 | --- | --- |
 | Cloud sandbox visual capture | `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` (Vercel Sandbox) **or** `UPSTASH_BOX_API_KEY` (Upstash Box) |
 | Object storage (recommended for production) | Cloudflare R2 or S3-compatible bucket: `HELIOS_R2_ENDPOINT`, `HELIOS_R2_BUCKET`, `HELIOS_R2_ACCESS_KEY_ID`, `HELIOS_R2_SECRET_ACCESS_KEY` (falls back to `HELIOS_VISUAL_ARTIFACT_DIR` local FS) |
-| Short-lived signed URLs | `HELIOS_VISUAL_SIGNING_SECRET` (falls back to `BACKEND_API_TOKEN`) |
+| Authenticated artifact downloads | Standard tenant-scoped Bearer / Clerk session authentication on `GET /repos/{owner}/{name}/pulls/{pr_number}/visual/artifacts/{artifact_id}` (with optional HMAC signing helpers using `HELIOS_VISUAL_SIGNING_SECRET` / `BACKEND_API_TOKEN` for backend integrations) |
 | Optional AI visual analysis | Configured LLM provider API key (`OPENROUTER_API_KEY`, etc.) with multimodal vision support |
 | Local / CI Playwright execution | Node 22+, Playwright Chromium (`npx playwright install chromium`) |
 

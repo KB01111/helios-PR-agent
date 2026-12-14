@@ -23,6 +23,7 @@ Safety & epistemic invariants:
 from __future__ import annotations
 
 import base64
+import math
 import json
 from typing import Any, Callable
 
@@ -116,7 +117,7 @@ def prioritize_checkpoints_for_vision(
             rank = 3
         elif cp.classification is VisualDiffClassification.UNCHANGED:
             rank = 4
-        return (rank, -cp.changed_ratio, cp.evidence_id)
+        return (rank, -(cp.changed_ratio if cp.changed_ratio is not None else 0.0), cp.evidence_id)
 
     ranked = sorted(checkpoints, key=_priority)
     # Only send views that actually have images or changes when possible
@@ -124,6 +125,7 @@ def prioritize_checkpoints_for_vision(
         c for c in ranked
         if c.classification is not VisualDiffClassification.UNCHANGED
         or any(not a.passed for a in c.assertions)
+        or any(not e.intentional for e in c.browser_errors)
         or (c.accessibility and c.accessibility.new_violations)
     ]
     selected = changed_or_failing[:max_views] if changed_or_failing else ranked[: min(1, max_views)]
@@ -161,10 +163,15 @@ def build_visual_analysis_prompt(
 
     lines += ["", f"Visual checkpoints ({len(checkpoints)} prioritized):"]
     for cp in checkpoints:
+        delta_desc = (
+            f"{cp.changed_percent:.2f}% ({cp.changed_pixels}px)"
+            if cp.changed_percent is not None and cp.changed_pixels is not None
+            else "unavailable (incomparable)"
+        )
         lines.append(
             f"- checkpoint_id={cp.checkpoint_id} | scenario={cp.scenario_id} | route={cp.route} "
             f"| viewport={cp.viewport} ({cp.width}x{cp.height}) | theme={cp.theme} | browser={cp.browser} "
-            f"| classification={cp.classification.value} | changed={cp.changed_percent:.2f}% ({cp.changed_pixels}px)"
+            f"| classification={cp.classification.value} | changed={delta_desc}"
         )
         if cp.classification_reason:
             lines.append(f"  reason: {cp.classification_reason}")
@@ -270,7 +277,7 @@ async def run_visual_intelligence_analysis(
         )
         log_out.append(f"visual-ai: {privacy_note}")
     elif load_artifact_bytes is not None:
-        budget_imgs = max(0, min(6, max_images * 2))
+        budget_imgs = max(0, min(6, max_images))
         for cp in prioritized:
             for label, ref in (("after", cp.after_artifact), ("diff", cp.diff_artifact), ("before", cp.before_artifact)):
                 if len(image_payloads) >= budget_imgs:
@@ -341,81 +348,128 @@ async def run_visual_intelligence_analysis(
             [],
         )
 
-    raw_verdict = str(parsed.get("verdict") or "warn").strip().lower()
-    verdict = raw_verdict if raw_verdict in ("pass", "warn", "fail") else "warn"
-
-    valid_cp_ids = {c.checkpoint_id for c in checkpoints}
-    advisory_obs: list[dict[str, Any]] = []
-    advisory_findings: list[VisualFinding] = []
-    for idx, obs in enumerate(parsed.get("advisory_observations") or []):
-        if not isinstance(obs, dict):
-            continue
-        msg = str(obs.get("message") or "").strip()
-        if not msg:
-            continue
-        cp_id = str(obs.get("checkpoint_id") or "").strip()
-        if cp_id and cp_id not in valid_cp_ids:
-            cp_id = ""
-        sev = str(obs.get("severity") or "low").strip().lower()
-        if sev not in ("critical", "high", "medium", "low"):
-            sev = "low"
-        entry = {
-            "severity": sev,
-            "area": str(obs.get("area") or "consistency").strip().lower(),
-            "checkpoint_id": cp_id,
-            "message": _clip(msg, 600),
-            "suggestion": _clip(str(obs.get("suggestion") or ""), 500),
-        }
-        advisory_obs.append(entry)
-        # Subjective AI observations are ALWAYS non-blocking advisory unless independently validated.
-        advisory_findings.append(
-            VisualFinding(
-                finding_id=f"vis-ai-{idx + 1}",
-                kind="design_advisory",
-                severity=sev,  # type: ignore[arg-type]
-                blocking=False,
-                confirmed_deterministic=False,
-                title=f"Visual advisory ({entry['area']}): {_clip(msg, 80)}",
-                message=entry["message"],
-                suggestion=entry["suggestion"],
-                checkpoint_id=cp_id,
-                validation_state=ValidationState.UNVERIFIED.value,
-                source="vision-llm",
-            )
+    def _unavailable(reason: str) -> tuple[VisualAnalysisResult, list[VisualFinding]]:
+        return (
+            VisualAnalysisResult(
+                available=False,
+                vision_used=bool(image_payloads),
+                verdict="unavailable",
+                fallback_reason=reason,
+                prompt_injection_detected=injection_detected,
+            ),
+            [],
         )
 
-    raw_scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
-    scores = {
-        k: max(0, min(100, int(raw_scores.get(k, 0) or 0)))
-        for k in ("consistency", "accessibility", "responsiveness")
-    }
-    raw_score = parsed.get("score")
-    try:
-        score = max(0, min(100, int(round(float(raw_score))))) if raw_score is not None else 0
-    except (TypeError, ValueError):
-        score = 0
+    def _parse_bounded_score(value: Any, *, field_name: str) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, bool):
+            raise ValueError(f"boolean not allowed for {field_name}")
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError(f"non-finite value for {field_name}")
+        return max(0, min(100, int(round(num))))
 
-    result = VisualAnalysisResult(
-        available=True,
-        vision_used=bool(image_payloads),
-        fallback_reason=privacy_note,
-        verdict=verdict,  # type: ignore[arg-type]
-        summary=_clip(str(parsed.get("summary") or "").strip(), 1500),
-        matches_pr_intent=parsed.get("matches_pr_intent") if isinstance(parsed.get("matches_pr_intent"), bool) else None,
-        intent_assessment=_clip(str(parsed.get("intent_assessment") or ""), 600),
-        layout_coherence=_clip(str(parsed.get("layout_coherence") or ""), 600),
-        responsive_assessment=_clip(str(parsed.get("responsive_assessment") or ""), 600),
-        clipping_or_overlap=[_clip(str(x), 300) for x in (parsed.get("clipping_or_overlap") or [])[:6]],
-        unexpected_changes=[_clip(str(x), 300) for x in (parsed.get("unexpected_changes") or [])[:6]],
-        deterministic_confirmed=[_clip(str(x), 300) for x in (parsed.get("deterministic_confirmed") or [])[:8]],
-        advisory_observations=advisory_obs[:8],
-        wins=[_clip(str(w), 300) for w in (parsed.get("wins") or [])[:6]],
-        images_analyzed=len(image_payloads),
-        score=score,
-        scores=scores,
-        prompt_injection_detected=injection_detected,
-    )
-    return result, advisory_findings
+    def _normalize_str_list(value: Any, *, field_name: str, limit: int, max_len: int) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"expected list for {field_name}")
+        return [_clip(str(x), max_len) for x in value[:limit]]
+
+    try:
+        raw_obs = parsed.get("advisory_observations")
+        if raw_obs is not None and not isinstance(raw_obs, list):
+            raise ValueError("advisory_observations must be a list")
+
+        raw_scores_val = parsed.get("scores")
+        if raw_scores_val is not None and not isinstance(raw_scores_val, dict):
+            raise ValueError("scores must be an object")
+        raw_scores = raw_scores_val or {}
+        scores = {
+            k: _parse_bounded_score(raw_scores.get(k), field_name=f"scores.{k}")
+            for k in ("consistency", "accessibility", "responsiveness")
+        }
+        score = _parse_bounded_score(parsed.get("score"), field_name="score")
+
+        clipping_or_overlap = _normalize_str_list(
+            parsed.get("clipping_or_overlap"), field_name="clipping_or_overlap", limit=6, max_len=300
+        )
+        unexpected_changes = _normalize_str_list(
+            parsed.get("unexpected_changes"), field_name="unexpected_changes", limit=6, max_len=300
+        )
+        deterministic_confirmed = _normalize_str_list(
+            parsed.get("deterministic_confirmed"), field_name="deterministic_confirmed", limit=8, max_len=300
+        )
+        wins = _normalize_str_list(parsed.get("wins"), field_name="wins", limit=6, max_len=300)
+
+        raw_verdict = str(parsed.get("verdict") or "warn").strip().lower()
+        verdict = raw_verdict if raw_verdict in ("pass", "warn", "fail") else "warn"
+
+        valid_cp_ids = {c.checkpoint_id for c in checkpoints}
+        advisory_obs: list[dict[str, Any]] = []
+        advisory_findings: list[VisualFinding] = []
+        for idx, obs in enumerate(raw_obs or []):
+            if not isinstance(obs, dict):
+                continue
+            msg = str(obs.get("message") or "").strip()
+            if not msg:
+                continue
+            cp_id = str(obs.get("checkpoint_id") or "").strip()
+            if cp_id and cp_id not in valid_cp_ids:
+                cp_id = ""
+            sev = str(obs.get("severity") or "low").strip().lower()
+            if sev not in ("critical", "high", "medium", "low"):
+                sev = "low"
+            entry = {
+                "severity": sev,
+                "area": str(obs.get("area") or "consistency").strip().lower(),
+                "checkpoint_id": cp_id,
+                "message": _clip(msg, 600),
+                "suggestion": _clip(str(obs.get("suggestion") or ""), 500),
+            }
+            advisory_obs.append(entry)
+            # Subjective AI observations are ALWAYS non-blocking advisory unless independently validated.
+            advisory_findings.append(
+                VisualFinding(
+                    finding_id=f"vis-ai-{idx + 1}",
+                    kind="design_advisory",
+                    severity=sev,  # type: ignore[arg-type]
+                    blocking=False,
+                    confirmed_deterministic=False,
+                    title=f"Visual advisory ({entry['area']}): {_clip(msg, 80)}",
+                    message=entry["message"],
+                    suggestion=entry["suggestion"],
+                    checkpoint_id=cp_id,
+                    validation_state=ValidationState.UNVERIFIED.value,
+                    source="vision-llm",
+                )
+            )
+
+        result = VisualAnalysisResult(
+            available=True,
+            vision_used=bool(image_payloads),
+            fallback_reason=privacy_note,
+            verdict=verdict,  # type: ignore[arg-type]
+            summary=_clip(str(parsed.get("summary") or "").strip(), 1500),
+            matches_pr_intent=parsed.get("matches_pr_intent") if isinstance(parsed.get("matches_pr_intent"), bool) else None,
+            intent_assessment=_clip(str(parsed.get("intent_assessment") or ""), 600),
+            layout_coherence=_clip(str(parsed.get("layout_coherence") or ""), 600),
+            responsive_assessment=_clip(str(parsed.get("responsive_assessment") or ""), 600),
+            clipping_or_overlap=clipping_or_overlap,
+            unexpected_changes=unexpected_changes,
+            deterministic_confirmed=deterministic_confirmed,
+            advisory_observations=advisory_obs[:8],
+            wins=wins,
+            images_analyzed=len(image_payloads),
+            score=score,
+            scores=scores,
+            prompt_injection_detected=injection_detected,
+        )
+        return result, advisory_findings
+    except (TypeError, ValueError, KeyError) as exc:
+        log_out.append(f"visual-ai: malformed model response ({exc}); preserving deterministic evidence.")
+        return _unavailable("Vision model returned malformed fields; deterministic evidence preserved.")
 
 
 def build_validator_evidence_for_findings(

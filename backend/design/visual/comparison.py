@@ -35,10 +35,10 @@ class ArtifactValidationError(ValueError):
 
 @dataclass
 class PixelDiffResult:
-    changed_pixels: int
+    changed_pixels: int | None
     total_pixels: int
-    changed_ratio: float
-    changed_percent: float
+    changed_ratio: float | None
+    changed_percent: float | None
     before_dimensions: tuple[int, int] | None
     after_dimensions: tuple[int, int] | None
     dimensions_match: bool
@@ -161,9 +161,20 @@ def _decode_png_stdlib(data: bytes) -> tuple[int, int, bytearray]:
         pos = chunk_end + 4
     bpp = 4 if color_type == 6 else 3
     stride = width * bpp
-    raw = zlib.decompress(bytes(idat))
-    if len(raw) < height * (stride + 1):
-        raise ArtifactValidationError("Decompressed PNG payload is truncated.")
+    expected_inflated = height * (stride + 1)
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(bytes(idat), expected_inflated + 1)
+        if not decompressor.unconsumed_tail:
+            tail = decompressor.flush()
+            if tail:
+                raw += tail
+    except zlib.error as exc:
+        raise ArtifactValidationError(f"Invalid PNG compressed payload ({type(exc).__name__}).") from exc
+    if decompressor.unconsumed_tail or len(raw) > expected_inflated:
+        raise ArtifactValidationError("Decompressed PNG payload exceeds expected image size.")
+    if not decompressor.eof or len(raw) != expected_inflated:
+        raise ArtifactValidationError("Decompressed PNG payload is incomplete or has unexpected size.")
     recon = bytearray(height * stride)
     for y in range(height):
         f_type = raw[y * (stride + 1)]
@@ -215,13 +226,15 @@ def _blend(c: int, a: float) -> float:
 def _color_delta(
     img1: bytearray,
     img2: bytearray,
-    k: int,
+    k1: int,
+    k2: int | None = None,
     *,
     y_only: bool = False,
 ) -> float:
     """Mapbox Pixelmatch YIQ perceptual color distance (Kotsarenko & Ramos 2010)."""
-    r1, g1, b1, a1 = img1[k], img1[k + 1], img1[k + 2], img1[k + 3]
-    r2, g2, b2, a2 = img2[k], img2[k + 1], img2[k + 2], img2[k + 3]
+    idx2 = k1 if k2 is None else k2
+    r1, g1, b1, a1 = img1[k1], img1[k1 + 1], img1[k1 + 2], img1[k1 + 3]
+    r2, g2, b2, a2 = img2[idx2], img2[idx2 + 1], img2[idx2 + 2], img2[idx2 + 3]
     if r1 == r2 and g1 == g2 and b1 == b2 and a1 == a2:
         return 0.0
     if a1 < 255:
@@ -293,11 +306,12 @@ def _is_antialiased(
     min_y = 0
     max_x = 0
     max_y = 0
+    center_k = (y1 * width + x1) * 4
     for x in range(x0, x2 + 1):
         for y in range(y0, y2 + 1):
             if x == x1 and y == y1:
                 continue
-            delta = _color_delta(img, img, (y * width + x) * 4, y_only=True)
+            delta = _color_delta(img, img, center_k, (y * width + x) * 4, y_only=True)
             if delta == 0.0:
                 zeroes += 1
                 if zeroes > 2:
@@ -406,7 +420,8 @@ def compare_screenshots(
         )
 
     if before_png is None and after_png is not None:
-        after_dims = validate_png_bytes(after_png)
+        w2, h2, _ = decode_png_rgba(after_png)
+        after_dims = (w2, h2)
         if is_new_route:
             return PixelDiffResult(
                 changed_pixels=0,
@@ -432,7 +447,8 @@ def compare_screenshots(
         )
 
     if before_png is not None and after_png is None:
-        before_dims = validate_png_bytes(before_png)
+        w1, h1, _ = decode_png_rgba(before_png)
+        before_dims = (w1, h1)
         if is_removed_route:
             return PixelDiffResult(
                 changed_pixels=0,
@@ -462,12 +478,12 @@ def compare_screenshots(
     w2, h2, buf2 = decode_png_rgba(after_png)
 
     if (w1, h1) != (w2, h2):
-        # Explicitly handle dimension mismatch without silently truncating or faking equality.
+        # Explicitly handle dimension mismatch without silently truncating or fabricating a pixel delta.
         return PixelDiffResult(
-            changed_pixels=abs(w1 * h1 - w2 * h2),
+            changed_pixels=None,
             total_pixels=max(w1 * h1, w2 * h2),
-            changed_ratio=1.0,
-            changed_percent=100.0,
+            changed_ratio=None,
+            changed_percent=None,
             before_dimensions=(w1, h1),
             after_dimensions=(w2, h2),
             dimensions_match=False,

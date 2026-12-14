@@ -101,7 +101,7 @@ test.describe("Helios Web Dashboard Dogfooding", () => {
     await expect(
       panel.getByRole("listbox", { name: "Visual checkpoints" }).getByRole("option", { name: /\/memory/i }),
     ).toBeVisible();
-    await panel.getByRole("combobox", { name: "Filter by viewport" }).selectOption("all");
+    await panel.getByRole("combobox", { name: "Filter by viewport" }).selectOption("");
 
     // Authorized human approval flow bound to SHA & digest
     await panel.getByRole("button", { name: /Approve visual changes/i }).click();
@@ -201,6 +201,15 @@ test.describe("Helios Web Dashboard Dogfooding", () => {
     await expect(panel).toBeVisible();
     await expect(panel.getByTestId("visual-status-pill")).toBeVisible();
     await panel.scrollIntoViewIfNeeded();
+
+    // Wait for every rendered artifact image inside the Visual Changes panel to finish loading
+    // (expired/forbidden frames without an <img> element are treated as already ready).
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="visual-changes-panel"]');
+      if (!el) return false;
+      const imgs = Array.from(el.querySelectorAll("img"));
+      return imgs.every((img) => img.complete && img.naturalWidth > 0);
+    });
 
     const evidenceDir = path.resolve(process.cwd(), "test-results", "visual-evidence", testInfo.project.name);
     await fs.mkdir(evidenceDir, { recursive: true });

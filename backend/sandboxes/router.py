@@ -171,12 +171,21 @@ PROVIDER_CAPABILITIES: dict[str, dict[str, bool]] = {
 }
 
 
+def provider_capabilities(provider: str) -> dict[str, bool]:
+    """Return effective runtime capabilities for ``provider`` (accounting for feature flags)."""
+    name = str(provider or "").strip().lower()
+    caps = dict(PROVIDER_CAPABILITIES.get(name, {}))
+    if name == "codesandbox":
+        verified = (os.environ.get("HELIOS_CODESANDBOX_BROWSER_VERIFIED") or "").strip() == "1"
+        caps["browser_execution"] = verified
+        caps["playwright"] = verified
+        caps["artifact_extraction"] = verified
+    return caps
+
+
 def provider_supports_browser(provider: str) -> bool:
     """True only when ``provider`` has verified browser/Playwright execution & artifact extraction."""
-    name = str(provider or "").strip().lower()
-    if name == "codesandbox":
-        return (os.environ.get("HELIOS_CODESANDBOX_BROWSER_VERIFIED") or "").strip() == "1"
-    caps = PROVIDER_CAPABILITIES.get(name, {})
+    caps = provider_capabilities(provider)
     return bool(caps.get("browser_execution") and caps.get("playwright") and caps.get("artifact_extraction"))
 
 
@@ -238,7 +247,7 @@ def select_execution_provider(
             if not allow_local:
                 eligible = False
                 reasons.append("local_not_allowed")
-            elif isolation_norm == "strict" and not bwrap_active and not requires_browser:
+            elif isolation_norm == "strict" and not bwrap_active:
                 eligible = False
                 reasons.append("local_lacks_strict_isolation")
         elif name == "vercel_sandbox":
@@ -382,7 +391,7 @@ def select_execution_provider(
         "score": winner["score"],
         "candidates": candidates,
         "reasons": [f"selected {winner['provider']} (score {winner['score']})"],
-        "capabilities": dict(PROVIDER_CAPABILITIES.get(winner["provider"], {})),
+        "capabilities": provider_capabilities(winner["provider"]),
         "fallback_reason": "",
     }
 

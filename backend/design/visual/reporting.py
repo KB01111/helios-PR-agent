@@ -44,7 +44,7 @@ VISUAL_COMMENT_MARKER_KEY = "helios-visual-verification"
 
 _STATUS_BADGES: dict[VisualVerificationStatus, str] = {
     VisualVerificationStatus.PASSED: "🟢 Passed",
-    VisualVerificationStatus.PASSED_WITH_CHANGES: "🔵 Passed (expected visual changes)",
+    VisualVerificationStatus.PASSED_WITH_CHANGES: "🔵 Passed (visual changes detected)",
     VisualVerificationStatus.APPROVAL_REQUIRED: "🟠 Visual approval required",
     VisualVerificationStatus.FAILED: "🔴 Regressions detected",
     VisualVerificationStatus.INCOMPLETE: "🟡 Verification incomplete",
@@ -52,6 +52,19 @@ _STATUS_BADGES: dict[VisualVerificationStatus, str] = {
     VisualVerificationStatus.NOT_APPLICABLE: "⚪ Not applicable (no UI impact)",
     VisualVerificationStatus.STALE: "⚠️ Stale (superseded by newer commit)",
 }
+
+
+def _status_badge_for_report(report: VisualVerificationReport) -> str:
+    if report.status is VisualVerificationStatus.PASSED_WITH_CHANGES:
+        has_unapproved_unexpected = any(
+            c.classification is VisualDiffClassification.UNEXPECTED_VISUAL_CHANGE for c in report.checkpoints
+        ) and not report.has_valid_approval()
+        if has_unapproved_unexpected:
+            return "🔵 Passed (advisory visual changes detected)"
+        return "🔵 Passed (expected visual changes)"
+    if report.status is VisualVerificationStatus.NOT_APPLICABLE and report.policy_mode is VisualPolicyMode.OFF:
+        return "⚪ Disabled (visual policy mode: off)"
+    return _STATUS_BADGES.get(report.status, report.status.value)
 
 
 def visual_comment_marker(agent_key: str = VISUAL_COMMENT_MARKER_KEY) -> str:
@@ -104,7 +117,7 @@ def render_visual_report_comment(
     lines: list[str] = [resolved_marker]
     lines.append("## Helios Visual Verification")
     lines.append("")
-    badge = _STATUS_BADGES.get(report.status, report.status.value)
+    badge = _status_badge_for_report(report)
     lines.append(
         f"**Status:** {badge} · **Policy:** `{report.policy_mode.value}` · "
         f"**Strategy:** `{report.revision.comparison_strategy.value}`"
@@ -174,7 +187,7 @@ def render_visual_report_comment(
                 0 if c.classification is VisualDiffClassification.UNEXPECTED_VISUAL_CHANGE else
                 1 if c.classification in (VisualDiffClassification.NEWLY_INTRODUCED_UI, VisualDiffClassification.REMOVED_UI, VisualDiffClassification.INCOMPARABLE) else
                 2 if c.classification is VisualDiffClassification.EXPECTED_VISUAL_CHANGE else 3,
-                -c.changed_ratio,
+                -(c.changed_ratio if c.changed_ratio is not None else -1.0),
                 c.checkpoint_id,
             ),
         )
@@ -184,8 +197,13 @@ def render_visual_report_comment(
             lines.append(
                 f"#### `{cp.route}` · `{cp.checkpoint_id}` ({cp.viewport} {cp.width}×{cp.height} · {cp.theme} · {cp.browser})"
             )
+            delta_str = (
+                f"{cp.changed_percent:.2f}% ({cp.changed_pixels:,} px)"
+                if cp.changed_percent is not None and cp.changed_pixels is not None
+                else "Unavailable (incomparable image dimensions)"
+            )
             lines.append(
-                f"- **Classification:** `{cp.classification.value}` · **Pixel delta:** {cp.changed_percent:.2f}% ({cp.changed_pixels:,} px)"
+                f"- **Classification:** `{cp.classification.value}` · **Pixel delta:** {delta_str}"
             )
             if cp.classification_reason:
                 lines.append(f"- {cp.classification_reason}")
@@ -268,7 +286,14 @@ def check_run_payload_for_report(
         title = f"Passed ({report.coverage.required_completed}/{report.coverage.required_planned} views verified)"
     elif report.status is VisualVerificationStatus.PASSED_WITH_CHANGES:
         conclusion = "success"
-        title = "Expected visual changes verified (no regressions)"
+        has_unapproved_unexpected = any(
+            c.classification is VisualDiffClassification.UNEXPECTED_VISUAL_CHANGE for c in report.checkpoints
+        ) and not report.has_valid_approval()
+        title = (
+            "Advisory visual changes detected (no regressions)"
+            if has_unapproved_unexpected
+            else "Visual changes verified (no regressions)"
+        )
     elif report.status is VisualVerificationStatus.APPROVAL_REQUIRED:
         conclusion = "action_required" if enforce else "neutral"
         title = "Visual changes require authorized human approval"
@@ -341,22 +366,60 @@ async def publish_visual_report(
     )
 
     check_payload = check_run_payload_for_report(report, details_url=comment_url)
-    check_id: int | None = None
-    conclusion = str(check_payload.get("conclusion") or "")
+    check_id: int | None = report.check_run_id
+    intended_conclusion = str(check_payload.get("conclusion") or "")
+    published_conclusion = ""
+
+    # Resolve existing Check Run for this repo + head_sha so retries update idempotently instead of creating duplicates.
+    if check_id is None:
+        try:
+            list_resp = await client.get(
+                f"{GITHUB_API}/repos/{report.repo}/commits/{report.revision.head_sha}/check-runs",
+                params={"check_name": VISUAL_CHECK_RUN_NAME},
+                headers=headers,
+            )
+            if list_resp.status_code == 200 and list_resp.content:
+                list_data = list_resp.json()
+                runs = list_data.get("check_runs") if isinstance(list_data, dict) else None
+                if isinstance(runs, list):
+                    for run in runs:
+                        if isinstance(run, dict) and run.get("name") == VISUAL_CHECK_RUN_NAME and isinstance(run.get("id"), int):
+                            check_id = run["id"]
+                            break
+        except Exception:
+            pass
+
     try:
-        resp = await client.post(
-            f"{GITHUB_API}/repos/{report.repo}/check-runs",
-            headers=headers,
-            json=check_payload,
-        )
+        resp = None
+        if check_id is not None:
+            patch_payload = {k: v for k, v in check_payload.items() if k != "head_sha"}
+            resp = await client.patch(
+                f"{GITHUB_API}/repos/{report.repo}/check-runs/{check_id}",
+                headers=headers,
+                json=patch_payload,
+            )
+            if resp.status_code == 404:
+                check_id = None
+                resp = None
+        if resp is None:
+            resp = await client.post(
+                f"{GITHUB_API}/repos/{report.repo}/check-runs",
+                headers=headers,
+                json=check_payload,
+            )
         if resp.status_code in (200, 201):
             data = resp.json() if resp.content else {}
             if isinstance(data, dict) and isinstance(data.get("id"), int):
                 check_id = data["id"]
-            log_out.append(f"visual: published check run '{VISUAL_CHECK_RUN_NAME}' ({conclusion or 'in_progress'}).")
+            published_conclusion = intended_conclusion or "in_progress"
+            log_out.append(f"visual: published check run '{VISUAL_CHECK_RUN_NAME}' ({published_conclusion}).")
         else:
+            check_id = None
+            published_conclusion = ""
             log_out.append(f"visual: check run returned HTTP {resp.status_code}.")
     except Exception as exc:
+        check_id = None
+        published_conclusion = ""
         log_out.append(f"visual: check run publication error ({type(exc).__name__}).")
 
-    return comment_url, check_id, conclusion
+    return comment_url, check_id, published_conclusion

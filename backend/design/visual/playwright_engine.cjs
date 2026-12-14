@@ -12,6 +12,7 @@
  * - Multi-browser support (chromium, firefox, webkit)
  * - Explicit dimension/mask bounding-box extraction and named checkpoint PNGs
  */
+const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const playwright = require("playwright");
@@ -45,8 +46,7 @@ function resolveLocator(page, target) {
   return page.locator(trimmed);
 }
 
-async function waitForStableRender(page, readySelector, timeoutMs = 10_000) {
-  await page.locator(readySelector || "body").first().waitFor({ state: "visible", timeout: timeoutMs });
+async function settleRender(page) {
   await page.evaluate(async () => {
     if (document.fonts && document.fonts.ready) {
       try {
@@ -62,8 +62,13 @@ async function waitForStableRender(page, readySelector, timeoutMs = 10_000) {
   });
 }
 
-async function runAccessibilityScan(page) {
-  // Prefer real axe-core when available in node_modules; fall back to deterministic DOM audit.
+async function waitForStableRender(page, readySelector, timeoutMs = 10_000) {
+  await page.locator(readySelector || "body").first().waitFor({ state: "visible", timeout: timeoutMs });
+  await settleRender(page);
+}
+
+async function runAccessibilityScan(page, browserName = "chromium") {
+  // Always load the bundled axe-core scanner in an isolated execution context (never trust window.axe).
   let axeSource = null;
   try {
     const axePath = require.resolve("axe-core/axe.min.js");
@@ -73,17 +78,78 @@ async function runAccessibilityScan(page) {
   }
 
   if (axeSource) {
-    try {
-      const hasAxe = await page.evaluate(() => typeof window.axe !== "undefined");
-      if (!hasAxe) {
-        await page.addScriptTag({ content: axeSource });
+    // 1. On Chromium, execute axe-core inside a dedicated CDP isolated V8 world so page scripts cannot tamper with it.
+    if (browserName === "chromium") {
+      let cdp = null;
+      try {
+        cdp = await page.context().newCDPSession(page);
+        const frameTree = await cdp.send("Page.getFrameTree");
+        const frameId = frameTree?.frameTree?.frame?.id;
+        if (frameId) {
+          const world = await cdp.send("Page.createIsolatedWorld", {
+            frameId,
+            worldName: "helios-a11y-isolated",
+            grantUniveralAccess: false,
+          });
+          const expr = `(async () => {
+            const mod = { exports: {} };
+            const fn = new Function("module", "exports", "define", ${JSON.stringify(axeSource)});
+            fn(mod, mod.exports, undefined);
+            const axe = mod.exports && typeof mod.exports.run === "function" ? mod.exports : (typeof self !== "undefined" ? self.axe : null);
+            if (!axe || typeof axe.run !== "function") {
+              throw new Error("bundled axe-core failed to initialize");
+            }
+            const res = await axe.run(document, {
+              runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
+            });
+            return {
+              engine: "axe-core",
+              scan_complete: true,
+              violations: (res.violations || []).map((v) => ({
+                id: v.id,
+                impact: v.impact || "moderate",
+                help: v.help || "",
+                description: v.description || "",
+                helpUrl: v.helpUrl || "",
+                nodes: (v.nodes || []).slice(0, 10).map((n) => ({ target: n.target || [] })),
+              })),
+            };
+          })()`;
+          const evalRes = await cdp.send("Runtime.evaluate", {
+            contextId: world.executionContextId,
+            expression: expr,
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          if (!evalRes.exceptionDetails && evalRes.result && evalRes.result.value) {
+            return evalRes.result.value;
+          }
+        }
+      } catch {
+        // Fall through to UMD isolated closure or DOM fallback
+      } finally {
+        if (cdp) {
+          await cdp.detach().catch(() => {});
+        }
       }
-      const result = await page.evaluate(async () => {
-        const res = await window.axe.run(document, {
+    }
+
+    // 2. Non-Chromium browsers: evaluate bundled axeSource directly via UMD module capture without reading window.axe.
+    try {
+      const result = await page.evaluate(async (src) => {
+        const mod = { exports: {} };
+        const fn = new Function("module", "exports", "define", src);
+        fn(mod, mod.exports, undefined);
+        const axe = mod.exports;
+        if (!axe || typeof axe.run !== "function") {
+          throw new Error("bundled axe-core unavailable");
+        }
+        const res = await axe.run(document, {
           runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
         });
         return {
           engine: "axe-core",
+          scan_complete: true,
           violations: (res.violations || []).map((v) => ({
             id: v.id,
             impact: v.impact || "moderate",
@@ -93,14 +159,15 @@ async function runAccessibilityScan(page) {
             nodes: (v.nodes || []).slice(0, 10).map((n) => ({ target: n.target || [] })),
           })),
         };
-      });
+      }, axeSource);
       return result;
     } catch {
-      // Fall through to deterministic DOM audit
+      // Fall through to deterministic DOM fallback audit (marked scan_complete: false)
     }
   }
 
-  // Deterministic DOM fallback checks (missing accessible names, form labels, landmarks, img alt)
+  // Deterministic DOM fallback checks (missing accessible names, form labels, landmarks, img alt).
+  // Reported honestly with engine="dom-fallback" and scan_complete=false so axe-core unavailability is never masked.
   return page.evaluate(() => {
     const violations = [];
     const describe = (el) => {
@@ -175,11 +242,14 @@ async function runAccessibilityScan(page) {
       });
     }
 
-    return { engine: "dom-fallback", violations };
+    return { engine: "dom-fallback", scan_complete: false, violations };
   });
 }
 
-async function resolveMasks(page, masks) {
+async function resolveMasks(page, masks, deviceScaleFactor = 1) {
+  const dpr = Number.isFinite(Number(deviceScaleFactor)) && Number(deviceScaleFactor) > 0
+    ? Number(deviceScaleFactor)
+    : 1;
   const resolved = [];
   for (const mask of masks || []) {
     if (mask.selector) {
@@ -188,17 +258,23 @@ async function resolveMasks(page, masks) {
         if (box && box.width > 0 && box.height > 0) {
           resolved.push({
             ...mask,
-            x: Math.max(0, Math.floor(box.x)),
-            y: Math.max(0, Math.floor(box.y)),
-            width: Math.ceil(box.width),
-            height: Math.ceil(box.height),
+            x: Math.max(0, Math.floor(box.x * dpr)),
+            y: Math.max(0, Math.floor(box.y * dpr)),
+            width: Math.max(1, Math.ceil(box.width * dpr)),
+            height: Math.max(1, Math.ceil(box.height * dpr)),
           });
         }
       } catch {
         // Mask selector absent on current view; skip silently
       }
     } else if (mask.x != null && mask.y != null && mask.width != null && mask.height != null) {
-      resolved.push(mask);
+      resolved.push({
+        ...mask,
+        x: Math.max(0, Math.floor(Number(mask.x) * dpr)),
+        y: Math.max(0, Math.floor(Number(mask.y) * dpr)),
+        width: Math.max(1, Math.ceil(Number(mask.width) * dpr)),
+        height: Math.max(1, Math.ceil(Number(mask.height) * dpr)),
+      });
     }
   }
   return resolved;
@@ -265,27 +341,30 @@ async function main() {
       for (const target of browserTargets) {
         const started = Date.now();
         const vp = target.viewport || { name: "desktop", width: 1440, height: 900, device_scale_factor: 1 };
-        const context = await browser.newContext({
-          viewport: { width: vp.width || 1440, height: vp.height || 900 },
-          deviceScaleFactor: vp.device_scale_factor || 1,
-          colorScheme: target.theme || "light",
-          reducedMotion: "reduce",
-          locale: plan.locale || "en-US",
-          timezoneId: plan.timezone || "UTC",
-          isMobile: Boolean(vp.is_mobile),
-          hasTouch: Boolean(vp.has_touch),
-          serviceWorkers: "block",
-        });
-
+        const dpr = vp.device_scale_factor || 1;
         const browserErrors = [];
         const assertions = [];
         const checkpoints = [];
+        const a11yScans = [];
         let a11yResult = { engine: "axe-core", violations: [], scan_complete: false };
         let expectedStatuses = new Set(target.expected_error_statuses || []);
         let outcome = "PASSED";
         let failureReason = "";
+        let context = null;
 
         try {
+          context = await browser.newContext({
+            viewport: { width: vp.width || 1440, height: vp.height || 900 },
+            deviceScaleFactor: dpr,
+            colorScheme: target.theme || "light",
+            reducedMotion: "reduce",
+            locale: plan.locale || "en-US",
+            timezoneId: plan.timezone || "UTC",
+            isMobile: Boolean(vp.is_mobile),
+            hasTouch: Boolean(vp.has_touch),
+            serviceWorkers: "block",
+          });
+
           await context.route("**/*", (route) => {
             try {
               const reqUrl = new URL(route.request().url());
@@ -367,14 +446,20 @@ async function main() {
               if (step.action === "navigate") {
                 const dest = new URL(step.route || target.route || "/", origin);
                 const resp = await page.goto(dest.href, { waitUntil: "domcontentloaded", timeout });
-                if (resp && resp.status() === 404) {
+                if (!resp) {
+                  outcome = "DETERMINISTIC_FAILURE";
+                  failureReason = "navigation failed";
+                  break;
+                }
+                const status = resp.status();
+                if (status === 404 && !expectedStatuses.has(404)) {
                   outcome = "DETERMINISTIC_FAILURE";
                   failureReason = "HTTP 404 route not found";
                   break;
                 }
-                if (!resp || resp.status() >= 500) {
+                if (status >= 500 && !expectedStatuses.has(status)) {
                   outcome = "DETERMINISTIC_FAILURE";
-                  failureReason = resp ? `HTTP ${resp.status()}` : "navigation failed";
+                  failureReason = `HTTP ${status}`;
                   break;
                 }
                 await waitForStableRender(page, target.ready_selector || "body", timeout);
@@ -406,11 +491,22 @@ async function main() {
                 }
                 await page.getByRole("dialog").first().waitFor({ state: "hidden", timeout });
               } else if (step.action === "wait_for") {
-                await resolveLocator(page, step.target).first().waitFor({ state: step.state || "visible", timeout });
-                await waitForStableRender(page, step.target || target.ready_selector || "body", timeout);
+                const waitState = step.state || "visible";
+                await resolveLocator(page, step.target).first().waitFor({ state: waitState, timeout });
+                if (waitState === "hidden" || waitState === "detached") {
+                  await settleRender(page);
+                } else {
+                  await waitForStableRender(page, step.target || target.ready_selector || "body", timeout);
+                }
               } else if (step.action === "assert_visible") {
                 const loc = resolveLocator(page, step.target).first();
-                const visible = await loc.isVisible({ timeout }).catch(() => false);
+                let visible = false;
+                try {
+                  await loc.waitFor({ state: "visible", timeout });
+                  visible = true;
+                } catch {
+                  visible = false;
+                }
                 assertions.push({
                   assertion_id: `step-${idx}`,
                   description: `Element visible: ${step.target}`,
@@ -426,42 +522,73 @@ async function main() {
                 }
               } else if (step.action === "assert_text") {
                 const loc = resolveLocator(page, step.target).first();
-                const actual = ((await loc.textContent({ timeout }).catch(() => "")) || "").trim();
-                const expected = String(step.value || "");
-                const passed = actual.includes(expected);
+                const hasExpected = step.value !== undefined && step.value !== null;
+                const expected = hasExpected ? String(step.value) : "";
+                let found = true;
+                let actual = "";
+                let lookupError = "";
+                try {
+                  const rawText = await loc.textContent({ timeout });
+                  actual = (rawText || "").trim();
+                } catch (lookupErr) {
+                  found = false;
+                  lookupError = lookupErr?.message || "element not found";
+                }
+                const passed = found && hasExpected && (expected === "" ? actual === "" : actual.includes(expected));
                 assertions.push({
                   assertion_id: `step-${idx}`,
-                  description: `Text contains '${expected}'`,
+                  description: hasExpected ? `Text contains '${expected}'` : "Text assertion (missing expected value)",
                   passed,
                   expected,
-                  actual: actual.slice(0, 200),
+                  actual: found ? actual.slice(0, 200) : "<element-not-found>",
                   locator: step.target || "",
-                  error: passed ? "" : `Expected '${expected}', got '${actual.slice(0, 100)}'`,
+                  error: passed
+                    ? ""
+                    : !hasExpected
+                      ? "Expected text value was not specified"
+                      : !found
+                        ? `Element lookup failed for ${step.target}: ${lookupError.slice(0, 120)}`
+                        : `Expected '${expected}', got '${actual.slice(0, 100)}'`,
                 });
                 if (!passed) {
                   outcome = "DETERMINISTIC_FAILURE";
-                  failureReason = `Assertion failed: text '${expected}' not found in ${step.target}`;
+                  failureReason = !hasExpected
+                    ? `Assertion failed: missing expected text for ${step.target}`
+                    : !found
+                      ? `Assertion failed: element ${step.target} not found`
+                      : `Assertion failed: text '${expected}' not found in ${step.target}`;
                 }
               } else if (step.action === "assert_state") {
                 const loc = resolveLocator(page, step.target).first();
+                const expectedState = step.state || "visible";
                 let passed = false;
-                if (step.state === "disabled") passed = await loc.isDisabled().catch(() => false);
-                else if (step.state === "enabled") passed = await loc.isEnabled().catch(() => false);
-                else if (step.state === "checked") passed = await loc.isChecked().catch(() => false);
-                else if (step.state === "hidden") passed = await loc.isHidden().catch(() => false);
-                else passed = await loc.isVisible().catch(() => false);
+                if (expectedState === "disabled") {
+                  passed = await loc.isDisabled({ timeout }).catch(() => false);
+                } else if (expectedState === "enabled") {
+                  passed = await loc.isEnabled({ timeout }).catch(() => false);
+                } else if (expectedState === "checked") {
+                  passed = await loc.isChecked({ timeout }).catch(() => false);
+                } else if (expectedState === "unchecked") {
+                  passed = await loc.isChecked({ timeout }).then((c) => !c).catch(() => false);
+                } else if (expectedState === "hidden") {
+                  passed = await loc.waitFor({ state: "hidden", timeout }).then(() => true).catch(() => false);
+                } else if (expectedState === "focused") {
+                  passed = await loc.evaluate((el) => document.activeElement === el).catch(() => false);
+                } else {
+                  passed = await loc.waitFor({ state: "visible", timeout }).then(() => true).catch(() => false);
+                }
                 assertions.push({
                   assertion_id: `step-${idx}`,
-                  description: `State ${step.state} on ${step.target}`,
+                  description: `State ${expectedState} on ${step.target}`,
                   passed,
-                  expected: step.state || "visible",
-                  actual: passed ? (step.state || "visible") : "mismatch",
+                  expected: expectedState,
+                  actual: passed ? expectedState : `not ${expectedState}`,
                   locator: step.target || "",
-                  error: passed ? "" : `Element ${step.target} did not match state ${step.state}`,
+                  error: passed ? "" : `Element ${step.target} did not match state ${expectedState}`,
                 });
                 if (!passed) {
                   outcome = "DETERMINISTIC_FAILURE";
-                  failureReason = `State assertion failed for ${step.target}`;
+                  failureReason = `State assertion failed for ${step.target} (expected ${expectedState})`;
                 }
               } else if (step.action === "assert_url") {
                 const actualUrl = page.url();
@@ -496,20 +623,50 @@ async function main() {
                   failureReason = `Focus assertion failed on ${step.target}`;
                 }
               } else if (step.action === "axe_scan") {
-                const scan = await runAccessibilityScan(page);
-                a11yResult = {
+                const scan = await runAccessibilityScan(page, browserName);
+                const scanCpId = step.checkpoint_id || `a11y-${idx}`;
+                const scanRecord = {
+                  checkpoint_id: scanCpId,
                   engine: scan.engine || "axe-core",
                   violations: scan.violations || [],
-                  scan_complete: true,
+                  scan_complete: Boolean(scan.scan_complete),
+                };
+                a11yScans.push(scanRecord);
+                const mergedViolations = a11yScans.flatMap((s) => s.violations || []);
+                const engines = [...new Set(a11yScans.map((s) => s.engine).filter(Boolean))];
+                a11yResult = {
+                  engine: engines.join(", ") || "axe-core",
+                  violations: mergedViolations,
+                  scan_complete: a11yScans.length > 0 && a11yScans.every((s) => s.scan_complete),
                 };
               } else if (step.action === "screenshot") {
                 await waitForStableRender(page, target.ready_selector || "body", timeout);
                 const cpId = step.checkpoint_id || `cp-${idx}`;
-                const safeFile = `${target.target_id.replace(/[^a-zA-Z0-9_-]/g, "_")}_${cpId.replace(/[^a-zA-Z0-9_-]/g, "_")}.png`;
-                const png = await page.screenshot({ animations: "disabled", caret: "hide", timeout });
+                const uniqHash = crypto
+                  .createHash("sha256")
+                  .update(`${target.target_id}\0${cpId}\0${idx}`)
+                  .digest("hex")
+                  .slice(0, 12);
+                const safePrefix = `${target.target_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}_${cpId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+                const safeFile = `${safePrefix}_${uniqHash}.png`;
+
+                // Resolve masks in PNG device-pixel coordinates and verify layout did not shift during capture.
+                let resolvedMasks = await resolveMasks(page, target.masks || [], dpr);
+                let png = await page.screenshot({ animations: "disabled", caret: "hide", timeout });
+                let masksAfter = await resolveMasks(page, target.masks || [], dpr);
+                if (JSON.stringify(resolvedMasks) !== JSON.stringify(masksAfter)) {
+                  await settleRender(page);
+                  resolvedMasks = await resolveMasks(page, target.masks || [], dpr);
+                  png = await page.screenshot({ animations: "disabled", caret: "hide", timeout });
+                  masksAfter = await resolveMasks(page, target.masks || [], dpr);
+                }
+                if (JSON.stringify(resolvedMasks) !== JSON.stringify(masksAfter)) {
+                  outcome = "DETERMINISTIC_FAILURE";
+                  failureReason = `Layout shifted while capturing masked checkpoint '${cpId}'`;
+                  break;
+                }
                 if (png.length <= MAX_PNG) {
                   await fs.writeFile(path.join(outputDir, safeFile), png);
-                  const resolvedMasks = await resolveMasks(page, target.masks || []);
                   checkpoints.push({
                     checkpoint_id: cpId,
                     file: safeFile,
@@ -537,8 +694,13 @@ async function main() {
             outcome = "DETERMINISTIC_FAILURE";
             failureReason = `Uncaught page error: ${fatalErrors[0].message}`;
           }
+        } catch (ctxErr) {
+          outcome = "INFRA_FAILURE";
+          failureReason = `Failed to initialize ${browserName} context: ${ctxErr?.message || String(ctxErr)}`.slice(0, 300);
         } finally {
-          await context.close();
+          if (context) {
+            await context.close().catch(() => {});
+          }
         }
 
         results.push({
@@ -557,6 +719,7 @@ async function main() {
           assertions,
           browser_errors: browserErrors,
           accessibility: a11yResult,
+          accessibility_scans: a11yScans,
         });
       }
     } finally {

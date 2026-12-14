@@ -285,9 +285,30 @@ def _owning_app(path: str, apps: list[AppTarget]) -> AppTarget | None:
     return best
 
 
-def _infer_route_from_path(path: str) -> str | None:
+_NEXT_NON_ROUTE_STEMS = frozenset({
+    "layout",
+    "loading",
+    "error",
+    "global-error",
+    "not-found",
+    "template",
+    "default",
+    "route",
+    "middleware",
+    "_app",
+    "_document",
+    "_error",
+})
+
+
+def _infer_route_from_path(path: str, *, framework: str = "unknown") -> str | None:
     """Infer an application route from a page/route filename deterministically."""
     norm = _norm(path)
+    stem = PurePosixPath(norm).stem.lower()
+    low_path = norm.lower()
+    if framework == "next" or "/app/" in f"/{low_path}":
+        if stem in _NEXT_NON_ROUTE_STEMS:
+            return None
     m = _PAGE_ROUTE_RE.search(norm)
     if not m:
         return None
@@ -372,6 +393,7 @@ def _default_scenarios_for_app(
     routes: list[str],
     *,
     ready_selector: str = "",
+    accessibility_enabled: bool = True,
 ) -> list[ScenarioSpec]:
     scenarios: list[ScenarioSpec] = []
     for route in routes:
@@ -380,9 +402,10 @@ def _default_scenarios_for_app(
         steps = [
             ScenarioStep(action="navigate", route=route),
             ScenarioStep(action="wait_for", target=ready_selector or "main, #root, body", state="visible"),
-            ScenarioStep(action="axe_scan", checkpoint_id=f"{slug}-a11y"),
-            ScenarioStep(action="screenshot", checkpoint_id=f"{slug}-initial"),
         ]
+        if accessibility_enabled:
+            steps.append(ScenarioStep(action="axe_scan", checkpoint_id=f"{slug}-a11y"))
+        steps.append(ScenarioStep(action="screenshot", checkpoint_id=f"{slug}-initial"))
         scenarios.append(
             ScenarioSpec(
                 scenario_id=scenario_id,
@@ -414,6 +437,7 @@ def plan_visual_verification(
     quota_remaining: dict[str, float | None] | None = None,
     allow_local_provider: bool = False,
     preferred_provider: str | None = None,
+    isolation: str = "strict",
 ) -> VisualVerificationPlan:
     """Deterministically plan visual verification coverage for a pull request.
 
@@ -442,15 +466,20 @@ def plan_visual_verification(
     max_scenarios = 8
     execution_budget_s = 600.0
     ready_selector = ""
+    accessibility_enabled = True
 
     if config is not None:
-        raw_mode = getattr(config, "mode", None)
-        if isinstance(raw_mode, VisualPolicyMode):
-            policy_mode = raw_mode
-        elif isinstance(raw_mode, str) and raw_mode.lower() in ("off", "advisory", "enforce"):
-            policy_mode = VisualPolicyMode(raw_mode.lower())
-        elif getattr(config, "enabled", True) is False:
+        if getattr(config, "enabled", True) is False:
             policy_mode = VisualPolicyMode.OFF
+        else:
+            raw_mode = getattr(config, "mode", None)
+            if isinstance(raw_mode, VisualPolicyMode):
+                policy_mode = raw_mode
+            elif isinstance(raw_mode, str) and raw_mode.lower() in ("off", "advisory", "enforce"):
+                policy_mode = VisualPolicyMode(raw_mode.lower())
+        a11y_obj = getattr(config, "accessibility", None)
+        if a11y_obj is not None and getattr(a11y_obj, "enabled", True) is False:
+            accessibility_enabled = False
 
         raw_strat = getattr(config, "comparison_strategy", None)
         if isinstance(raw_strat, ComparisonStrategy):
@@ -564,8 +593,8 @@ def plan_visual_verification(
                 owner.affected_components.append(comp)
 
         # Route detection (including new, deleted, and renamed pages)
-        cur_route = _infer_route_from_path(filename) if filename else None
-        prev_route = _infer_route_from_path(prev) if prev else None
+        cur_route = _infer_route_from_path(filename, framework=owner.framework) if filename else None
+        prev_route = _infer_route_from_path(prev, framework=owner.framework) if prev else None
         if status == "added" and cur_route:
             if cur_route not in new_routes:
                 new_routes.append(cur_route)
@@ -590,6 +619,10 @@ def plan_visual_verification(
                     removed_routes.append(prev_route)
                 if prev_route not in owner.removed_routes:
                     owner.removed_routes.append(prev_route)
+                if prev_route not in affected_routes:
+                    affected_routes.append(prev_route)
+                if prev_route not in owner.affected_routes:
+                    owner.affected_routes.append(prev_route)
             if cur_route:
                 if cur_route not in new_routes and prev_route != cur_route:
                     new_routes.append(cur_route)
@@ -605,11 +638,12 @@ def plan_visual_verification(
 
         # Also pull in transitive UI importer routes
         for importer in transitive_ui_importers.get(filename, []):
-            imp_route = _infer_route_from_path(importer)
+            imp_owner = _owning_app(importer, apps) or owner
+            imp_route = _infer_route_from_path(importer, framework=imp_owner.framework)
             if imp_route and imp_route not in affected_routes:
                 affected_routes.append(imp_route)
-                if imp_route not in owner.affected_routes:
-                    owner.affected_routes.append(imp_route)
+                if imp_route not in imp_owner.affected_routes:
+                    imp_owner.affected_routes.append(imp_route)
 
     # Honesty rule: incomplete file list can NEVER conclude "no UI impact"
     if incomplete_files:
@@ -699,11 +733,31 @@ def plan_visual_verification(
         for sc in trusted_scenarios:
             if not sc.trusted:
                 continue
+            if not accessibility_enabled:
+                filtered_steps = [st for st in sc.steps if st.action != "axe_scan"]
+                sc = sc.model_copy(update={"steps": filtered_steps})
+            elif not any(st.action == "axe_scan" for st in sc.steps):
+                # Ensure trusted required scenarios include an accessibility scan when a11y is enabled
+                sc = sc.model_copy(
+                    update={
+                        "steps": list(sc.steps) + [ScenarioStep(action="axe_scan", checkpoint_id=f"{sc.scenario_id}-a11y")]
+                    }
+                )
             scenarios.append(sc)
     if not scenarios:
         for app in affected_app_list:
             app_routes = app.affected_routes or list(configured_routes) or ["/"]
-            scenarios.extend(_default_scenarios_for_app(app, app_routes, ready_selector=ready_selector))
+            scenarios.extend(
+                _default_scenarios_for_app(
+                    app,
+                    app_routes,
+                    ready_selector=ready_selector,
+                    accessibility_enabled=accessibility_enabled,
+                )
+            )
+    omitted_scenarios = scenarios[max_scenarios:]
+    omitted_required_scenarios = [s.scenario_id for s in omitted_scenarios if s.required]
+    omitted_optional_scenarios = [s.scenario_id for s in omitted_scenarios if not s.required]
     scenarios = scenarios[:max_scenarios]
 
     # Build required vs optional coverage targets respecting screenshot budget
@@ -723,14 +777,23 @@ def plan_visual_verification(
             "Mobile viewport uses Chromium mobile emulation and is not real Safari or native iOS verification."
         )
 
+    # Select required browser(s) & viewport(s) from the configured matrix while keeping Chromium & desktop/mobile priority.
+    required_browsers = {"chromium"} if "chromium" in browsers else {browsers[0]}
+    primary_vps = {vp.name for vp in viewports if vp.name in ("desktop", "mobile")}
+    required_vps = (
+        {vp.name for vp in viewports}
+        if expanded_matrix
+        else (primary_vps if primary_vps else {viewports[0].name})
+    )
+
     for sc in scenarios:
         app = app_by_id.get(sc.app_id) or (affected_app_list[0] if affected_app_list else AppTarget(app_id="default", name="Web App"))
         for browser in browsers:
             for vp in viewports:
                 for theme in themes:
                     target_id = f"{sc.scenario_id}:{vp.name}:{theme}:{browser}"
-                    is_primary_browser = browser == "chromium"
-                    is_primary_vp = vp.name in ("desktop", "mobile") or expanded_matrix
+                    is_primary_browser = browser in required_browsers
+                    is_primary_vp = vp.name in required_vps
                     is_required = sc.required and is_primary_browser and is_primary_vp
                     target = CoverageTarget(
                         target_id=target_id,
@@ -753,6 +816,18 @@ def plan_visual_verification(
     total_planned_shots = len(required_coverage) + len(optional_coverage)
     budget_notes: list[str] = []
     within_budget = True
+    if omitted_required_scenarios:
+        within_budget = False
+        msg = (
+            f"{len(omitted_required_scenarios)} required scenario(s) exceeded max_scenarios={max_scenarios} "
+            f"({', '.join(omitted_required_scenarios[:4])}); mandatory coverage is incomplete."
+        )
+        budget_notes.append(msg)
+        warnings.append(msg)
+    if omitted_optional_scenarios:
+        budget_notes.append(
+            f"Omitted {len(omitted_optional_scenarios)} optional scenario(s) due to max_scenarios={max_scenarios}."
+        )
     if len(required_coverage) > max_screenshots:
         within_budget = False
         budget_notes.append(
@@ -778,19 +853,35 @@ def plan_visual_verification(
     provider_selection = select_execution_provider(
         quota_remaining=quota_remaining,
         runtime="node",
-        isolation="strict",
+        isolation=isolation,
         estimated_duration_s=est_sandbox_s,
         allow_local=allow_local_provider,
         requires_browser=True,
     )
-    selected_provider = preferred_provider or provider_selection.get("provider")
-    exec_capable = bool(provider_selection.get("execution_capable")) or (
-        preferred_provider in ("vercel_sandbox", "upstash_box", "local")
-    )
-    provider_reasons = list(provider_selection.get("reasons") or [])
-    if preferred_provider and preferred_provider not in ("vercel_sandbox", "upstash_box", "local"):
-        exec_capable = False
-        provider_reasons.append(f"provider '{preferred_provider}' does not have verified browser execution support")
+    if preferred_provider:
+        selected_provider = preferred_provider
+        cand = next(
+            (c for c in (provider_selection.get("candidates") or []) if c.get("provider") == preferred_provider),
+            None,
+        )
+        if cand is not None:
+            exec_capable = bool(cand.get("eligible"))
+            cand_reasons = list(cand.get("reasons") or [])
+            if exec_capable:
+                provider_reasons = [f"selected preferred provider {preferred_provider} (score {cand.get('score')})"]
+            else:
+                provider_reasons = [
+                    f"preferred provider '{preferred_provider}' ineligible: {', '.join(cand_reasons) or 'unavailable'}"
+                ]
+        else:
+            exec_capable = False
+            provider_reasons = [
+                f"preferred provider '{preferred_provider}' is unknown or does not support verified browser execution"
+            ]
+    else:
+        selected_provider = provider_selection.get("provider")
+        exec_capable = bool(provider_selection.get("execution_capable"))
+        provider_reasons = list(provider_selection.get("reasons") or [])
 
     parallelism = 2 if (est_sandbox_s * 2 <= execution_budget_s and exec_capable) else 1
     resources = ResourceEstimate(
@@ -820,6 +911,8 @@ def plan_visual_verification(
         new_routes=new_routes,
         removed_routes=removed_routes,
         scenarios=scenarios,
+        omitted_required_scenarios=omitted_required_scenarios,
+        omitted_optional_scenarios=omitted_optional_scenarios,
         required_coverage=required_coverage,
         optional_coverage=optional_coverage,
         viewports=viewports,

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Iterable
@@ -93,22 +94,46 @@ VISUAL_TASK_TYPES: tuple[str, ...] = (
 )
 
 VISUAL_REPORT_TTL_S = 30 * 24 * 3600
+_APPROVAL_LOCK_GUARD = threading.Lock()
+_APPROVAL_LOCKS: dict[tuple[str, str, int, str], threading.Lock] = {}
 
 
-def visual_report_key(repo: str, pr_number: int, head_sha: str) -> str:
-    return f"visrep:{repo.lower()}:{int(pr_number)}:{head_sha.lower()}"
+class VisualApprovalConflictError(ValueError):
+    """Raised when the persisted visual evidence changed concurrently during approval."""
 
 
-def visual_latest_key(repo: str, pr_number: int) -> str:
-    return f"vislatest:{repo.lower()}:{int(pr_number)}"
+def _approval_lock(tenant_id: str, repo: str, pr_number: int, head_sha: str) -> threading.Lock:
+    key = ((tenant_id or "default").strip().lower(), repo.lower(), int(pr_number), head_sha.lower())
+    with _APPROVAL_LOCK_GUARD:
+        lock = _APPROVAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _APPROVAL_LOCKS[key] = lock
+        return lock
 
 
-def visual_history_key(repo: str, pr_number: int) -> str:
-    return f"vishist:{repo.lower()}:{int(pr_number)}"
+def _norm_tenant(tenant_id: str | None) -> str:
+    return (tenant_id or "default").strip().lower() or "default"
 
 
-def visual_approval_key(repo: str, pr_number: int, head_sha: str) -> str:
-    return f"visappr:{repo.lower()}:{int(pr_number)}:{head_sha.lower()}"
+def visual_report_key(repo: str, pr_number: int, head_sha: str, tenant_id: str = "default") -> str:
+    return f"visrep:{_norm_tenant(tenant_id)}:{repo.lower()}:{int(pr_number)}:{head_sha.lower()}"
+
+
+def visual_latest_key(repo: str, pr_number: int, tenant_id: str = "default") -> str:
+    return f"vislatest:{_norm_tenant(tenant_id)}:{repo.lower()}:{int(pr_number)}"
+
+
+def visual_history_key(repo: str, pr_number: int, tenant_id: str = "default") -> str:
+    return f"vishist:{_norm_tenant(tenant_id)}:{repo.lower()}:{int(pr_number)}"
+
+
+def visual_approval_key(repo: str, pr_number: int, head_sha: str, tenant_id: str = "default") -> str:
+    return f"visappr:{_norm_tenant(tenant_id)}:{repo.lower()}:{int(pr_number)}:{head_sha.lower()}"
+
+
+def visual_generation_key(repo: str, pr_number: int, tenant_id: str = "default") -> str:
+    return f"visgen:{_norm_tenant(tenant_id)}:{repo.lower()}:{int(pr_number)}"
 
 
 def build_visual_task_graph(
@@ -240,50 +265,101 @@ def _kv_get_json(kv: Any, key: str) -> Any:
         return None
 
 
-def _kv_set_json(kv: Any, key: str, value: Any, *, ex: int = VISUAL_REPORT_TTL_S) -> None:
+def _kv_set_json(kv: Any, key: str, value: Any, *, ex: int = VISUAL_REPORT_TTL_S) -> bool:
     raw = json.dumps(value, separators=(",", ":"))
     if hasattr(kv, "rset"):
-        kv.rset(key, raw, ex=ex)
+        res = kv.rset(key, raw, ex=ex)
     else:
-        kv.set(key, raw)
+        res = kv.set(key, raw)
+    return res is not False
 
 
-def save_visual_report(kv: Any, report: VisualVerificationReport) -> None:
-    """Persist visual report by head SHA, update latest pointer, and append to PR head history."""
+def _next_visual_generation(kv: Any, repo: str, pr_number: int, tenant_id: str = "default") -> int:
+    """Allocate a monotonically increasing run generation counter for latest-pointer fencing."""
+    if kv is None:
+        return int(time.time() * 1000)
+    gkey = visual_generation_key(repo, pr_number, tenant_id)
+    cur = _kv_get_json(kv, gkey)
+    nxt = (int(cur.get("gen", 0)) if isinstance(cur, dict) else 0) + 1
+    _kv_set_json(kv, gkey, {"gen": nxt, "updated_at": now_iso()})
+    return nxt
+
+
+def save_visual_report(
+    kv: Any,
+    report: VisualVerificationReport,
+    *,
+    update_latest: bool = True,
+    run_generation: int | None = None,
+    expected_current_head: str | None = None,
+) -> bool:
+    """Persist visual report by head SHA, append to PR history, and conditionally update latest pointer.
+
+    Stops immediately if the primary report write is rejected by the KV adapter so
+    latest/history indexes never point to an unreadable report.
+    """
     report.updated_at = now_iso()
     if not report.evidence_digest:
         report.evidence_digest = report.compute_evidence_digest()
-    _kv_set_json(kv, visual_report_key(report.repo, report.pr_number, report.revision.head_sha), report.model_dump(mode="json"))
-    _kv_set_json(
-        kv,
-        visual_latest_key(report.repo, report.pr_number),
-        {
+    tenant = _norm_tenant(report.tenant_id)
+
+    lock = _approval_lock(tenant, report.repo, report.pr_number, report.revision.head_sha)
+    with lock:
+        wrote = _kv_set_json(
+            kv,
+            visual_report_key(report.repo, report.pr_number, report.revision.head_sha, tenant_id=tenant),
+            report.model_dump(mode="json"),
+        )
+        if not wrote:
+            return False
+
+        # Separate latest-pointer fencing: never let stale/superseded runs overwrite a newer head/generation.
+        should_update_latest = update_latest and report.status is not VisualVerificationStatus.STALE
+        if should_update_latest and expected_current_head:
+            if report.revision.head_sha.lower() != expected_current_head.lower():
+                should_update_latest = False
+
+        if should_update_latest:
+            latest_key = visual_latest_key(report.repo, report.pr_number, tenant_id=tenant)
+            existing_latest = _kv_get_json(kv, latest_key)
+            existing_gen = int(existing_latest.get("run_generation", 0)) if isinstance(existing_latest, dict) else 0
+            eff_gen = run_generation if run_generation is not None else max(existing_gen, 0)
+            if run_generation is None or eff_gen >= existing_gen:
+                _kv_set_json(
+                    kv,
+                    latest_key,
+                    {
+                        "head_sha": report.revision.head_sha,
+                        "baseline_sha": report.revision.effective_baseline_sha,
+                        "target_base_sha": report.revision.base_sha,
+                        "report_id": report.report_id,
+                        "tenant_id": tenant,
+                        "status": report.status.value,
+                        "run_generation": eff_gen,
+                        "updated_at": report.updated_at,
+                    },
+                )
+
+        hist_key = visual_history_key(report.repo, report.pr_number, tenant_id=tenant)
+        hist = _kv_get_json(kv, hist_key)
+        entries = list(hist) if isinstance(hist, list) else []
+        entry = {
             "head_sha": report.revision.head_sha,
             "baseline_sha": report.revision.effective_baseline_sha,
+            "target_base_sha": report.revision.base_sha,
             "report_id": report.report_id,
-            "tenant_id": report.tenant_id,
+            "tenant_id": tenant,
             "status": report.status.value,
+            "policy_mode": report.policy_mode.value,
+            "evidence_digest": report.evidence_digest,
+            "checkpoints_count": len(report.checkpoints),
+            "blocking_count": len(report.blocking_findings),
             "updated_at": report.updated_at,
-        },
-    )
-    hist_key = visual_history_key(report.repo, report.pr_number)
-    hist = _kv_get_json(kv, hist_key)
-    entries = list(hist) if isinstance(hist, list) else []
-    entry = {
-        "head_sha": report.revision.head_sha,
-        "baseline_sha": report.revision.effective_baseline_sha,
-        "report_id": report.report_id,
-        "tenant_id": report.tenant_id,
-        "status": report.status.value,
-        "policy_mode": report.policy_mode.value,
-        "evidence_digest": report.evidence_digest,
-        "checkpoints_count": len(report.checkpoints),
-        "blocking_count": len(report.blocking_findings),
-        "updated_at": report.updated_at,
-    }
-    entries = [e for e in entries if isinstance(e, dict) and e.get("head_sha") != report.revision.head_sha]
-    entries.insert(0, entry)
-    _kv_set_json(kv, hist_key, entries[:25])
+        }
+        entries = [e for e in entries if isinstance(e, dict) and e.get("head_sha") != report.revision.head_sha]
+        entries.insert(0, entry)
+        _kv_set_json(kv, hist_key, entries[:25])
+    return True
 
 
 def load_visual_report(
@@ -294,19 +370,20 @@ def load_visual_report(
     head_sha: str | None = None,
     tenant_id: str | None = None,
 ) -> VisualVerificationReport | None:
-    """Load a persisted visual verification report with optional tenant check."""
+    """Load a persisted visual verification report with explicit tenant scoping."""
+    tenant = _norm_tenant(tenant_id)
     sha = head_sha
     if not sha:
-        latest = _kv_get_json(kv, visual_latest_key(repo, pr_number))
+        latest = _kv_get_json(kv, visual_latest_key(repo, pr_number, tenant_id=tenant))
         if isinstance(latest, dict):
             sha = str(latest.get("head_sha") or "")
     if not sha:
         return None
-    raw = _kv_get_json(kv, visual_report_key(repo, pr_number, sha))
+    raw = _kv_get_json(kv, visual_report_key(repo, pr_number, sha, tenant_id=tenant))
     if not isinstance(raw, dict):
         return None
     report = VisualVerificationReport.model_validate(raw)
-    if tenant_id and tenant_id != "default" and report.tenant_id.lower() != tenant_id.lower():
+    if tenant_id is not None and _norm_tenant(report.tenant_id) != tenant:
         return None
     return report
 
@@ -318,14 +395,15 @@ def list_visual_history(
     *,
     tenant_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    raw = _kv_get_json(kv, visual_history_key(repo, pr_number))
+    tenant = _norm_tenant(tenant_id)
+    raw = _kv_get_json(kv, visual_history_key(repo, pr_number, tenant_id=tenant))
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
-        if tenant_id and tenant_id != "default" and str(item.get("tenant_id") or "default").lower() != tenant_id.lower():
+        if tenant_id is not None and _norm_tenant(str(item.get("tenant_id") or "default")) != tenant:
             continue
         out.append(item)
     return out
@@ -342,41 +420,92 @@ def record_visual_approval(
     tenant_id: str = "default",
     expected_baseline_sha: str | None = None,
     expected_evidence_digest: str | None = None,
+    require_evidence_binding: bool = True,
 ) -> VisualVerificationReport:
     """Bind an authorized human approval to ``(baseline_sha, head_sha, evidence_digest, policy_version)``.
 
     Refuses if the report is missing, belongs to another tenant, has blocking
     functional/accessibility regressions, or if the caller's digest/baseline SHA
-    is stale.
+    is missing or stale. Holds a per-PR-head lock across validation and write so
+    concurrent replacement reports raise :class:`VisualApprovalConflictError`.
     """
-    report = load_visual_report(kv, repo, pr_number, head_sha=head_sha, tenant_id=tenant_id)
-    if report is None:
-        raise KeyError("No visual verification report exists for this PR head.")
-    if expected_baseline_sha and expected_baseline_sha.lower() != report.revision.effective_baseline_sha.lower():
-        raise ValueError("Approval baseline SHA does not match current baseline revision (stale approval).")
-    digest = report.evidence_digest or report.compute_evidence_digest()
-    if expected_evidence_digest and expected_evidence_digest != digest:
-        raise ValueError("Approval evidence digest does not match current evidence (stale approval).")
-    if report.functional_failures or report.accessibility.blocking_new_violations > 0:
-        raise ValueError("Cannot approve visual changes while functional or blocking accessibility regressions remain.")
+    tenant = _norm_tenant(tenant_id)
+    lock = _approval_lock(tenant, repo, pr_number, head_sha)
+    with lock:
+        report = load_visual_report(kv, repo, pr_number, head_sha=head_sha, tenant_id=tenant)
+        if report is None:
+            raise KeyError("No visual verification report exists for this PR head.")
 
-    approval = VisualApproval(
-        approval_id="vappr-" + uuid.uuid4().hex[:12],
-        repo=repo,
-        pr_number=int(pr_number),
-        baseline_sha=report.revision.effective_baseline_sha,
-        head_sha=report.revision.head_sha,
-        evidence_digest=digest,
-        policy_version=report.policy_version,
-        approved_by=approved_by,
-        reason=reason.strip(),
-    )
-    report.approvals.append(approval)
-    if report.status is VisualVerificationStatus.APPROVAL_REQUIRED:
-        report.status = VisualVerificationStatus.PASSED_WITH_CHANGES
-    save_visual_report(kv, report)
-    _kv_set_json(kv, visual_approval_key(repo, pr_number, head_sha), approval.model_dump(mode="json"))
-    return report
+        exp_base = (expected_baseline_sha or "").strip()
+        exp_digest = (expected_evidence_digest or "").strip()
+        if require_evidence_binding and not exp_base:
+            raise ValueError("baseline_sha is required to approve visual evidence; reload the latest evidence and retry.")
+        if exp_base and exp_base.lower() != report.revision.effective_baseline_sha.lower():
+            raise VisualApprovalConflictError(
+                "Approval baseline SHA does not match current baseline revision (stale approval; reload evidence)."
+            )
+        digest = report.evidence_digest or report.compute_evidence_digest()
+        if require_evidence_binding and not exp_digest:
+            raise ValueError("evidence_digest is required to approve visual evidence; reload the latest evidence and retry.")
+        if exp_digest and exp_digest != digest:
+            raise VisualApprovalConflictError(
+                "Approval evidence digest does not match current evidence (stale approval; reload evidence)."
+            )
+        if report.functional_failures or report.accessibility.blocking_new_violations > 0:
+            raise ValueError("Cannot approve visual changes while functional or blocking accessibility regressions remain.")
+
+        approval = VisualApproval(
+            approval_id="vappr-" + uuid.uuid4().hex[:12],
+            repo=repo,
+            pr_number=int(pr_number),
+            baseline_sha=report.revision.effective_baseline_sha,
+            head_sha=report.revision.head_sha,
+            evidence_digest=digest,
+            policy_version=report.policy_version,
+            approved_by=approved_by,
+            reason=reason.strip(),
+        )
+        # Re-read right before committing to detect out-of-process writers changing the digest.
+        fresh = load_visual_report(kv, repo, pr_number, head_sha=head_sha, tenant_id=tenant)
+        if fresh is None:
+            raise KeyError("No visual verification report exists for this PR head.")
+        fresh_digest = fresh.evidence_digest or fresh.compute_evidence_digest()
+        if fresh_digest != digest or fresh.revision.effective_baseline_sha.lower() != report.revision.effective_baseline_sha.lower():
+            raise VisualApprovalConflictError(
+                "Visual evidence changed while recording approval; reload the latest evidence and retry."
+            )
+
+        fresh.approvals.append(approval)
+        if fresh.status is VisualVerificationStatus.APPROVAL_REQUIRED:
+            fresh.status = VisualVerificationStatus.PASSED_WITH_CHANGES
+        fresh.updated_at = now_iso()
+        wrote = _kv_set_json(
+            kv,
+            visual_report_key(fresh.repo, fresh.pr_number, fresh.revision.head_sha, tenant_id=tenant),
+            fresh.model_dump(mode="json"),
+        )
+        if not wrote:
+            raise RuntimeError("Failed to persist visual approval.")
+        _kv_set_json(
+            kv,
+            visual_approval_key(repo, pr_number, head_sha, tenant_id=tenant),
+            approval.model_dump(mode="json"),
+        )
+        # Update history status entry without clobbering a newer head's latest pointer.
+        latest = _kv_get_json(kv, visual_latest_key(repo, pr_number, tenant_id=tenant))
+        if isinstance(latest, dict) and str(latest.get("head_sha") or "").lower() == head_sha.lower():
+            latest["status"] = fresh.status.value
+            latest["updated_at"] = fresh.updated_at
+            _kv_set_json(kv, visual_latest_key(repo, pr_number, tenant_id=tenant), latest)
+        hist_key = visual_history_key(repo, pr_number, tenant_id=tenant)
+        hist = _kv_get_json(kv, hist_key)
+        if isinstance(hist, list):
+            for entry in hist:
+                if isinstance(entry, dict) and str(entry.get("head_sha") or "").lower() == head_sha.lower():
+                    entry["status"] = fresh.status.value
+                    entry["updated_at"] = fresh.updated_at
+            _kv_set_json(kv, hist_key, hist[:25])
+        return fresh
 
 
 def invalidate_superseded_visual_reports(
@@ -386,24 +515,26 @@ def invalidate_superseded_visual_reports(
     pr_number: int,
     new_head_sha: str,
     new_base_sha: str | None = None,
+    tenant_id: str = "default",
     graph_backend: TaskBackend | None = None,
 ) -> int:
     """Mark earlier PR head visual reports (and TaskGraph nodes) STALE on new commit or base change."""
-    hist = list_visual_history(kv, repo, pr_number)
+    tenant = _norm_tenant(tenant_id)
+    hist = list_visual_history(kv, repo, pr_number, tenant_id=tenant)
     invalidated = 0
     for item in hist:
         old_head = str(item.get("head_sha") or "")
-        old_base = str(item.get("baseline_sha") or "")
+        old_base = str(item.get("target_base_sha") or item.get("baseline_sha") or "")
         head_changed = old_head and old_head.lower() != new_head_sha.lower()
         base_changed = bool(new_base_sha and old_base and old_base.lower() != new_base_sha.lower())
         if not (head_changed or base_changed):
             continue
-        rep = load_visual_report(kv, repo, pr_number, head_sha=old_head)
+        rep = load_visual_report(kv, repo, pr_number, head_sha=old_head, tenant_id=tenant)
         if rep is None or rep.status is VisualVerificationStatus.STALE:
             continue
         rep.status = VisualVerificationStatus.STALE
-        # Base or head change invalidates prior approvals automatically because approvals are SHA-bound.
-        save_visual_report(kv, rep)
+        # Never overwrite the latest pointer with an invalidated historical report.
+        save_visual_report(kv, rep, update_latest=False)
         if graph_backend is not None:
             tid = f"wf-visual:{repo.lower()}:{pr_number}:{old_head.lower()}"
             g = TaskGraph.load(graph_backend, tid)
@@ -412,6 +543,27 @@ def invalidate_superseded_visual_reports(
                 g.save(graph_backend)
         invalidated += 1
     return invalidated
+
+
+def _coerce_base_masks(raw_masks: Iterable[Any] | None) -> list[MaskRegion]:
+    """Convert configured ``VisualMaskConfig`` / dicts / ``MaskRegion`` entries into runtime ``MaskRegion`` objects."""
+    out: list[MaskRegion] = []
+    for item in raw_masks or []:
+        if isinstance(item, MaskRegion):
+            out.append(item.model_copy(update={"reviewed_in_base": True}))
+            continue
+        if isinstance(item, dict):
+            data = dict(item)
+        elif hasattr(item, "model_dump"):
+            data = item.model_dump()
+        else:
+            continue
+        data["reviewed_in_base"] = True
+        try:
+            out.append(MaskRegion.model_validate(data))
+        except Exception:
+            continue
+    return out
 
 
 async def run_visual_verification_pipeline(
@@ -444,15 +596,19 @@ async def run_visual_verification_pipeline(
     llm_call: Any = None,
     allow_local_provider: bool = False,
     preferred_provider: str | None = None,
+    isolation: str = "strict",
+    github_headers: dict[str, str] | None = None,
     is_head_current: Callable[[], Awaitable[bool]] | None = None,
     publish_fn: Callable[[VisualVerificationReport], Awaitable[tuple[str, int | None, str]]] | None = None,
 ) -> tuple[VisualVerificationReport, TaskGraph]:
     """Run the full Visual Verification DAG end-to-end and persist typed evidence."""
     started = time.monotonic()
+    norm_tenant = _norm_tenant(tenant_id)
     kv = kv_store if kv_store is not None else (artifact_store.kv if artifact_store else None)
     art_store = artifact_store or VisualArtifactStore(kv_store=kv)
     g_backend = graph_backend or InMemoryBackend()
     task_id = f"wf-visual:{repo.lower()}:{int(pr_number)}:{revision.head_sha.lower()}"
+    run_generation = _next_visual_generation(kv, repo, pr_number, tenant_id=norm_tenant)
 
     # Supersede older head/base work before running
     if kv is not None:
@@ -461,7 +617,8 @@ async def run_visual_verification_pipeline(
             repo=repo,
             pr_number=pr_number,
             new_head_sha=revision.head_sha,
-            new_base_sha=revision.effective_baseline_sha,
+            new_base_sha=revision.base_sha,
+            tenant_id=norm_tenant,
             graph_backend=g_backend,
         )
 
@@ -471,7 +628,7 @@ async def run_visual_verification_pipeline(
         pr_number=pr_number,
         head_sha=revision.head_sha,
         base_sha=revision.effective_baseline_sha,
-        tenant_id=tenant_id,
+        tenant_id=norm_tenant,
         installation_id=installation_id,
     )
 
@@ -502,32 +659,62 @@ async def run_visual_verification_pipeline(
         trusted_scenarios=trusted_scenarios,
         allow_local_provider=allow_local_provider,
         preferred_provider=preferred_provider,
+        isolation=isolation,
     )
     _finish_node("visual_impact_analysis", output={"ui_impact": plan.ui_impact_detected, "apps": len(plan.affected_apps)})
     _finish_node("visual_verification_plan", output={"plan_id": plan.plan_id, "required": len(plan.required_coverage)})
 
     policy_version = str(getattr(config, "policy_version", DEFAULT_POLICY_VERSION) or DEFAULT_POLICY_VERSION)
     require_human_approval = bool(getattr(config, "human_approval_required", False))
-    base_masks: list[MaskRegion] = list(getattr(config, "masks", None) or [])
-    base_threshold = float(getattr(config, "diff_threshold", DEFAULT_YIQ_THRESHOLD) or DEFAULT_YIQ_THRESHOLD)
+    base_masks = _coerce_base_masks(getattr(config, "masks", None))
+    raw_threshold = getattr(config, "diff_threshold", None)
+    base_threshold = DEFAULT_YIQ_THRESHOLD if raw_threshold is None else float(raw_threshold)
     effective_masks, effective_threshold, mask_warnings = enforce_trusted_masks(
         base_masks,
         candidate_masks,
         base_threshold=base_threshold,
         candidate_threshold=candidate_diff_threshold,
     )
+    # Attach trusted base-policy masks (including selector masks) onto planned scenarios so the runner resolves them.
+    if effective_masks and plan.scenarios:
+        existing_by_sc: list[ScenarioSpec] = []
+        for sc in plan.scenarios:
+            known_ids = {m.id for m in sc.masks}
+            extra = [m for m in effective_masks if m.id not in known_ids]
+            existing_by_sc.append(sc.model_copy(update={"masks": list(sc.masks) + extra}) if extra else sc)
+        plan = plan.model_copy(update={"scenarios": existing_by_sc})
 
     report_id = "visrep-" + hashlib.sha256(
-        f"{repo.lower()}:{pr_number}:{revision.effective_baseline_sha}:{revision.head_sha}:{plan.digest()}".encode()
+        f"{norm_tenant}:{repo.lower()}:{pr_number}:{revision.effective_baseline_sha}:{revision.head_sha}:{plan.digest()}".encode()
     ).hexdigest()[:16]
+
+    async def _persist_and_publish(report_obj: VisualVerificationReport, *, allow_publish: bool = True) -> None:
+        head_still_current = True
+        if is_head_current is not None and not await is_head_current():
+            head_still_current = False
+            report_obj.status = VisualVerificationStatus.STALE
+            graph.mark_stale("superseded_before_publication")
+        if allow_publish and head_still_current and report_obj.status is not VisualVerificationStatus.STALE and publish_fn is not None:
+            comment_url, check_id, conclusion = await publish_fn(report_obj)
+            report_obj.comment_url = comment_url
+            report_obj.check_run_id = check_id
+            report_obj.check_run_conclusion = conclusion
+        if kv is not None:
+            save_visual_report(
+                kv,
+                report_obj,
+                update_latest=head_still_current,
+                run_generation=run_generation,
+            )
 
     # Fast-path non-UI PR or mode == off: skip browser execution cleanly!
     if plan.policy_mode is VisualPolicyMode.OFF or plan.skipped_non_ui:
-        for nid in VISUAL_TASK_TYPES[2:]:
+        for nid in VISUAL_TASK_TYPES[2:-1]:
             _finish_node(nid, SubTaskStatus.CANCELLED, error="non_ui_or_disabled")
+        surface_tag = "disabled_policy_off" if plan.policy_mode is VisualPolicyMode.OFF else "skipped_non_ui"
         report = VisualVerificationReport(
             report_id=report_id,
-            tenant_id=tenant_id,
+            tenant_id=norm_tenant,
             installation_id=installation_id,
             repo=repo,
             pr_number=pr_number,
@@ -540,13 +727,19 @@ async def run_visual_verification_pipeline(
             coverage=VisualCoverageSummary(
                 required_planned=0,
                 required_completed=0,
-                surface_coverage={"status": "skipped_non_ui"},
+                surface_coverage={"status": surface_tag},
             ),
             resource_usage=VisualResourceUsage(wall_clock_seconds=round(time.monotonic() - started, 3)),
         )
         report.evidence_digest = report.compute_evidence_digest()
-        if kv is not None:
-            save_visual_report(kv, report)
+        should_publish = plan.policy_mode is not VisualPolicyMode.OFF
+        await _persist_and_publish(report, allow_publish=should_publish)
+        _finish_node(
+            "visual_evidence_publication",
+            SubTaskStatus.COMPLETED if should_publish else SubTaskStatus.CANCELLED,
+            error=None if should_publish else "policy_off",
+            output={"report_id": report.report_id, "digest": report.evidence_digest},
+        )
         return report, graph
 
     # Check if budget prevents required coverage before launching browsers
@@ -555,7 +748,7 @@ async def run_visual_verification_pipeline(
         for nid in VISUAL_TASK_TYPES[2:-1]:
             _finish_node(nid, SubTaskStatus.FAILED, error="budget_exceeded")
         cov = VisualCoverageSummary(
-            required_planned=len(plan.required_coverage),
+            required_planned=len(plan.required_coverage) + len(plan.omitted_required_scenarios),
             required_completed=0,
             optional_planned=len(plan.optional_coverage),
             budget_exceeded=True,
@@ -563,7 +756,7 @@ async def run_visual_verification_pipeline(
         )
         report = VisualVerificationReport(
             report_id=report_id,
-            tenant_id=tenant_id,
+            tenant_id=norm_tenant,
             installation_id=installation_id,
             repo=repo,
             pr_number=pr_number,
@@ -590,15 +783,20 @@ async def run_visual_verification_pipeline(
             resource_usage=VisualResourceUsage(wall_clock_seconds=round(time.monotonic() - started, 3)),
         )
         report.evidence_digest = report.compute_evidence_digest()
-        _finish_node("visual_evidence_publication")
-        if kv is not None:
-            save_visual_report(kv, report)
+        await _persist_and_publish(report, allow_publish=True)
+        _finish_node("visual_evidence_publication", output={"report_id": report.report_id, "digest": report.evidence_digest})
         return report, graph
 
     # 3 & 4. Dual-revision execution (parallel when permitted)
     runner = DualRevisionRunner(
         baseline_cache=baseline_cache or BaselineCache(kv),
         executor=executor,
+        github_headers=github_headers,
+        preview_url=str(getattr(config, "preview_url", "") or ""),
+        install_command=str(getattr(config, "install_command", "") or ""),
+        build_command=str(getattr(config, "build_command", "") or ""),
+        preview_command=str(getattr(config, "preview_command", "") or ""),
+        extra_masks=effective_masks,
     )
     baseline_run, candidate_run = await runner.execute(plan=plan, revision=revision, allow_parallel=True)
 
@@ -626,7 +824,18 @@ async def run_visual_verification_pipeline(
     shots_captured = 0
     req_completed = 0
     opt_completed = 0
+    req_planned_by_surface: dict[str, int] = {}
+    req_completed_by_surface: dict[str, int] = {}
+    for rt in plan.required_coverage:
+        skey = rt.runtime_surface.value
+        req_planned_by_surface[skey] = req_planned_by_surface.get(skey, 0) + 1
+
     missing_reasons: list[str] = list(mask_warnings)
+    optional_missing_reasons: list[str] = []
+    if plan.omitted_required_scenarios:
+        missing_reasons.append(
+            f"Required scenario(s) omitted by max_scenarios cap: {', '.join(plan.omitted_required_scenarios[:4])}"
+        )
 
     if plan.incomplete_file_list:
         missing_reasons.append("Changed-file list from GitHub was incomplete/truncated.")
@@ -640,18 +849,28 @@ async def run_visual_verification_pipeline(
         missing_reasons.append(f"Candidate build failed: {candidate_run.build_error or 'build error'}")
 
     a11y_cfg = getattr(config, "accessibility", None)
-    blocking_impacts = getattr(a11y_cfg, "fail_on_new_impacts", None) or DEFAULT_BLOCKING_IMPACTS
+    a11y_enabled = bool(getattr(a11y_cfg, "enabled", True)) if a11y_cfg is not None else True
+    raw_impacts = getattr(a11y_cfg, "fail_on_new_impacts", None) if a11y_cfg is not None else None
+    blocking_impacts = DEFAULT_BLOCKING_IMPACTS if raw_impacts is None else tuple(raw_impacts)
     block_preexisting = bool(getattr(a11y_cfg, "block_existing", False))
     ignored_a11y_rules = list(getattr(a11y_cfg, "ignore_rules", None) or [])
 
     sc_by_id = {s.scenario_id: s for s in plan.scenarios}
+    new_routes_by_app: set[tuple[str, str]] = {
+        (app.app_id, r) for app in plan.affected_apps for r in app.new_routes
+    }
+    removed_routes_by_app: set[tuple[str, str]] = {
+        (app.app_id, r) for app in plan.affected_apps for r in app.removed_routes
+    }
+    has_app_scoped_new = bool(new_routes_by_app)
+    has_app_scoped_removed = bool(removed_routes_by_app)
 
     for target in all_targets:
         sc = sc_by_id.get(target.scenario_id)
         base_res = baseline_run.targets.get(target.target_id)
         cand_res = candidate_run.targets.get(target.target_id)
-        is_new_route = target.route in plan.new_routes
-        is_removed_route = target.route in plan.removed_routes
+        is_new_route = ((target.app_id, target.route) in new_routes_by_app) if has_app_scoped_new else (target.route in plan.new_routes)
+        is_removed_route = ((target.app_id, target.route) in removed_routes_by_app) if has_app_scoped_removed else (target.route in plan.removed_routes)
 
         # Functional test outcome
         if cand_res is not None:
@@ -723,38 +942,103 @@ async def run_visual_verification_pipeline(
                 )
             )
 
-        # Accessibility diff for this target
-        a11y_diff = diff_accessibility(
-            base_res.accessibility_violations if (base_res and base_res.accessibility_complete) else None,
-            cand_res.accessibility_violations if cand_res else [],
-            baseline_available=bool(base_res and base_res.accessibility_complete and not is_new_route),
-            candidate_scanned=bool(cand_res and cand_res.accessibility_complete),
-            blocking_impacts=blocking_impacts,
-            block_preexisting=block_preexisting,
-            ignored_rules=ignored_a11y_rules,
-            scanner_engine=cand_res.accessibility_engine if cand_res else "axe-core",
-        )
-        all_a11y_diffs.append(a11y_diff)
-        has_a11y_reg = a11y_diff.blocking_new_violations > 0
-        for v in a11y_diff.new_violations:
-            is_blocking = v.impact in {i.lower() for i in blocking_impacts}
-            findings.append(
-                VisualFinding(
-                    finding_id=f"vis-a11y-{v.fingerprint[:12]}",
-                    kind="accessibility_regression",
-                    severity="critical" if v.impact == "critical" else ("high" if v.impact == "serious" else "medium"),
-                    blocking=is_blocking,
-                    confirmed_deterministic=True,
-                    title=f"New accessibility violation: {v.rule_id} ({v.impact})",
-                    message=f"{v.help or v.description} on {target.route} ({target.viewport.name}/{target.theme}).",
-                    route=target.route,
-                    viewport=target.viewport.name,
-                    theme=target.theme,
-                    scenario_id=target.scenario_id,
-                    validation_state=ValidationState.CONFIRMED.value,
-                    source="axe-core",
-                )
+        # Accessibility diff for this target (respects a11y_enabled, multi-scan checkpoints, and baseline availability)
+        if not a11y_enabled:
+            a11y_diff = AccessibilityDiff(
+                scan_complete=True,
+                scanner_engine="disabled",
+                notes=["Accessibility scanning disabled by repository policy."],
             )
+            has_a11y_reg = False
+        elif is_removed_route:
+            a11y_diff = AccessibilityDiff(
+                scan_complete=True,
+                scanner_engine=base_res.accessibility_engine if base_res else "axe-core",
+                notes=["Route removed in candidate revision; candidate accessibility scan not applicable."],
+            )
+            has_a11y_reg = False
+        else:
+            cand_scanned = bool(cand_res and cand_res.accessibility_complete)
+            base_scanned = bool(base_res and base_res.accessibility_complete)
+            if not is_new_route and not base_scanned:
+                # Existing route without a usable baseline scan: report incomplete rather than blaming pre-existing debt as new.
+                a11y_diff = AccessibilityDiff(
+                    scan_complete=False,
+                    scanner_engine=cand_res.accessibility_engine if cand_res else "axe-core",
+                    notes=[
+                        "Baseline accessibility scan was unavailable for this existing route; "
+                        "cannot distinguish newly introduced violations from pre-existing debt."
+                    ],
+                )
+            elif cand_res and cand_res.accessibility_scans:
+                per_scan_diffs: list[AccessibilityDiff] = []
+                base_scans = base_res.accessibility_scans if base_res else {}
+                base_scans_ok = base_res.accessibility_scans_complete if base_res else {}
+                scan_cp_ids = list(dict.fromkeys([*base_scans.keys(), *cand_res.accessibility_scans.keys()]))
+                for scp in scan_cp_ids:
+                    c_ok = bool(cand_res.accessibility_scans_complete.get(scp, cand_scanned))
+                    b_ok = bool(base_scans_ok.get(scp, base_scanned)) if base_res else False
+                    if not is_new_route and not b_ok:
+                        per_scan_diffs.append(
+                            AccessibilityDiff(
+                                scan_complete=False,
+                                scanner_engine=cand_res.accessibility_engine,
+                                notes=[f"Baseline accessibility scan incomplete for checkpoint '{scp}'."],
+                            )
+                        )
+                    else:
+                        per_scan_diffs.append(
+                            diff_accessibility(
+                                base_scans.get(scp) if (b_ok and not is_new_route) else None,
+                                cand_res.accessibility_scans.get(scp, []),
+                                baseline_available=bool(b_ok and not is_new_route),
+                                candidate_scanned=c_ok,
+                                blocking_impacts=blocking_impacts,
+                                block_preexisting=block_preexisting,
+                                ignored_rules=ignored_a11y_rules,
+                                scanner_engine=cand_res.accessibility_engine,
+                            )
+                        )
+                a11y_diff = merge_accessibility_diffs(per_scan_diffs)
+            else:
+                a11y_diff = diff_accessibility(
+                    base_res.accessibility_violations if (base_scanned and not is_new_route) else None,
+                    cand_res.accessibility_violations if cand_res else [],
+                    baseline_available=bool(base_scanned and not is_new_route),
+                    candidate_scanned=cand_scanned,
+                    blocking_impacts=blocking_impacts,
+                    block_preexisting=block_preexisting,
+                    ignored_rules=ignored_a11y_rules,
+                    scanner_engine=cand_res.accessibility_engine if cand_res else "axe-core",
+                )
+            all_a11y_diffs.append(a11y_diff)
+            has_a11y_reg = a11y_diff.blocking_new_violations > 0
+            if not a11y_diff.scan_complete:
+                gap_msg = f"{target.route} ({target.viewport.name}/{target.theme}): accessibility scan incomplete."
+                if target.required:
+                    missing_reasons.append(gap_msg)
+                else:
+                    optional_missing_reasons.append(gap_msg)
+            block_impact_set = {str(i).lower() for i in blocking_impacts}
+            for v in a11y_diff.new_violations:
+                is_blocking = v.impact in block_impact_set
+                findings.append(
+                    VisualFinding(
+                        finding_id=f"vis-a11y-{v.fingerprint[:12]}",
+                        kind="accessibility_regression",
+                        severity="critical" if v.impact == "critical" else ("high" if v.impact == "serious" else "medium"),
+                        blocking=is_blocking,
+                        confirmed_deterministic=True,
+                        title=f"New accessibility violation: {v.rule_id} ({v.impact})",
+                        message=f"{v.help or v.description} on {target.route} ({target.viewport.name}/{target.theme}).",
+                        route=target.route,
+                        viewport=target.viewport.name,
+                        theme=target.theme,
+                        scenario_id=target.scenario_id,
+                        validation_state=ValidationState.CONFIRMED.value,
+                        source="axe-core",
+                    )
+                )
 
         # Checkpoint pairing by stable checkpoint_id (never positional filenames!)
         base_cps = {cp.checkpoint_id: cp for cp in (base_res.checkpoints if base_res else [])}
@@ -794,7 +1078,7 @@ async def run_visual_verification_pipeline(
                 before_ref, dedup = art_store.store_artifact(
                     data=before_bytes,
                     kind="before",
-                    tenant_id=tenant_id,
+                    tenant_id=norm_tenant,
                     installation_id=installation_id,
                     repo=repo,
                     pr_number=pr_number,
@@ -810,7 +1094,7 @@ async def run_visual_verification_pipeline(
                 after_ref, dedup = art_store.store_artifact(
                     data=after_bytes,
                     kind="after",
-                    tenant_id=tenant_id,
+                    tenant_id=norm_tenant,
                     installation_id=installation_id,
                     repo=repo,
                     pr_number=pr_number,
@@ -826,7 +1110,7 @@ async def run_visual_verification_pipeline(
                 diff_ref, dedup = art_store.store_artifact(
                     data=diff_res.diff_png,
                     kind="diff",
-                    tenant_id=tenant_id,
+                    tenant_id=norm_tenant,
                     installation_id=installation_id,
                     repo=repo,
                     pr_number=pr_number,
@@ -841,7 +1125,7 @@ async def run_visual_verification_pipeline(
                 heat_ref, dedup = art_store.store_artifact(
                     data=diff_res.heatmap_png,
                     kind="heatmap",
-                    tenant_id=tenant_id,
+                    tenant_id=norm_tenant,
                     installation_id=installation_id,
                     repo=repo,
                     pr_number=pr_number,
@@ -911,15 +1195,28 @@ async def run_visual_verification_pipeline(
                 VisualDiffClassification.INCOMPARABLE,
                 VisualDiffClassification.INCOMPLETE_VERIFICATION,
             ):
-                missing_reasons.append(f"{target.route} ({target.viewport.name}/{target.theme}): {diff_res.classification_reason}")
+                gap_msg = f"{target.route} ({target.viewport.name}/{target.theme}/{target.browser}): {diff_res.classification_reason}"
+                if target.required:
+                    missing_reasons.append(gap_msg)
+                else:
+                    optional_missing_reasons.append(gap_msg)
 
         if target_verified:
             if target.required:
                 req_completed += 1
+                skey = target.runtime_surface.value
+                req_completed_by_surface[skey] = req_completed_by_surface.get(skey, 0) + 1
             else:
                 opt_completed += 1
 
-    merged_a11y = merge_accessibility_diffs(all_a11y_diffs)
+    if not a11y_enabled:
+        merged_a11y = AccessibilityDiff(
+            scan_complete=True,
+            scanner_engine="disabled",
+            notes=["Accessibility scanning disabled by repository policy."],
+        )
+    else:
+        merged_a11y = merge_accessibility_diffs(all_a11y_diffs)
     _finish_node("ui_functional_tests", output={"total": len(scenario_results)})
     _finish_node("visual_comparison", output={"checkpoints": len(checkpoints)})
     _finish_node("accessibility_scan", output={"new_violations": len(merged_a11y.new_violations)})
@@ -928,11 +1225,12 @@ async def run_visual_verification_pipeline(
     vision_cfg = getattr(config, "vision", None)
     vision_enabled = bool(getattr(vision_cfg, "enabled", True)) if vision_cfg is not None else (llm_call is not None)
     allow_private_images = bool(getattr(vision_cfg, "allow_private_images", False)) if vision_cfg is not None else False
-    max_vision_images = int(getattr(vision_cfg, "max_images", 4) or 4) if vision_cfg is not None else 4
+    raw_max_imgs = getattr(vision_cfg, "max_images", None) if vision_cfg is not None else None
+    max_vision_images = 4 if raw_max_imgs is None else int(raw_max_imgs)
 
     def _load_art_bytes(aid: str) -> bytes | None:
         try:
-            _, data = art_store.read_artifact(aid, tenant_id=tenant_id, repo=repo)
+            _, data = art_store.read_artifact(aid, tenant_id=norm_tenant, repo=repo, pr_number=pr_number)
             return data
         except Exception:
             return None
@@ -958,7 +1256,7 @@ async def run_visual_verification_pipeline(
         llm_client=llm_client,
         llm_call=llm_call,
         budget_ledger=budget_ledger,
-        tenant_id=tenant_id,
+        tenant_id=norm_tenant,
         workflow_id=task_id,
     )
     findings.extend(ai_findings)
@@ -967,19 +1265,23 @@ async def run_visual_verification_pipeline(
     # 9. Finding validation & overall status determination
     surface_coverage: dict[str, str] = {}
     for app in plan.affected_apps:
-        surface_coverage[app.runtime_surface.value] = "verified" if req_completed > 0 else "incomplete"
-        if app.runtime_surface.value == "desktop_browser_frontend":
+        surf = app.runtime_surface.value
+        planned_s = req_planned_by_surface.get(surf, 0)
+        completed_s = req_completed_by_surface.get(surf, 0)
+        surface_coverage[surf] = "verified" if (planned_s > 0 and completed_s >= planned_s) else "incomplete"
+        if surf == "desktop_browser_frontend":
             surface_coverage["desktop_tauri_native"] = "not_tested_by_browser_runner"
 
     coverage = VisualCoverageSummary(
-        required_planned=len(plan.required_coverage),
+        required_planned=len(plan.required_coverage) + len(plan.omitted_required_scenarios),
         required_completed=req_completed,
         optional_planned=len(plan.optional_coverage),
         optional_completed=opt_completed,
         baseline_cache_hits=baseline_run.cache_hits,
         missing_reasons=list(dict.fromkeys(missing_reasons)),
+        optional_missing_reasons=list(dict.fromkeys(optional_missing_reasons)),
         incomplete_file_list=plan.incomplete_file_list,
-        budget_exceeded=False,
+        budget_exceeded=bool(plan.omitted_required_scenarios),
         provider_unavailable=bool(baseline_run.infra_error or candidate_run.infra_error),
         surface_coverage=surface_coverage,
     )
@@ -1023,7 +1325,7 @@ async def run_visual_verification_pipeline(
 
     report = VisualVerificationReport(
         report_id=report_id,
-        tenant_id=tenant_id,
+        tenant_id=norm_tenant,
         installation_id=installation_id,
         repo=repo,
         pr_number=pr_number,
@@ -1055,14 +1357,7 @@ async def run_visual_verification_pipeline(
     report.evidence_digest = report.compute_evidence_digest()
 
     # 10. Persist & optionally publish (never publish stale results)
-    if overall_status is not VisualVerificationStatus.STALE and publish_fn is not None:
-        comment_url, check_id, conclusion = await publish_fn(report)
-        report.comment_url = comment_url
-        report.check_run_id = check_id
-        report.check_run_conclusion = conclusion
-
-    if kv is not None:
-        save_visual_report(kv, report)
+    await _persist_and_publish(report, allow_publish=True)
     _finish_node("visual_evidence_publication", output={"report_id": report.report_id, "digest": report.evidence_digest})
     return report, graph
 
@@ -1138,15 +1433,21 @@ async def run_visual_repair_and_reverify(
         loop.set_current_head(new_head)
         # Independently re-verify on the new head SHA
         new_report = await reverify_fn(new_head)
+        head_matches = new_report.revision.head_sha.lower() == new_head.lower()
         new_blocking = [f for f in new_report.findings if f.confirmed_deterministic and f.blocking]
         prev_blocking_n = len([f for f in current_report.findings if f.confirmed_deterministic and f.blocking])
         verified_clean = (
-            new_report.status in (VisualVerificationStatus.PASSED, VisualVerificationStatus.PASSED_WITH_CHANGES)
+            head_matches
+            and new_report.status in (VisualVerificationStatus.PASSED, VisualVerificationStatus.PASSED_WITH_CHANGES)
             and len(new_blocking) == 0
             and new_report.coverage.mandatory_complete
         )
-        made_progress = len(new_blocking) < prev_blocking_n or verified_clean
-        fail_sig = None if verified_clean else (new_blocking[0].fingerprint if new_blocking else new_report.status.value)
+        made_progress = head_matches and (len(new_blocking) < prev_blocking_n or verified_clean)
+        fail_sig = (
+            "mismatched_reverify_head_sha"
+            if not head_matches
+            else (None if verified_clean else (new_blocking[0].fingerprint if new_blocking else new_report.status.value))
+        )
 
         outcome = RepairOutcome(
             iteration=iteration,
@@ -1156,26 +1457,28 @@ async def run_visual_repair_and_reverify(
             progress=made_progress,
             ci_state="passed" if verified_clean else "failed",
             independent_verification=verified_clean,
-            remaining_open=len(new_blocking),
+            remaining_open=len(new_blocking) if head_matches else prev_blocking_n,
         )
         decision = loop.record(outcome)
-        new_report.repair_history.append({
-            "iteration": iteration,
-            "from_report_id": current_report.report_id,
-            "from_head_sha": current_report.revision.head_sha,
-            "to_head_sha": new_head,
-            "verified": verified_clean,
-            "remaining_blocking": len(new_blocking),
-            "decision": decision.action.value,
-        })
+        if head_matches:
+            new_report.repair_history.append({
+                "iteration": iteration,
+                "from_report_id": current_report.report_id,
+                "from_head_sha": current_report.revision.head_sha,
+                "to_head_sha": new_head,
+                "verified": verified_clean,
+                "remaining_blocking": len(new_blocking),
+                "decision": decision.action.value,
+            })
+            current_report = new_report
         iterations.append({
             "iteration": iteration,
             "new_head_sha": new_head,
-            "new_report_id": new_report.report_id,
+            "new_report_id": new_report.report_id if head_matches else "",
+            "head_matches": head_matches,
             "verified": verified_clean,
             "decision": decision.model_dump(),
         })
-        current_report = new_report
         if decision.action in (LoopAction.STOP, LoopAction.ESCALATE_HUMAN):
             break
 
