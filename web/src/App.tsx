@@ -96,12 +96,12 @@ function BrandMark({ size = "sm" }: { size?: "sm" | "lg" }) {
   return (
     <div
       className={cn(
-        "brand-mark relative flex shrink-0 items-center justify-center overflow-hidden bg-linear-to-br from-[#4f7bff] via-[#2748d6] to-[#16276b] text-white shadow-[0_6px_16px_-6px_rgb(39_72_214/0.65),inset_0_1px_0_rgb(255_255_255/0.28)]",
+        "brand-mark relative flex shrink-0 items-center justify-center overflow-hidden bg-gradient-to-br from-[#0f172a] via-[#1e3a8a] to-[#1e1b4b] text-white shadow-[0_6px_16px_-6px_rgb(15_23_42/0.75),inset_0_1px_0_rgb(255_255_255/0.12)]",
         lg ? "size-11 rounded-[13px]" : "size-8 rounded-[10px]",
       )}
       aria-hidden="true"
     >
-      <span className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-linear-to-b from-white/25 to-transparent" />
+      <span className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-t from-white/12 to-transparent" />
       <svg viewBox="88 80 336 338" className={cn("relative", lg ? "size-6" : "size-[18px]")} fill="none">
         <g stroke="currentColor" strokeWidth="30" strokeLinecap="round" strokeLinejoin="round">
           <path className="brand-draw" pathLength={1} style={delay(0)} d="M164 188V324" />
@@ -111,7 +111,7 @@ function BrandMark({ size = "sm" }: { size?: "sm" | "lg" }) {
         </g>
         <g className="brand-node" style={delay(520)}>
           <circle cx="348" cy="142" r="54" fill="currentColor" />
-          <path className="brand-check" d="M326 142l16 16 30-32" stroke="#2748d6" strokeWidth="24" strokeLinecap="round" strokeLinejoin="round" />
+          <path className="brand-check" d="M326 142l16 16 30-32" stroke="#3b82f6" strokeWidth="24" strokeLinecap="round" strokeLinejoin="round" />
         </g>
       </svg>
     </div>
