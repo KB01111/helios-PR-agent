@@ -514,3 +514,165 @@ export function rollbackWorkflowLearning(
 ): Promise<WorkflowOperatorResponse> {
   return apiMut<WorkflowOperatorResponse>("POST", `/workflow/learning/${encodeURIComponent(id)}/rollback`, body ?? {});
 }
+
+/* ----------------------------------------------------- visual verification */
+
+export interface DesktopVisualArtifactRef {
+  artifact_id: string;
+  kind: string;
+  content_hash: string;
+  mime_type: string;
+  byte_size: number;
+  width?: number | null;
+  height?: number | null;
+  authenticated_path: string;
+  public_url: string;
+  private_repo: boolean;
+  expired: boolean;
+}
+
+export interface DesktopVisualCheckpoint {
+  evidence_id: string;
+  scenario_id: string;
+  checkpoint_id: string;
+  route: string;
+  viewport: string;
+  width: number;
+  height: number;
+  theme: "light" | "dark";
+  browser: string;
+  runtime_surface: string;
+  before_artifact?: DesktopVisualArtifactRef | null;
+  after_artifact?: DesktopVisualArtifactRef | null;
+  diff_artifact?: DesktopVisualArtifactRef | null;
+  heatmap_artifact?: DesktopVisualArtifactRef | null;
+  changed_pixels: number | null;
+  total_pixels: number;
+  changed_percent: number | null;
+  classification: string;
+  classification_reason: string;
+  baseline_sha: string;
+  candidate_sha: string;
+  baseline_cache_hit: boolean;
+}
+
+export interface DesktopVisualReport {
+  report_id: string;
+  repo: string;
+  pr_number: number;
+  status: string;
+  policy_mode: string;
+  evidence_digest: string;
+  revision: {
+    base_sha: string;
+    merge_base_sha?: string | null;
+    head_sha: string;
+    comparison_strategy: string;
+  };
+  coverage: {
+    required_planned: number;
+    required_completed: number;
+    baseline_cache_hits: number;
+    missing_reasons: string[];
+    surface_coverage: Record<string, string>;
+  };
+  checkpoints: DesktopVisualCheckpoint[];
+  scenario_results: Array<{
+    scenario_id: string;
+    viewport: string;
+    theme: string;
+    browser: string;
+    outcome: string;
+    failure_reason: string;
+  }>;
+  accessibility: {
+    scan_complete: boolean;
+    new_violations: Array<{ rule_id: string; impact: string; help: string; fingerprint: string }>;
+    preexisting_violations: Array<{ rule_id: string; impact: string }>;
+    blocking_new_violations: number;
+    wcag_disclaimer: string;
+  };
+  browser_errors: Array<{ kind: string; message: string; intentional: boolean }>;
+  ai_analysis: {
+    available: boolean;
+    verdict: string;
+    summary: string;
+    fallback_reason: string;
+    score: number;
+  };
+  updated_at: string;
+}
+
+export interface DesktopPullVisualResponse {
+  repo: string;
+  pr_number: number;
+  report: DesktopVisualReport | null;
+  history: Array<{
+    head_sha: string;
+    baseline_sha: string;
+    status: string;
+    updated_at: string;
+  }>;
+}
+
+export function getPullVisual(
+  repo: string,
+  pr: number,
+  headSha?: string,
+  timeoutMs = 20000,
+): Promise<DesktopPullVisualResponse> {
+  const qs = headSha ? `?head_sha=${encodeURIComponent(headSha)}` : "";
+  return apiGet<DesktopPullVisualResponse>(`${repoApiPath(repo)}/pulls/${pr}/visual${qs}`, undefined, timeoutMs);
+}
+
+export function triggerPullVisualVerify(
+  repo: string,
+  pr: number,
+): Promise<{ ok: boolean; report: DesktopVisualReport }> {
+  return apiMut("POST", `${repoApiPath(repo)}/pulls/${pr}/visual/verify`, {}, undefined, undefined, 90000);
+}
+
+export function approvePullVisual(
+  repo: string,
+  pr: number,
+  body: { head_sha: string; baseline_sha: string; evidence_digest: string; reason?: string },
+): Promise<{ ok: boolean; report: DesktopVisualReport }> {
+  return apiMut("POST", `${repoApiPath(repo)}/pulls/${pr}/visual/approve`, body);
+}
+
+export async function fetchVisualArtifactObjectUrl(
+  path: string,
+  options?: { baseOverride?: string; signal?: AbortSignal },
+): Promise<string> {
+  const base = (options?.baseOverride || backendUrl()).replace(/\/+$/, "");
+  const token = apiToken();
+  const normPath = path.startsWith("/") ? path : `/${path}`;
+
+  // Prefer Tauri's authenticated binary proxy so Bearer credentials stay out of webview URLs.
+  try {
+    const res = await tauriInvoke<{ content_type: string; data_base64: string }>("backend_fetch_binary", {
+      backendUrl: base,
+      path: normPath,
+      apiToken: token || null,
+    });
+    if (res && typeof res.data_base64 === "string") {
+      const bin = atob(res.data_base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: res.content_type || "image/png" });
+      return URL.createObjectURL(blob);
+    }
+  } catch (e) {
+    if (!tauriUnavailable(e)) throw e;
+  }
+
+  const headers: Record<string, string> = { Accept: "image/png, image/*, application/octet-stream" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const resp = await fetch(base + normPath, { headers, signal: options?.signal });
+  if (!resp.ok) {
+    const txt = (await resp.text().catch(() => "")).slice(0, 200);
+    throw new Error(`HTTP ${resp.status}${txt ? `: ${txt}` : ""}`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}

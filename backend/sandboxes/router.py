@@ -130,6 +130,64 @@ _DEFAULT_RELIABILITY: dict[str, float] = {
     "local": 0.85,
 }
 
+# Explicit provider capability declarations (never assume every sandbox supports browser execution).
+PROVIDER_CAPABILITIES: dict[str, dict[str, bool]] = {
+    "vercel_sandbox": {
+        "execution": True,
+        "browser_execution": True,
+        "playwright": True,
+        "artifact_extraction": True,
+        "network_isolation": True,
+    },
+    "upstash_box": {
+        "execution": True,
+        "browser_execution": True,
+        "playwright": True,
+        "artifact_extraction": True,
+        "network_isolation": True,
+    },
+    "codesandbox": {
+        "execution": True,
+        # Disabled by default until runtime/browser/artifact/security verification flag is enabled.
+        "browser_execution": False,
+        "playwright": False,
+        "artifact_extraction": False,
+        "network_isolation": True,
+    },
+    "local": {
+        "execution": True,
+        "browser_execution": True,
+        "playwright": True,
+        "artifact_extraction": True,
+        "network_isolation": False,
+    },
+    "review_only": {
+        "execution": False,
+        "browser_execution": False,
+        "playwright": False,
+        "artifact_extraction": False,
+        "network_isolation": False,
+    },
+}
+
+
+def provider_capabilities(provider: str) -> dict[str, bool]:
+    """Return effective runtime capabilities for ``provider`` (accounting for feature flags)."""
+    name = str(provider or "").strip().lower()
+    caps = dict(PROVIDER_CAPABILITIES.get(name, {}))
+    if name == "codesandbox":
+        verified = (os.environ.get("HELIOS_CODESANDBOX_BROWSER_VERIFIED") or "").strip() == "1"
+        caps["browser_execution"] = verified
+        caps["playwright"] = verified
+        caps["artifact_extraction"] = verified
+    return caps
+
+
+def provider_supports_browser(provider: str) -> bool:
+    """True only when ``provider`` has verified browser/Playwright execution & artifact extraction."""
+    caps = provider_capabilities(provider)
+    return bool(caps.get("browser_execution") and caps.get("playwright") and caps.get("artifact_extraction"))
+
 
 def _module_available(name: str) -> bool:
     if name in sys.modules:
@@ -148,6 +206,7 @@ def select_execution_provider(
     reliability_scores: dict[str, float] | None = None,
     estimated_duration_s: float = 60,
     allow_local: bool = False,
+    requires_browser: bool = False,
 ) -> dict[str, Any]:
     """Select the highest-scoring execution-capable provider for verification gates.
 
@@ -177,6 +236,11 @@ def select_execution_provider(
     for name in _EXECUTION_PROVIDERS:
         reasons: list[str] = []
         eligible = True
+
+        # 0. Browser capability gate when visual/Playwright execution is required.
+        if requires_browser and not provider_supports_browser(name):
+            eligible = False
+            reasons.append("browser_execution_unsupported")
 
         # 1. Availability / configuration checks (never fabricate availability).
         if name == "local":
@@ -306,11 +370,17 @@ def select_execution_provider(
     candidates.sort(key=lambda c: (c["eligible"], c["score"], c["provider"]), reverse=True)
     eligible_candidates = [c for c in candidates if c["eligible"]]
     if not eligible_candidates:
+        all_reasons = [
+            f"{c['provider']}: {', '.join(c['reasons'])}"
+            for c in candidates
+            if c.get("reasons")
+        ]
         return {
             "provider": None,
             "execution_capable": False,
             "score": 0.0,
             "candidates": candidates,
+            "reasons": all_reasons or ["no_execution_capable_provider_available"],
             "fallback_reason": "no_execution_capable_provider_available",
         }
 
@@ -320,6 +390,8 @@ def select_execution_provider(
         "execution_capable": True,
         "score": winner["score"],
         "candidates": candidates,
+        "reasons": [f"selected {winner['provider']} (score {winner['score']})"],
+        "capabilities": provider_capabilities(winner["provider"]),
         "fallback_reason": "",
     }
 

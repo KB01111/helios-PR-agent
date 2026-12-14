@@ -51,7 +51,7 @@ def _run_kind(entry: Any) -> str:
     word = str(outcome or "").strip().lower()
     if word in ("passed", "pass", "ok", "success"):
         return "pass"
-    if word in ("failed", "failure", "fail", "error"):
+    if word in ("failed", "failure", "fail", "error", "deterministic_failure"):
         return "fail"
     if word in _TIMEOUT_WORDS:
         return "timeout"

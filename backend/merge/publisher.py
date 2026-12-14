@@ -1785,6 +1785,78 @@ def _resolve_workflow_gate_context(
     return risk_band, external_collection_complete, required_threads_resolved, sandbox_verification_passed
 
 
+def _resolve_visual_gate_inputs(
+    repo: str,
+    pr_num: int,
+    head_sha: str,
+    signals: Any,
+    cfg: dict[str, Any],
+) -> tuple[Any, str, str | None]:
+    """Load effective visual verification policy mode, evidence report, and live base SHA."""
+    visual_policy_mode = "advisory"
+    base_ref = str(
+        (getattr(signals, "base_ref", None) if not isinstance(signals, dict) else signals.get("base_ref"))
+        or cfg.get("base_ref")
+        or ""
+    ).strip()
+    current_base_sha = (
+        str(
+            (getattr(signals, "base_sha", None) if not isinstance(signals, dict) else signals.get("base_sha"))
+            or cfg.get("base_sha")
+            or ""
+        ).strip()
+        or None
+    )
+    try:
+        saved_vis = store.rget_json(f"viscfg:{repo.lower()}")
+        if isinstance(saved_vis, dict):
+            if saved_vis.get("enabled") is False:
+                visual_policy_mode = "off"
+            elif str(saved_vis.get("mode") or "").strip().lower() in ("off", "advisory", "enforce"):
+                visual_policy_mode = str(saved_vis["mode"]).strip().lower()
+        else:
+            cached_rc = store.rget_json(dm.repo_config_key(repo))
+            rc_inner = cached_rc.get("config") if isinstance(cached_rc, dict) else None
+            rc_ref = str(cached_rc.get("ref") or "").strip() if isinstance(cached_rc, dict) else ""
+            ref_ok = not base_ref or not rc_ref or rc_ref == base_ref
+            if ref_ok and isinstance(cached_rc, dict) and cached_rc.get("invalid_visual"):
+                # Surface invalid visual policy in base-branch YAML by failing closed instead of treating it as absent.
+                return None, "enforce", current_base_sha
+            if isinstance(rc_inner, dict) and ref_ok:
+                vis_sec = rc_inner.get("visual_verification")
+                if isinstance(vis_sec, dict):
+                    if vis_sec.get("enabled") is False:
+                        visual_policy_mode = "off"
+                    elif str(vis_sec.get("mode") or "").strip().lower() in ("off", "advisory", "enforce"):
+                        visual_policy_mode = str(vis_sec["mode"]).strip().lower()
+            elif isinstance(cfg.get("visual_verification"), dict):
+                vis_sec = cfg["visual_verification"]
+                if vis_sec.get("enabled") is False:
+                    visual_policy_mode = "off"
+                elif str(vis_sec.get("mode") or "").strip().lower() in ("off", "advisory", "enforce"):
+                    visual_policy_mode = str(vis_sec["mode"]).strip().lower()
+    except Exception:
+        pass
+
+    visual_report: Any = None
+    if visual_policy_mode != "off":
+        try:
+            try:
+                from design import visual as vmod
+            except ImportError:  # pragma: no cover
+                from backend.design import visual as vmod  # type: ignore[no-redef]
+            tenant_id = str(cfg.get("tenant_id") or "default").strip() or "default"
+            visual_report = vmod.load_visual_report(
+                store, repo, pr_num, head_sha=head_sha, tenant_id=tenant_id
+            )
+            if visual_report is None:
+                visual_report = vmod.load_visual_report(store, repo, pr_num, tenant_id=tenant_id)
+        except Exception:
+            visual_report = None
+
+    return visual_report, visual_policy_mode, current_base_sha
+
+
 def _enforced_workflow_gate(
     repo: str,
     pr_num: int,
@@ -1814,6 +1886,9 @@ def _enforced_workflow_gate(
             required_threads_resolved,
             sandbox_verification_passed,
         ) = _resolve_workflow_gate_context(repo, pr_num, head_sha, cfg)
+        visual_report, visual_policy_mode, current_base_sha = _resolve_visual_gate_inputs(
+            repo, pr_num, head_sha, signals, cfg
+        )
         policy_cfg = cfg.get("merge_gate_policy") if isinstance(cfg.get("merge_gate_policy"), dict) else {}
         if required_approvals is None:
             raw_ra = policy_cfg.get("require_approvals")
@@ -1835,6 +1910,9 @@ def _enforced_workflow_gate(
             risk_band=risk_band,
             external_collection_complete=external_collection_complete,
             sandbox_verification_passed=sandbox_verification_passed,
+            visual_verification=visual_report,
+            visual_policy_mode=visual_policy_mode,
+            current_base_sha=current_base_sha,
         )
         try:
             decision = gate_from_merge_signals(signals, required_approvals=eff_req_approvals, **gate_kwargs)

@@ -80,8 +80,9 @@ async function proxy(request: Request, env: Env, path: string, identity: ProxyId
   const secretName = backend.id === "primary" ? "BACKEND_API_TOKEN" : "BACKUP_BACKEND_API_TOKEN";
 
   const url = new URL(request.url);
+  const isVisualArtifact = /\/visual\/artifacts\/[^/]+$/.test(path);
   const headers = new Headers({
-    Accept: "application/json",
+    Accept: isVisualArtifact ? (request.headers.get("Accept") || "image/png,application/octet-stream,*/*") : "application/json",
     "X-PR-Agent-Dashboard-User": identity.userId,
     "X-PR-Agent-Tenant": identity.tenantId,
     "X-PR-Agent-Role": identity.role,

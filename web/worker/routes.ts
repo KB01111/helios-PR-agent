@@ -38,6 +38,7 @@ const ADMIN_ONLY: { method: string; re: RegExp }[] = [
   { method: "POST", re: /^\/workflow\/learning\/[^/]+\/rollback$/ },
   { method: "POST", re: /^\/tenancy\/installations\/bind$/ },
   { method: "POST", re: /^\/tenancy\/migrate-legacy$/ },
+  { method: "PUT", re: /\/visual\/config$/ },
 ];
 
 export function canAccess(role: Role, method: string, path: string): boolean {
@@ -120,6 +121,13 @@ const RULES: [Method, string][] = [
   ["POST", `${PR}/review`],
   ["POST", `${PR}/fix`],
   ["GET", `${PR}/fixes`],
+  ["GET", `${PR}/visual`],
+  ["GET", `${PR}/visual/history`],
+  ["POST", `${PR}/visual/verify`],
+  ["POST", `${PR}/visual/approve`],
+  ["GET", `${PR}/visual/artifacts/${MEM_ID}`],
+  ["GET", `${REPO}/visual/config`],
+  ["PUT", `${REPO}/visual/config`],
 ];
 
 const COMPILED = RULES.map(([method, pattern]) => ({ method, re: new RegExp(`^${pattern}$`) }));
@@ -133,7 +141,7 @@ export function isAllowedRoute(method: string, path: string): boolean {
 
 /** Calls that run an LLM review, wiki indexing, AI fix, workflow reconciliation/verification, or sandbox smoke test can take a while. */
 export function timeoutFor(path: string): number {
-  return /\/(review|bootstrap|recompute|wiki\/index|wiki\/ask|fix|workflow\/(reconcile|retry|verify)|sandboxes\/smoke-test)$/.test(path)
+  return /\/(review|bootstrap|recompute|wiki\/index|wiki\/ask|fix|workflow\/(reconcile|retry|verify)|visual\/verify|sandboxes\/smoke-test)$/.test(path)
     ? 120_000
     : 30_000;
 }

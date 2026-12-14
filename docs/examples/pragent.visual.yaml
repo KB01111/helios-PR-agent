@@ -1,0 +1,69 @@
+# Helios PR Agent — Working Visual Verification Configuration Example
+# Policy precedence & security:
+# 1. A saved dashboard visual policy (`PUT /repos/{owner}/{name}/visual/config`)
+#    takes precedence over repository YAML.
+# 2. Cached base-branch `.pragent.yaml` is used as the fallback when no saved
+#    dashboard policy exists.
+# 3. The untrusted candidate PR head branch is NEVER used as a policy source.
+
+profile: chill
+merge_gate: advisory
+
+visual_verification:
+  enabled: true
+  # off | advisory | enforce
+  # Default is advisory so existing installations remain non-blocking until explicitly enabled.
+  mode: advisory
+  policy_version: helios-visual-v1
+  comparison_strategy: target_branch
+  project_dirs:
+    - web
+  ui_globs:
+    - "web/src/**"
+    - "src/**"
+    - "**/*.css"
+    - "**/*.tsx"
+    - "**/*.svg"
+  # Commands run inside `web/` (use `npm run build:web` / `npm run dev:web -- --host localhost --port 5173` for the root browser frontend; root `npm run build` / `npm run dev` invoke Tauri).
+  install_command: "npm ci --no-audit --no-fund"
+  build_command: "npm run build"
+  preview_command: "npm run dev -- --host localhost --port 5173"
+  preview_url: "http://localhost:5173"
+  ready_selector: "main, [data-testid='app-ready']"
+  routes:
+    - "/"
+    - "/inbox"
+    - "/memory"
+    - "/settings"
+    - "/pulls/demo/helios/1"
+  viewports:
+    - desktop
+    - mobile
+  themes: both
+  browsers:
+    - chromium
+  # 5 routes × 2 viewports × 2 themes = 20 normal views (30 with tablet on high-risk expansion).
+  max_screenshots: 36
+  max_scenarios: 8
+  execution_budget_s: 600
+  diff_threshold: 0.1
+  masks:
+    - selector: "[data-visual-mask='timestamp']"
+      reason: "Relative timestamps vary across captures"
+  accessibility:
+    enabled: true
+    fail_on_new_impacts:
+      - critical
+      - serious
+    block_existing: false
+    ignore_rules: []
+  artifact_storage:
+    provider: local
+    retention_days: 14
+    max_bytes: 262144000
+  vision:
+    enabled: true
+    allow_private_images: false
+    max_images: 4
+  human_approval_required: false
+  allow_candidate_tests: false

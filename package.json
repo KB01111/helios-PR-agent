@@ -10,15 +10,21 @@
     "build": "tauri build",
     "build:web": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "preview:web": "vite preview"
+    "preview:web": "vite preview",
+    "test:ui:web": "npm --prefix web run test:ui",
+    "test:ui:desktop": "playwright test",
+    "test:ui": "npm run test:ui:web && npm run test:ui:desktop",
+    "test:ui:report": "playwright show-report playwright-report-desktop"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "axe-core": "^4.14.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"

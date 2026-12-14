@@ -42,6 +42,8 @@ log = logging.getLogger("pr-agent.merge.signals")
 GITHUB_API = "https://api.github.com"
 OWN_CHECK_RUN_NAME = "PR Agent · Merge readiness"
 OWN_STATUS_CONTEXT = "pr-agent/merge-readiness"
+OWN_VISUAL_CHECK_RUN_NAME = "Helios / Visual Verification"
+OWN_VISUAL_STATUS_CONTEXT = "helios/visual-verification"
 _MAX_SIGNAL_PAGES = 10
 _NEXT_LINK_RE = re.compile(r'<[^>]+>\s*;\s*rel="?next"?', re.IGNORECASE)
 

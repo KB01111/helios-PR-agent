@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { PrIntelligence, createStaleResponseGuard } from "@/components/pr-intelligence";
+import { VisualChangesPanel } from "@/components/visual-changes";
 import {
   Badge,
   Button,
@@ -369,6 +370,15 @@ export default function PrDetailPage() {
         prNumber={parsed.prNumber}
         baseBranch={pr?.base_ref}
         liveHeadSha={pr?.head_sha}
+        onActionComplete={reloadDetail}
+      />
+
+      {/* Visual Changes & Automated UI Verification */}
+      <VisualChangesPanel
+        repo={repo}
+        prNumber={prNumber}
+        liveHeadSha={pr?.head_sha ?? null}
+        headFreshnessUnknown={!pr?.head_sha}
         onActionComplete={reloadDetail}
       />
 
