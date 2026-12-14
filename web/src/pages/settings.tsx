@@ -33,6 +33,7 @@ import {
   useAction,
 } from "@/components/ui";
 import { activeBackendUrl, useApi, useQuery } from "@/lib/api";
+import { VisualVerificationPolicyCard } from "@/components/visual-policy-card";
 import { CreateAppCard } from "./github-app";
 
 const PROVIDERS = [
@@ -741,6 +742,9 @@ export default function SettingsPage() {
             </form>
           </div>
         </SectionCard>
+
+        {/* 4b. Visual Verification Policy */}
+        <VisualVerificationPolicyCard />
 
         {/* 5. Live Connectivity Matrix */}
         <SectionCard

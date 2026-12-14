@@ -199,6 +199,7 @@ _ADMIN_ONLY_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"POST", r"(?:^|/)memory/decay$"),
     (r"DELETE", r"(?:^|/)wiki/index$"),
     (r"POST", r"^/runs/[^/]+/approve$"),
+    (r"PUT", r"(?:^|/)visual/config$"),
 )
 
 

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { AsyncButton, ButtonRow, Field, FieldGrid, Hint, InlineNotice, KV, Page, Section } from "@/components/common";
+import { DesktopVisualChangesSection } from "@/components/visual-changes-desktop";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -1579,6 +1580,8 @@ export function IntelligencePage({ active }: { active: boolean }) {
           </div>
         ) : null}
       </Section>
+
+      <DesktopVisualChangesSection repo={repo} prNumber={prNum} enabled={targetReady} />
 
       <Section
         title="Ask Repo Wiki"

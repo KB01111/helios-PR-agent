@@ -111,6 +111,9 @@ def evaluate_gate(
     verification_evidence_ok: bool = True,
     has_conflicts: bool = False,
     unknown_confidence_blockers: int = 0,
+    visual_verification: Any = None,
+    visual_policy_mode: str = "advisory",
+    current_base_sha: str | None = None,
 ) -> GateDecision:
     """Evaluate the merge gate for ``head_sha``. Pure and fail-closed.
 
@@ -245,6 +248,115 @@ def evaluate_gate(
     elif safety_flagged and safety_approved:
         warnings.append("safety_flagged_but_approved")
 
+    # ------------------------------------------------------------------
+    # Typed Visual Verification integration (off | advisory | enforce)
+    # ------------------------------------------------------------------
+    vis_mode = str(getattr(visual_policy_mode, "value", visual_policy_mode) or "advisory").strip().lower()
+    if vis_mode not in ("off", "advisory", "enforce"):
+        vis_mode = "advisory"
+    if vis_mode != "off" and visual_verification is not None:
+        v_status = str(
+            getattr(_get(visual_verification, "status", ""), "value", _get(visual_verification, "status", ""))
+            or ""
+        ).strip().upper()
+        v_rev = _get(visual_verification, "revision", None)
+        v_head = str(_get(v_rev, "head_sha", "") or _get(visual_verification, "head_sha", "") or "").strip()
+        v_base = str(
+            (getattr(v_rev, "effective_baseline_sha", None) if v_rev is not None else None)
+            or _get(v_rev, "base_sha", "")
+            or _get(visual_verification, "baseline_sha", "")
+            or ""
+        ).strip()
+        v_cov = _get(visual_verification, "coverage", None)
+        v_mandatory_complete = (
+            bool(getattr(v_cov, "mandatory_complete"))
+            if (v_cov is not None and hasattr(v_cov, "mandatory_complete"))
+            else (
+                not bool(_get(v_cov, "incomplete_file_list", False))
+                and not bool(_get(v_cov, "budget_exceeded", False))
+                and not bool(_get(v_cov, "provider_unavailable", False))
+                and not bool(_get(v_cov, "missing_reasons", []))
+                and int(_get(v_cov, "required_completed", 0) or 0) >= int(_get(v_cov, "required_planned", 0) or 0)
+            )
+            if v_cov is not None
+            else (v_status in ("PASSED", "PASSED_WITH_CHANGES", "NOT_APPLICABLE"))
+        )
+        v_approved = (
+            bool(visual_verification.has_valid_approval())
+            if hasattr(visual_verification, "has_valid_approval")
+            else bool(_get(visual_verification, "approved", False))
+        )
+        v_blocking_findings = (
+            list(visual_verification.blocking_findings)
+            if hasattr(visual_verification, "blocking_findings")
+            else [f for f in (_get(visual_verification, "findings", []) or []) if _get(f, "blocking", False)]
+        )
+
+        # Head or base SHA drift invalidates visual evidence
+        v_stale = (
+            v_status == "STALE"
+            or (bool(v_head) and v_head.lower() != str(head_sha).lower())
+            or (bool(current_base_sha) and bool(v_base) and v_base.lower() != str(current_base_sha).lower())
+        )
+
+        if v_status == "NOT_APPLICABLE":
+            pass
+        elif vis_mode == "advisory":
+            # Advisory mode preserves non-blocking design-review behavior and surfaces warnings only.
+            if v_stale:
+                warnings.append("visual_verification_stale")
+            elif v_status == "FAILED":
+                warnings.append(f"visual_verification_failed ({len(v_blocking_findings)} finding(s))")
+            elif v_status == "INCOMPLETE" or not v_mandatory_complete:
+                warnings.append("visual_verification_incomplete")
+            elif v_status == "APPROVAL_REQUIRED" and not v_approved:
+                warnings.append("visual_changes_pending_human_review")
+        elif vis_mode == "enforce":
+            # Enforce mode fails closed on stale, failed, incomplete, or unapproved visual evidence.
+            if v_stale:
+                stale = True
+                blockers.append(GateBlocker(
+                    code="visual_evidence_stale",
+                    text="visual verification evidence is stale for the current head/base revision",
+                    evidence_ids=[x for x in (v_head, v_base) if x],
+                ))
+            elif v_status == "PENDING":
+                waiting_ci = True
+                blockers.append(GateBlocker(
+                    code="visual_verification_pending",
+                    text="required visual verification is still running",
+                ))
+            elif v_status == "FAILED" or v_blocking_findings:
+                hard_blocked = True
+                blockers.append(GateBlocker(
+                    code="visual_regression",
+                    text=f"confirmed visual/functional/accessibility regression ({len(v_blocking_findings)} blocking)",
+                    evidence_ids=[str(_get(f, "finding_id", "") or _get(f, "title", "")) for f in v_blocking_findings[:6]],
+                ))
+            elif v_status == "INCOMPLETE" or not v_mandatory_complete:
+                verification_incomplete = True
+                if "visual_verification_incomplete" not in incomplete:
+                    incomplete.append("visual_verification_incomplete")
+                blockers.append(GateBlocker(
+                    code="visual_verification_incomplete",
+                    text="mandatory visual verification coverage is incomplete",
+                ))
+            elif v_status == "APPROVAL_REQUIRED" and not v_approved:
+                human_required = True
+                blockers.append(GateBlocker(
+                    code="visual_approval_required",
+                    text="visual changes require authorized human approval bound to current head and evidence digest",
+                ))
+    elif vis_mode == "enforce" and visual_verification is None:
+        # Enforce mode with missing visual evidence fails closed!
+        verification_incomplete = True
+        if "visual_verification_missing" not in incomplete:
+            incomplete.append("visual_verification_missing")
+        blockers.append(GateBlocker(
+            code="visual_verification_missing",
+            text="required visual verification evidence is missing in enforce mode",
+        ))
+
     soft_issues = bool(soft_blockers) or (int(unresolved_threads or 0) > 0 and not required_threads_resolved)
     if soft_blockers:
         blockers.append(GateBlocker(
@@ -328,6 +440,9 @@ def gate_from_merge_signals(
     risk_band: str = "normal",
     external_collection_complete: bool | None = None,
     sandbox_verification_passed: bool = False,
+    visual_verification: Any = None,
+    visual_policy_mode: str = "advisory",
+    current_base_sha: str | None = None,
 ) -> GateDecision:
     """Evaluate the gate from live ``MergeSignals`` (dict or model).
 
@@ -421,6 +536,9 @@ def gate_from_merge_signals(
         verification_evidence_ok=evidence_ok,
         has_conflicts=bool(_get(signals, "has_conflicts", False)),
         unknown_confidence_blockers=total_unknown_conf,
+        visual_verification=visual_verification,
+        visual_policy_mode=visual_policy_mode,
+        current_base_sha=current_base_sha or (_get(signals, "base_sha", None) or None),
     )
     if advisory_warnings:
         decision.warnings.extend(advisory_warnings)

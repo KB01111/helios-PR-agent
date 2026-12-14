@@ -9,3 +9,9 @@ __pycache__/
 upstash-box/node_modules/
 dist/
 *.tsbuildinfo
+playwright-report/
+playwright-report-desktop/
+test-results/
+web/playwright-report/
+web/test-results/
+.helios-visual-artifacts/

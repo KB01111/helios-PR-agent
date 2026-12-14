@@ -1,0 +1,89 @@
+name: UI Visual Verification
+
+# Security isolation (Section 15 & 16):
+# - Runs unprivileged on pull_request with read-only permissions (no write tokens
+#   or production secrets are ever exposed to PR-controlled code).
+# - Uploads screenshots, HTML reports, diffs, and Playwright traces even on failure.
+# - Privileged GitHub reporting (PR comments / Check Runs) is performed separately
+#   by the trusted Helios backend or an operator-configured workflow_run reporter.
+
+on:
+  pull_request:
+    paths:
+      - "web/**"
+      - "src/**"
+      - "e2e/**"
+      - "playwright.config.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ui-verification.yml"
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "src/**"
+      - "e2e/**"
+      - "playwright.config.ts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-visual-verification:
+    name: Web Dashboard Playwright & Visual Evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:ui
+      - name: Upload Web UI screenshots, diffs, traces and HTML report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: helios-web-visual-evidence
+          retention-days: 14
+          path: |
+            web/playwright-report
+            web/test-results
+
+  desktop-frontend-verification:
+    name: Desktop Browser-Rendered Frontend Playwright
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:ui:desktop
+      - name: Upload Desktop Browser-Rendered UI report and traces
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: helios-desktop-frontend-visual-evidence
+          retention-days: 14
+          path: |
+            playwright-report-desktop
+            test-results

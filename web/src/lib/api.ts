@@ -234,6 +234,51 @@ function makeApi(getToken: TokenGetter) {
     ) => send<FixRun>("POST", `${repoPath(repo)}/pulls/${pr}/fix`, body),
     pullFixes: (repo: string, pr: number) =>
       get<{ repo: string; pr_number: number; items: FixRun[] }>(`${repoPath(repo)}/pulls/${pr}/fixes`),
+
+    pullVisual: (repo: string, pr: number, opts?: { headSha?: string; signal?: AbortSignal }) => {
+      const qs = opts?.headSha ? `?head_sha=${encodeURIComponent(opts.headSha)}` : "";
+      return get<PullVisualResponse>(`${repoPath(repo)}/pulls/${pr}/visual${qs}`, opts?.signal);
+    },
+    pullVisualHistory: (repo: string, pr: number, signal?: AbortSignal) =>
+      get<{ repo: string; pr_number: number; items: VisualHistoryEntry[] }>(
+        `${repoPath(repo)}/pulls/${pr}/visual/history`,
+        signal,
+      ),
+    triggerVisualVerify: (
+      repo: string,
+      pr: number,
+      body?: { comparison_strategy?: string; provider?: string; intentional_redesign?: boolean },
+    ) => send<{ ok: boolean; report: VisualVerificationReport }>("POST", `${repoPath(repo)}/pulls/${pr}/visual/verify`, body ?? {}),
+    approveVisual: (
+      repo: string,
+      pr: number,
+      body: { head_sha: string; baseline_sha?: string; evidence_digest?: string; reason?: string },
+    ) => send<{ ok: boolean; report: VisualVerificationReport }>("POST", `${repoPath(repo)}/pulls/${pr}/visual/approve`, body),
+    visualConfig: (repo: string) => get<{ repo: string; config: VisualVerificationConfig }>(`${repoPath(repo)}/visual/config`),
+    saveVisualConfig: (repo: string, config: VisualVerificationConfig) =>
+      send<{ repo: string; config: VisualVerificationConfig }>("PUT", `${repoPath(repo)}/visual/config`, { config }),
+    fetchVisualArtifact: async (
+      path: string,
+      signal?: AbortSignal,
+    ): Promise<{ blobUrl?: string; expired?: boolean; forbidden?: boolean; error?: string }> => {
+      const token = await getToken();
+      if (!token) return { forbidden: true, error: "Not signed in" };
+      const cleanPath = path.startsWith("/api/") ? path : `/api${path.startsWith("/") ? path : `/${path}`}`;
+      const res = await fetch(cleanPath, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "image/png,application/octet-stream,*/*",
+          ...(getSelectedBackend() ? { "X-PR-Agent-Backend": getSelectedBackend()! } : {}),
+        },
+        signal,
+      });
+      if (res.status === 410) return { expired: true, error: "Artifact binary has expired." };
+      if (res.status === 403 || res.status === 401) return { forbidden: true, error: "Permission denied." };
+      if (!res.ok) return { error: `HTTP ${res.status}` };
+      const blob = await res.blob();
+      return { blobUrl: URL.createObjectURL(blob) };
+    },
   };
 }
 
@@ -1197,4 +1242,318 @@ export interface AuditEntry {
   tenant_id?: string;
   tenantId?: string;
   [k: string]: unknown;
+}
+
+/* ----------------------------------------------------- visual verification */
+
+export interface VisualArtifactRef {
+  artifact_id: string;
+  kind: "before" | "after" | "diff" | "heatmap" | "trace" | "report" | "accessibility";
+  content_hash: string;
+  mime_type: string;
+  byte_size: number;
+  width?: number | null;
+  height?: number | null;
+  repo: string;
+  pr_number: number;
+  baseline_sha: string;
+  head_sha: string;
+  scenario_id: string;
+  checkpoint_id: string;
+  storage_backend: string;
+  public_url: string;
+  authenticated_path: string;
+  private_repo: boolean;
+  created_at?: string;
+  expires_at?: string | null;
+  expired: boolean;
+}
+
+export interface VisualMaskRegion {
+  id: string;
+  selector?: string | null;
+  x?: number | null;
+  y?: number | null;
+  width?: number | null;
+  height?: number | null;
+  reason: string;
+  reviewed_in_base: boolean;
+}
+
+export interface VisualAssertionResult {
+  assertion_id: string;
+  description: string;
+  passed: boolean;
+  expected?: string;
+  actual?: string;
+  locator?: string;
+  error?: string;
+}
+
+export interface VisualBrowserError {
+  kind: "console_error" | "page_error" | "request_failed" | "http_error";
+  message: string;
+  url?: string;
+  status_code?: number | null;
+  route?: string;
+  intentional: boolean;
+  timestamp?: string;
+}
+
+export interface VisualAccessibilityViolation {
+  rule_id: string;
+  impact: "critical" | "serious" | "moderate" | "minor" | "unknown";
+  help: string;
+  description: string;
+  help_url?: string;
+  targets: string[];
+  route: string;
+  viewport: string;
+  theme: string;
+  source: string;
+  fingerprint: string;
+}
+
+export interface VisualAccessibilityDiff {
+  scan_complete: boolean;
+  scanner_engine: string;
+  new_violations: VisualAccessibilityViolation[];
+  preexisting_violations: VisualAccessibilityViolation[];
+  resolved_violations: VisualAccessibilityViolation[];
+  keyboard_checks_passed: number;
+  keyboard_checks_failed: number;
+  blocking_new_violations: number;
+  notes: string[];
+  wcag_disclaimer: string;
+}
+
+export interface VisualScenarioResult {
+  scenario_id: string;
+  scenario_name: string;
+  app_id: string;
+  route: string;
+  viewport: string;
+  theme: string;
+  browser: string;
+  runtime_surface: string;
+  trusted: boolean;
+  outcome: "PASSED" | "DETERMINISTIC_FAILURE" | "LIKELY_FLAKY" | "INFRA_FAILURE" | "TIMED_OUT" | "NOT_EXECUTED" | "UNKNOWN";
+  attempts: number;
+  duration_ms: number;
+  assertions: VisualAssertionResult[];
+  browser_errors: VisualBrowserError[];
+  failure_reason: string;
+}
+
+export interface VisualCheckpointEvidence {
+  evidence_id: string;
+  scenario_id: string;
+  checkpoint_id: string;
+  app_id: string;
+  route: string;
+  viewport: string;
+  width: number;
+  height: number;
+  theme: "light" | "dark";
+  browser: "chromium" | "firefox" | "webkit";
+  runtime_surface: string;
+  before_artifact?: VisualArtifactRef | null;
+  after_artifact?: VisualArtifactRef | null;
+  diff_artifact?: VisualArtifactRef | null;
+  heatmap_artifact?: VisualArtifactRef | null;
+  changed_pixels: number;
+  total_pixels: number;
+  changed_ratio: number;
+  changed_percent: number;
+  diff_threshold: number;
+  before_dimensions?: [number, number] | null;
+  after_dimensions?: [number, number] | null;
+  dimensions_match: boolean;
+  classification:
+    | "UNCHANGED"
+    | "EXPECTED_VISUAL_CHANGE"
+    | "UNEXPECTED_VISUAL_CHANGE"
+    | "NEWLY_INTRODUCED_UI"
+    | "REMOVED_UI"
+    | "BASELINE_UNAVAILABLE"
+    | "CANDIDATE_UNAVAILABLE"
+    | "INCOMPARABLE"
+    | "INCOMPLETE_VERIFICATION";
+  classification_reason: string;
+  masks_applied: VisualMaskRegion[];
+  assertions: VisualAssertionResult[];
+  browser_errors: VisualBrowserError[];
+  accessibility?: VisualAccessibilityDiff | null;
+  baseline_sha: string;
+  candidate_sha: string;
+  comparison_strategy: string;
+  fixture_version: string;
+  capture_plan_version: string;
+  provider: string;
+  runner_version: string;
+  baseline_cache_hit: boolean;
+  captured_at: string;
+}
+
+export interface VisualAnalysisResult {
+  available: boolean;
+  vision_used: boolean;
+  model_used?: string;
+  provider_used?: string;
+  fallback_reason: string;
+  verdict: "pass" | "warn" | "fail" | "skip" | "unavailable";
+  summary: string;
+  matches_pr_intent?: boolean | null;
+  intent_assessment: string;
+  layout_coherence: string;
+  responsive_assessment: string;
+  clipping_or_overlap: string[];
+  unexpected_changes: string[];
+  deterministic_confirmed: string[];
+  advisory_observations: Array<{
+    severity: string;
+    area: string;
+    checkpoint_id?: string;
+    message: string;
+    suggestion?: string;
+  }>;
+  wins: string[];
+  images_analyzed: number;
+  score: number;
+  scores: Record<string, number>;
+  prompt_injection_detected?: boolean;
+}
+
+export interface VisualApproval {
+  approval_id: string;
+  repo: string;
+  pr_number: number;
+  baseline_sha: string;
+  head_sha: string;
+  evidence_digest: string;
+  policy_version: string;
+  approved_by: string;
+  reason: string;
+  approved_at: string;
+}
+
+export interface VisualVerificationReport {
+  report_id: string;
+  tenant_id: string;
+  repo: string;
+  pr_number: number;
+  revision: {
+    repo: string;
+    target_branch: string;
+    base_sha: string;
+    merge_base_sha?: string | null;
+    head_sha: string;
+    comparison_strategy: "target_branch" | "merge_base" | "merge_candidate";
+  };
+  policy_mode: "off" | "advisory" | "enforce";
+  policy_version: string;
+  status:
+    | "PENDING"
+    | "PASSED"
+    | "PASSED_WITH_CHANGES"
+    | "APPROVAL_REQUIRED"
+    | "FAILED"
+    | "INCOMPLETE"
+    | "NOT_APPLICABLE"
+    | "STALE";
+  plan_digest: string;
+  evidence_digest: string;
+  coverage: {
+    required_planned: number;
+    required_completed: number;
+    optional_planned: number;
+    optional_completed: number;
+    baseline_cache_hits: number;
+    missing_reasons: string[];
+    incomplete_file_list: boolean;
+    budget_exceeded: boolean;
+    provider_unavailable: boolean;
+    surface_coverage: Record<string, string>;
+  };
+  checkpoints: VisualCheckpointEvidence[];
+  scenario_results: VisualScenarioResult[];
+  accessibility: VisualAccessibilityDiff;
+  browser_errors: VisualBrowserError[];
+  findings: Array<{
+    finding_id: string;
+    kind: string;
+    severity: string;
+    blocking: boolean;
+    confirmed_deterministic: boolean;
+    title: string;
+    message: string;
+    suggestion?: string;
+    route?: string;
+    viewport?: string;
+    theme?: string;
+    source: string;
+  }>;
+  ai_analysis: VisualAnalysisResult;
+  approvals: VisualApproval[];
+  resource_usage: {
+    wall_clock_seconds: number;
+    sandbox_seconds: number;
+    screenshots_captured: number;
+    baseline_cache_hits: number;
+    deduplicated_artifacts: number;
+    llm_calls: number;
+    llm_images_sent: number;
+  };
+  comment_url?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VisualHistoryEntry {
+  head_sha: string;
+  baseline_sha: string;
+  report_id: string;
+  status: string;
+  policy_mode: string;
+  evidence_digest: string;
+  checkpoints_count: number;
+  blocking_count: number;
+  updated_at: string;
+}
+
+export interface VisualVerificationConfig {
+  enabled: boolean;
+  mode: "off" | "advisory" | "enforce";
+  policy_version?: string;
+  comparison_strategy: "target_branch" | "merge_base" | "merge_candidate";
+  routes: string[];
+  viewports: ("desktop" | "mobile" | "tablet")[];
+  themes: "light" | "dark" | "both";
+  browsers: ("chromium" | "firefox" | "webkit")[];
+  max_screenshots: number;
+  max_scenarios?: number;
+  execution_budget_s?: number;
+  diff_threshold?: number;
+  ready_selector?: string;
+  human_approval_required?: boolean;
+  accessibility?: {
+    enabled: boolean;
+    fail_on_new_impacts: ("critical" | "serious" | "moderate" | "minor")[];
+    block_existing: boolean;
+    ignore_rules: string[];
+  };
+  vision?: {
+    enabled: boolean;
+    allow_private_images: boolean;
+    max_images: number;
+  };
+  [k: string]: unknown;
+}
+
+export interface PullVisualResponse {
+  repo: string;
+  pr_number: number;
+  report: VisualVerificationReport | null;
+  history: VisualHistoryEntry[];
+  config: VisualVerificationConfig;
 }

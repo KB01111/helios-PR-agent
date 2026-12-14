@@ -300,6 +300,126 @@ class DependenciesConfig(BaseModel):
     blocked_packages: list[str] = Field(default_factory=list, max_length=100)
 
 
+class VisualMaskConfig(BaseModel):
+    """Reviewed mask region declared in base-branch `.pragent.yaml`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    selector: str | None = Field(default=None, max_length=300)
+    x: int | None = Field(default=None, ge=0)
+    y: int | None = Field(default=None, ge=0)
+    width: int | None = Field(default=None, ge=1)
+    height: int | None = Field(default=None, ge=1)
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class VisualAccessibilityConfig(BaseModel):
+    """Accessibility verification policy (axe-core + keyboard/focus checks)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    fail_on_new_impacts: list[Literal["critical", "serious", "moderate", "minor"]] = Field(
+        default_factory=lambda: ["critical", "serious"],
+        max_length=4,
+    )
+    block_existing: bool = False
+    ignore_rules: list[str] = Field(default_factory=list, max_length=40)
+
+
+class VisualArtifactStorageConfig(BaseModel):
+    """Artifact persistence backend & retention settings."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    provider: Literal["local", "r2", "s3", "github_actions", "github_branch"] = "local"
+    retention_days: int = Field(default=14, ge=1, le=365)
+    max_bytes: int = Field(default=250 * 1024 * 1024, ge=1024 * 1024, le=10 * 1024 * 1024 * 1024)
+
+
+class VisualVisionPolicyConfig(BaseModel):
+    """Multimodal AI Visual Intelligence policy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    allow_private_images: bool = False
+    max_images: int = Field(default=4, ge=0, le=12)
+
+
+class VisualVerificationConfig(BaseModel):
+    """Typed `visual_verification` section in `.pragent.yaml` (always loaded from base branch)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    mode: Literal["off", "advisory", "enforce"] = "advisory"
+    policy_version: str = Field(default="visual-policy-v1", max_length=64)
+    ui_globs: list[str] = Field(default_factory=lambda: list(dm.DEFAULT_DESIGN_GLOBS), max_length=60)
+    project_dirs: list[str] = Field(default_factory=list, max_length=12)
+    install_command: str = Field(default="", max_length=300)
+    build_command: str = Field(default="", max_length=300)
+    preview_command: str = Field(default="", max_length=300)
+    preview_url: str = Field(default="http://localhost:5173", max_length=500)
+    trusted_scenarios: list[str] = Field(default_factory=list, max_length=40)
+    routes: list[str] = Field(default_factory=lambda: ["/"], max_length=24)
+    viewports: list[Literal["desktop", "mobile", "tablet"]] = Field(
+        default_factory=lambda: ["desktop", "mobile"],
+        max_length=3,
+    )
+    themes: Literal["light", "dark", "both"] = "both"
+    browsers: list[Literal["chromium", "firefox", "webkit"]] = Field(
+        default_factory=lambda: ["chromium"],
+        max_length=3,
+    )
+    ready_selector: str = Field(default="", max_length=300)
+    comparison_strategy: Literal["target_branch", "merge_base", "merge_candidate"] = "target_branch"
+    max_screenshots: int = Field(default=12, ge=1, le=48)
+    max_scenarios: int = Field(default=8, ge=1, le=32)
+    execution_budget_s: int = Field(default=600, ge=30, le=3600)
+    diff_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
+    masks: list[VisualMaskConfig] = Field(default_factory=list, max_length=30)
+    accessibility: VisualAccessibilityConfig = Field(default_factory=VisualAccessibilityConfig)
+    artifact_storage: VisualArtifactStorageConfig = Field(default_factory=VisualArtifactStorageConfig)
+    vision: VisualVisionPolicyConfig = Field(default_factory=VisualVisionPolicyConfig)
+    human_approval_required: bool = False
+    allow_candidate_tests: bool = False
+
+    @model_validator(mode="after")
+    def _validate_visual_config(self) -> "VisualVerificationConfig":
+        if not self.enabled and "mode" not in self.model_fields_set:
+            self.mode = "off"
+        if self.mode == "off":
+            self.enabled = False
+        cleaned_dirs: list[str] = []
+        for d in self.project_dirs:
+            val = str(d or "").strip().strip("/")
+            if not val or val == ".":
+                if "." not in cleaned_dirs:
+                    cleaned_dirs.append(".")
+                continue
+            if any(part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in val.split("/")):
+                raise ValueError(f"invalid visual project_dir: {d!r}")
+            if val not in cleaned_dirs:
+                cleaned_dirs.append(val)
+        self.project_dirs = cleaned_dirs
+        cleaned_routes: list[str] = []
+        for route in self.routes:
+            val = str(route or "").strip()
+            if not val:
+                continue
+            if not val.startswith("/"):
+                val = "/" + val
+            if val.startswith("//") or len(val) > 250 or re.search(r"[\s\"'<>]", val):
+                raise ValueError(f"invalid visual route: {route!r}")
+            if val not in cleaned_routes:
+                cleaned_routes.append(val)
+        self.routes = cleaned_routes or ["/"]
+        self.viewports = list(dict.fromkeys(self.viewports)) or ["desktop", "mobile"]
+        self.browsers = list(dict.fromkeys(self.browsers)) or ["chromium"]
+        return self
+
+
 def _map_merge_gate_mode_to_legacy(mode: Any) -> Literal["off", "advisory", "required"]:
     raw = str(mode or "").strip().lower()
     if raw == "off":
@@ -328,6 +448,7 @@ class RepoConfig(BaseModel):
     verification: VerificationConfig = Field(default_factory=VerificationConfig)
     repair: RepairConfig = Field(default_factory=RepairConfig)
     dependencies: DependenciesConfig = Field(default_factory=DependenciesConfig)
+    visual_verification: VisualVerificationConfig = Field(default_factory=VisualVerificationConfig)
     score_threshold: int = Field(default=85, ge=0, le=100)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     chat: ChatConfig = Field(default_factory=ChatConfig)

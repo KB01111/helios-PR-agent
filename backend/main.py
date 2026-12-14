@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Load local .env files before importing store: store snapshots the Redis env
@@ -5238,6 +5238,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
         "collection": collection,
         "events": events_out,
         "budget": budget_out,
+        "visual": _load_visual_summary_for_pr(repo, pr_num, _tenant_ctx(request)),
     }
 
 
@@ -5988,6 +5989,7 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
         "latest_run": pr_runs[0] if pr_runs else None,
         "fixes": fixes,
         "activity": activity,
+        "visual": _load_visual_summary_for_pr(repo, pr_num, _detail_ctx),
     }
 
 
@@ -6836,6 +6838,402 @@ def list_pull_ai_fixes(
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
     return {"repo": repo, "pr_number": pr_num, "items": autofix_mod.list_fix_runs(repo, pr_num)}
+
+
+# ---------------------------------------------------------------------------
+# Visual Intelligence & Automated UI Verification API
+# ---------------------------------------------------------------------------
+
+
+def _visual_mod():
+    try:
+        from design import visual as visual_mod
+    except ImportError:  # pragma: no cover - repo-root import layout
+        from backend.design import visual as visual_mod  # type: ignore[no-redef]
+    return visual_mod
+
+
+def _visual_artifact_store():
+    vmod = _visual_mod()
+    r2_endpoint = (os.getenv("HELIOS_R2_ENDPOINT") or os.getenv("S3_ENDPOINT_URL") or "").strip()
+    r2_bucket = (os.getenv("HELIOS_R2_BUCKET") or os.getenv("S3_BUCKET") or "").strip()
+    r2_key = (os.getenv("HELIOS_R2_ACCESS_KEY_ID") or os.getenv("AWS_ACCESS_KEY_ID") or "").strip()
+    r2_secret = (os.getenv("HELIOS_R2_SECRET_ACCESS_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip()
+    backend = None
+    if r2_endpoint and r2_bucket and r2_key and r2_secret:
+        backend = vmod.S3R2ArtifactBackend(
+            endpoint_url=r2_endpoint,
+            bucket=r2_bucket,
+            access_key_id=r2_key,
+            secret_access_key=r2_secret,
+            region=(os.getenv("HELIOS_R2_REGION") or "auto").strip(),
+        )
+    return vmod.VisualArtifactStore(backend=backend, kv_store=store)
+
+
+def _visual_config_key(repo: str) -> str:
+    return f"viscfg:{repo.lower()}"
+
+
+def _load_repo_visual_config(repo: str) -> dict[str, Any]:
+    try:
+        from review.config import VisualVerificationConfig
+    except ImportError:  # pragma: no cover
+        from backend.review.config import VisualVerificationConfig  # type: ignore[no-redef]
+    saved = store.rget_json(_visual_config_key(repo))
+    if isinstance(saved, dict):
+        try:
+            return VisualVerificationConfig.model_validate(saved).model_dump(mode="json")
+        except Exception:
+            pass
+    # Fall back to cached base-branch `.pragent.yaml` if present
+    cached_cfg = store.rget_json(dm.repo_config_key(repo))
+    if isinstance(cached_cfg, dict) and isinstance(cached_cfg.get("visual_verification"), dict):
+        try:
+            return VisualVerificationConfig.model_validate(cached_cfg["visual_verification"]).model_dump(mode="json")
+        except Exception:
+            pass
+    return VisualVerificationConfig().model_dump(mode="json")
+
+
+def _load_visual_summary_for_pr(
+    repo: str,
+    pr_number: int,
+    ctx: tenancy.TenantContext,
+) -> dict[str, Any] | None:
+    try:
+        vmod = _visual_mod()
+        tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+        report = vmod.load_visual_report(store, repo, pr_number, tenant_id=tenant_scope)
+        if report is None:
+            return None
+        return {
+            "report_id": report.report_id,
+            "status": report.status.value,
+            "policy_mode": report.policy_mode.value,
+            "baseline_sha": report.revision.effective_baseline_sha,
+            "head_sha": report.revision.head_sha,
+            "comparison_strategy": report.revision.comparison_strategy.value,
+            "evidence_digest": report.evidence_digest,
+            "checkpoints_count": len(report.checkpoints),
+            "changed_count": sum(
+                1 for c in report.checkpoints
+                if c.classification.value not in ("UNCHANGED",)
+            ),
+            "blocking_count": len(report.blocking_findings),
+            "new_a11y_violations": len(report.accessibility.new_violations),
+            "mandatory_complete": report.coverage.mandatory_complete,
+            "approved": report.has_valid_approval(),
+            "updated_at": report.updated_at,
+        }
+    except Exception:
+        return None
+
+
+class VisualApproveBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    head_sha: str = Field(min_length=7, max_length=64)
+    baseline_sha: str | None = Field(default=None, max_length=64)
+    evidence_digest: str | None = Field(default=None, max_length=128)
+    reason: str = Field(default="", max_length=500)
+    approved_by: str | None = Field(default=None, max_length=120)
+
+
+class VisualVerifyBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    comparison_strategy: Literal["target_branch", "merge_base", "merge_candidate"] | None = None
+    provider: str | None = Field(default=None, max_length=64)
+    intentional_redesign: bool = False
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/visual")
+def get_pull_visual(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    head_sha: str | None = Query(default=None, max_length=64),
+) -> dict[str, Any]:
+    """Fetch typed visual verification evidence, history, and policy config for a PR."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+    tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+
+    vmod = _visual_mod()
+    report = vmod.load_visual_report(store, repo, pr_num, head_sha=head_sha, tenant_id=tenant_scope)
+    history = vmod.list_visual_history(store, repo, pr_num, tenant_id=tenant_scope)
+    cfg = _load_repo_visual_config(repo)
+    return {
+        "repo": repo,
+        "pr_number": pr_num,
+        "report": report.model_dump(mode="json") if report is not None else None,
+        "history": history,
+        "config": cfg,
+    }
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/visual/history")
+def get_pull_visual_history(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+    tenant_scope = None if ctx.is_default_tenant else ctx.tenant_id
+    vmod = _visual_mod()
+    return {
+        "repo": repo,
+        "pr_number": pr_num,
+        "items": vmod.list_visual_history(store, repo, pr_num, tenant_id=tenant_scope),
+    }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/visual/approve")
+def approve_pull_visual(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: VisualApproveBody,
+) -> dict[str, Any]:
+    """Authorize intentional visual changes bound to baseline SHA, head SHA, digest, and policy."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy and ctx.role == "viewer":
+        raise HTTPException(status_code=403, detail="viewer role cannot approve visual changes")
+
+    approver = str(body.approved_by or ctx.user_id or "operator").strip()[:120]
+    vmod = _visual_mod()
+    try:
+        report = vmod.record_visual_approval(
+            store,
+            repo=repo,
+            pr_number=pr_num,
+            head_sha=body.head_sha,
+            approved_by=approver,
+            reason=body.reason,
+            tenant_id="default" if ctx.is_default_tenant else ctx.tenant_id,
+            expected_baseline_sha=body.baseline_sha,
+            expected_evidence_digest=body.evidence_digest,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "report": report.model_dump(mode="json")}
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/visual/verify")
+async def trigger_pull_visual_verify(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: VisualVerifyBody = Body(default_factory=VisualVerifyBody),
+) -> dict[str, Any]:
+    """Authorized manual visual re-verification without requiring a new commit."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy and ctx.role == "viewer":
+        raise HTTPException(status_code=403, detail="viewer role cannot trigger visual verification")
+
+    vmod = _visual_mod()
+    try:
+        from review.config import VisualVerificationConfig
+    except ImportError:  # pragma: no cover
+        from backend.review.config import VisualVerificationConfig  # type: ignore[no-redef]
+
+    cfg_dict = _load_repo_visual_config(repo)
+    if body.comparison_strategy:
+        cfg_dict["comparison_strategy"] = body.comparison_strategy
+    cfg = VisualVerificationConfig.model_validate(cfg_dict)
+
+    snapshot = await _fetch_pr_snapshot(repo, pr_num)
+    head_sha = ""
+    base_sha = ""
+    target_branch = "main"
+    pr_title = ""
+    pr_body = ""
+    private_repo = True
+    if isinstance(snapshot, dict):
+        head_sha = str((snapshot.get("head") or {}).get("sha") or "")
+        base_sha = str((snapshot.get("base") or {}).get("sha") or "")
+        target_branch = str((snapshot.get("base") or {}).get("ref") or "main")
+        pr_title = str(snapshot.get("title") or "")
+        pr_body = str(snapshot.get("body") or "")
+        private_repo = ((snapshot.get("base") or {}).get("repo") or {}).get("private") is not False
+
+    # Fallback to latest stored visual/readiness SHAs when GitHub snapshot is offline
+    if not head_sha or not base_sha:
+        existing = vmod.load_visual_report(
+            store, repo, pr_num, tenant_id=None if ctx.is_default_tenant else ctx.tenant_id
+        )
+        if existing is not None:
+            head_sha = head_sha or existing.revision.head_sha
+            base_sha = base_sha or existing.revision.base_sha
+    if not head_sha:
+        stored_readiness = merge_mod.get_stored_readiness(repo, pr_num)
+        if isinstance(stored_readiness, dict):
+            head_sha = str(stored_readiness.get("head_sha") or "")
+    if not head_sha:
+        raise HTTPException(status_code=404, detail="Could not resolve PR head SHA for visual verification.")
+    if not base_sha:
+        base_sha = "0" * 40
+
+    # Best-effort fetch changed files from GitHub
+    changed_files: list[dict[str, Any]] = []
+    files_truncated = False
+    token, _ = await github_app.token_for_repo(repo)
+    if token:
+        try:
+            async with gh_http.client(timeout=20.0) as client:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/pulls/{pr_num}/files",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                    params={"per_page": 100},
+                )
+                if resp.status_code == 200 and isinstance(resp.json(), list):
+                    changed_files = resp.json()
+                    if isinstance(snapshot, dict) and isinstance(snapshot.get("changed_files"), int):
+                        files_truncated = snapshot["changed_files"] > len(changed_files)
+        except Exception:
+            files_truncated = True
+    else:
+        files_truncated = True
+
+    revision = vmod.RevisionIdentity(
+        repo=repo,
+        target_branch=target_branch,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        comparison_strategy=vmod.ComparisonStrategy(cfg.comparison_strategy),
+    )
+    report, graph = await vmod.run_visual_verification_pipeline(
+        repo=repo,
+        pr_number=pr_num,
+        revision=revision,
+        changed_files=changed_files,
+        pr_context={"title": pr_title, "body": pr_body},
+        config=cfg,
+        tenant_id=ctx.tenant_id,
+        private_repo=private_repo,
+        files_truncated=files_truncated,
+        intentional_redesign=body.intentional_redesign,
+        artifact_store=_visual_artifact_store(),
+        kv_store=store,
+        preferred_provider=body.provider,
+    )
+    return {
+        "ok": True,
+        "report": report.model_dump(mode="json"),
+        "task_graph": graph.to_dict(),
+    }
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/visual/artifacts/{artifact_id}")
+def get_pull_visual_artifact(
+    owner: str,
+    name: str,
+    pr_number: int,
+    artifact_id: str,
+    request: Request,
+) -> Response:
+    """Serve an authenticated, tenant-scoped visual artifact binary (PNG/JSON/trace)."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+
+    vmod = _visual_mod()
+    art_store = _visual_artifact_store()
+    try:
+        ref, data = art_store.read_artifact(
+            artifact_id,
+            tenant_id=ctx.tenant_id,
+            repo=repo,
+        )
+    except vmod.ArtifactAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except vmod.ArtifactExpiredError as exc:
+        meta = None
+        try:
+            meta = art_store.get_metadata(artifact_id, tenant_id=ctx.tenant_id, repo=repo)
+        except Exception:
+            meta = None
+        return JSONResponse(
+            status_code=410,
+            content={
+                "detail": str(exc),
+                "expired": True,
+                "artifact": meta.model_dump(mode="json") if meta else None,
+            },
+        )
+    except vmod.ArtifactValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return Response(
+        content=data,
+        media_type=ref.mime_type or "application/octet-stream",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Helios-Artifact-Hash": ref.content_hash,
+        },
+    )
+
+
+@app.get("/repos/{owner}/{name}/visual/config")
+def get_repo_visual_config(owner: str, name: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    _require_tenant_repo(request, repo)
+    return {"repo": repo, "config": _load_repo_visual_config(repo)}
+
+
+@app.put("/repos/{owner}/{name}/visual/config")
+def put_repo_visual_config(
+    owner: str,
+    name: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    _require_auth(request)
+    _require_admin(request)
+    repo = _require_repo(owner, name)
+    _require_tenant_repo(request, repo)
+    try:
+        from review.config import VisualVerificationConfig
+    except ImportError:  # pragma: no cover
+        from backend.review.config import VisualVerificationConfig  # type: ignore[no-redef]
+    raw = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+    try:
+        validated = VisualVerificationConfig.model_validate(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid visual verification config: {exc}") from exc
+    dumped = validated.model_dump(mode="json")
+    store.rset_json(_visual_config_key(repo), dumped)
+    return {"repo": repo, "config": dumped}
 
 
 # Decision layer routes: /autonomy, /daemon/*, /decisions/*

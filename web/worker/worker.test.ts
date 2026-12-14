@@ -220,7 +220,25 @@ describe("isAllowedRoute tenancy/detail routes", () => {
     ["GET", "/tenancy/audit"],
     ["GET", "/repos/octo/api/pulls/12/detail"],
     ["GET", "/repos/octo/api/pulls/12/workflow"],
+    ["GET", "/repos/octo/api/pulls/12/visual"],
+    ["GET", "/repos/octo/api/pulls/12/visual/history"],
+    ["POST", "/repos/octo/api/pulls/12/visual/verify"],
+    ["POST", "/repos/octo/api/pulls/12/visual/approve"],
+    ["GET", "/repos/octo/api/pulls/12/visual/artifacts/va-abc123def456"],
+    ["GET", "/repos/octo/api/visual/config"],
+    ["PUT", "/repos/octo/api/visual/config"],
   ])("allows %s %s", (m, p) => expect(isAllowedRoute(m, p)).toBe(true));
+
+  it("restricts PUT visual/config to admin while allowing member verify/approve", () => {
+    expect(canAccess("admin", "PUT", "/repos/octo/api/visual/config")).toBe(true);
+    expect(canAccess("member", "PUT", "/repos/octo/api/visual/config")).toBe(false);
+    expect(canAccess("viewer", "PUT", "/repos/octo/api/visual/config")).toBe(false);
+    expect(canAccess("member", "POST", "/repos/octo/api/pulls/12/visual/verify")).toBe(true);
+    expect(canAccess("member", "POST", "/repos/octo/api/pulls/12/visual/approve")).toBe(true);
+    expect(canAccess("viewer", "POST", "/repos/octo/api/pulls/12/visual/approve")).toBe(false);
+    expect(canAccess("viewer", "GET", "/repos/octo/api/pulls/12/visual/artifacts/va-abc123")).toBe(true);
+    expect(isAllowedRoute("GET", "/repos/octo/api/pulls/12/visual/artifacts/../../secret")).toBe(false);
+  });
 });
 
 describe("isAllowedRoute", () => {
