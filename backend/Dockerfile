@@ -19,7 +19,10 @@ COPY . .
 WORKDIR /app/sandboxes
 RUN npm ci --omit=dev && node --version && test -d node_modules/@codesandbox/sdk && chmod -R a+rX node_modules
 WORKDIR /app
-RUN useradd --system --uid 10001 app && chown -R app /app
+# Local-FS visual artifact fallback: pre-create the mount point owned by the
+# runtime user so a fresh named volume inherits writable ownership on first use.
+RUN useradd --system --uid 10001 app && chown -R app /app \
+    && mkdir -p /data/visual-artifacts && chown -R app /data
 USER app
 
 EXPOSE 8000
