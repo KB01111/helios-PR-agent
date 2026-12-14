@@ -2804,6 +2804,12 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
     if _wh_tenant is None and _wh_inst_id is not None:
         _wh_tenant = await asyncio.to_thread(tenancy.resolve_tenant_for_installation, _wh_inst_id)
 
+    # Visual auto-trigger hook: best-effort background before/after UI
+    # verification for code-changing PR actions, independent of agent matching.
+    # Failures are contained inside the task and never affect the webhook response.
+    if action in ("opened", "reopened", "synchronize", "ready_for_review") and sha:
+        tasks.add_task(_bg_trigger_visual_verify, repo, pr_number, sha, _wh_tenant)
+
     # Load agent configs first: don't consume the debounce window for events
     # that match no agent (and scope it to the action/label + authoritative tenant).
     agent_keys = await store.arkeys(_AGENT_KEY_PATTERN)
@@ -7201,31 +7207,33 @@ async def approve_pull_visual(
     return {"ok": True, "report": report.model_dump(mode="json")}
 
 
-@app.post("/repos/{owner}/{name}/pulls/{pr_number}/visual/verify")
-async def trigger_pull_visual_verify(
-    owner: str,
-    name: str,
-    pr_number: int,
-    request: Request,
-    body: VisualVerifyBody = Body(default_factory=VisualVerifyBody),
-) -> dict[str, Any]:
-    """Authorized manual visual re-verification without requiring a new commit."""
-    _require_auth(request)
-    repo = _require_repo(owner, name)
-    pr_num = _require_pr_number(pr_number)
-    _require_tenant_repo(request, repo)
-    ctx = _tenant_ctx(request)
-    if not ctx.legacy and ctx.role == "viewer":
-        raise HTTPException(status_code=403, detail="viewer role cannot trigger visual verification")
+class _VisualTriggerUnavailable(RuntimeError):
+    """Raised when a PR's head SHA cannot be resolved for visual verification."""
 
+
+async def _run_visual_verification(
+    repo: str,
+    pr_num: int,
+    *,
+    tenant_id: str | None = None,
+    comparison_strategy: str | None = None,
+    provider: str | None = None,
+    intentional_redesign: bool = False,
+    trigger: str = "api",
+) -> dict[str, Any]:
+    """Run the visual verification pipeline for one PR and publish its evidence.
+
+    Shared by the manual API trigger and the automatic webhook hook (``trigger``
+    distinguishes them: the auto path stays silent for non-UI PRs).
+    """
     vmod = _visual_mod()
     try:
         from review.config import VisualVerificationConfig
     except ImportError:  # pragma: no cover
         from backend.review.config import VisualVerificationConfig  # type: ignore[no-redef]
 
-    tenant_scope = _visual_tenant_scope(ctx)
-    snapshot = await _fetch_pr_snapshot(repo, pr_num, tenant_id=ctx.tenant_id)
+    tenant_scope = (tenant_id or "default").strip().lower() or "default"
+    snapshot = await _fetch_pr_snapshot(repo, pr_num, tenant_id=tenant_id)
     head_sha = ""
     head_repo = repo
     base_sha = ""
@@ -7247,8 +7255,8 @@ async def trigger_pull_visual_verify(
             merge_candidate_sha = raw_mc
 
     cfg_dict, cfg_err = _load_repo_visual_config_with_error(repo, base_ref=target_branch)
-    if body.comparison_strategy:
-        cfg_dict["comparison_strategy"] = body.comparison_strategy
+    if comparison_strategy:
+        cfg_dict["comparison_strategy"] = comparison_strategy
     cfg = VisualVerificationConfig.model_validate(cfg_dict)
 
     # Fallback to latest stored visual/readiness SHAs when GitHub snapshot is offline
@@ -7262,7 +7270,7 @@ async def trigger_pull_visual_verify(
         if isinstance(stored_readiness, dict):
             head_sha = str(stored_readiness.get("head_sha") or "")
     if not head_sha:
-        raise HTTPException(status_code=404, detail="Could not resolve PR head SHA for visual verification.")
+        raise _VisualTriggerUnavailable("Could not resolve PR head SHA for visual verification.")
     if not base_sha:
         base_sha = "0" * 40
 
@@ -7270,7 +7278,17 @@ async def trigger_pull_visual_verify(
     changed_files: list[dict[str, Any]] = []
     files_truncated = True
     merge_base_sha: str | None = None
-    gh_headers, publish_fn = await _make_visual_publisher(repo, tenant_id=ctx.tenant_id)
+    gh_headers, publish_fn = await _make_visual_publisher(repo, tenant_id=tenant_id)
+    if publish_fn is not None and trigger == "auto":
+        _vstat = vmod.VisualVerificationStatus
+        _base_publish = publish_fn
+
+        async def _auto_publish(rep):
+            if getattr(rep, "status", None) is _vstat.NOT_APPLICABLE:
+                return None, None, None
+            return await _base_publish(rep)
+
+        publish_fn = _auto_publish
     if gh_headers and re.fullmatch(r"[a-fA-F0-9]{40}", base_sha) and re.fullmatch(r"[a-fA-F0-9]{40}", head_sha):
         try:
             async with gh_http.client(timeout=20.0) as client:
@@ -7360,7 +7378,7 @@ async def trigger_pull_visual_verify(
 
     async def _is_head_current() -> bool:
         try:
-            fresh = await _fetch_pr_snapshot(repo, pr_num, tenant_id=ctx.tenant_id)
+            fresh = await _fetch_pr_snapshot(repo, pr_num, tenant_id=tenant_id)
             if isinstance(fresh, dict):
                 live_head = str((fresh.get("head") or {}).get("sha") or "")
                 if live_head and live_head.lower() != head_sha.lower():
@@ -7379,10 +7397,10 @@ async def trigger_pull_visual_verify(
         tenant_id=tenant_scope,
         private_repo=private_repo,
         files_truncated=files_truncated,
-        intentional_redesign=body.intentional_redesign,
+        intentional_redesign=intentional_redesign,
         artifact_store=art_store,
         kv_store=store,
-        preferred_provider=body.provider,
+        preferred_provider=provider,
         github_headers=gh_headers,
         is_head_current=_is_head_current,
         publish_fn=publish_fn,
@@ -7397,6 +7415,102 @@ async def trigger_pull_visual_verify(
         "report": report.model_dump(mode="json"),
         "task_graph": graph.to_dict(),
     }
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/visual/verify")
+async def trigger_pull_visual_verify(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: VisualVerifyBody = Body(default_factory=VisualVerifyBody),
+) -> dict[str, Any]:
+    """Authorized manual visual re-verification without requiring a new commit."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    _require_tenant_repo(request, repo)
+    ctx = _tenant_ctx(request)
+    if not ctx.legacy and ctx.role == "viewer":
+        raise HTTPException(status_code=403, detail="viewer role cannot trigger visual verification")
+
+    try:
+        return await _run_visual_verification(
+            repo,
+            pr_num,
+            tenant_id=ctx.tenant_id,
+            comparison_strategy=body.comparison_strategy,
+            provider=body.provider,
+            intentional_redesign=body.intentional_redesign,
+            trigger="api",
+        )
+    except _VisualTriggerUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# UI-impact pre-filter for the automatic trigger: path prefixes/suffixes that can
+# change rendered UI. Coarse on purpose — false positives only cost a planning run.
+_UI_PATH_RE = re.compile(
+    r"^(?:web/|src/|e2e/|index\.html$|vite\.config\.|playwright\.config\.|package[^/]*\.json$|components\.json$)"
+)
+
+
+async def _fetch_pr_changed_paths(repo: str, pr_num: int, *, token: str) -> list[str] | None:
+    """List changed paths for a PR (up to 3 pages); None when GitHub is unreachable."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    paths: list[str] = []
+    try:
+        async with gh_http.client(timeout=15.0) as client:
+            for page in (1, 2, 3):
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/pulls/{pr_num}/files",
+                    headers=headers,
+                    params={"per_page": 100, "page": page},
+                )
+                if resp.status_code != 200:
+                    return None
+                batch = resp.json()
+                if not isinstance(batch, list) or not batch:
+                    break
+                paths.extend(str(f.get("filename") or "") for f in batch if isinstance(f, dict))
+                if len(batch) < 100:
+                    break
+    except Exception:
+        return None
+    return paths
+
+
+async def _bg_trigger_visual_verify(repo: str, pr_number: int, head_sha: str, tenant_id: str | None = None) -> None:
+    """Best-effort automatic before/after UI verification for one PR head.
+
+    Never raises: failures are logged so the webhook response is unaffected.
+    """
+    try:
+        if not dm.valid_repo(repo) or pr_number <= 0:
+            return
+        # Idempotency: one automatic run per (repo, pr, head_sha), even across
+        # redelivered webhooks and multi-action bursts at the same commit.
+        dedupe_key = f"visauto:{repo.lower()}:{int(pr_number)}:{head_sha}"
+        if not await store.arset(dedupe_key, "1", ex=15 * 60, nx=True):
+            return
+        cfg, cfg_err = await asyncio.to_thread(_load_repo_visual_config_with_error, repo)
+        if cfg_err or cfg.get("enabled") is False or str(cfg.get("mode") or "advisory") == "off":
+            return
+        token, _auth_kind = await github_app.token_for_repo(repo, tenant_id=tenant_id)
+        if not token:
+            return
+        paths = await _fetch_pr_changed_paths(repo, pr_number, token=token)
+        if paths is not None and not any(_UI_PATH_RE.match(p) for p in paths if p):
+            return
+        await _run_visual_verification(repo, pr_number, tenant_id=tenant_id, trigger="auto")
+    except Exception as exc:
+        log.warning(
+            "visual auto-trigger failed for %s#%d (%s)", repo, pr_number, type(exc).__name__
+        )
 
 
 @app.get("/repos/{owner}/{name}/pulls/{pr_number}/visual/artifacts/{artifact_id}")

@@ -2062,6 +2062,137 @@ def test_review_fixes_runner_cache_corruption_and_retry_timeout():
     assert "retry timed out" in first_res.failure_reason.lower()
 
 
+# ---------------------------------------------------------------------------
+# 23. Automatic visual trigger (webhook hook, UI pre-filter, per-head dedupe)
+# ---------------------------------------------------------------------------
+
+
+def test_ui_path_pre_filter_matches_only_ui_affecting_paths():
+    ui_paths = [
+        "web/src/App.tsx",
+        "web/package.json",
+        "src/components/button.tsx",
+        "e2e/helios-dogfood.spec.ts",
+        "index.html",
+        "vite.config.ts",
+        "playwright.config.ts",
+        "package-lock.json",
+        "components.json",
+    ]
+    non_ui_paths = [
+        "backend/main.py",
+        "docs/visual-intelligence.md",
+        "cloudflare-worker/worker.js",
+        "README.md",
+        ".github/workflows/ci.yml",
+        "deploy/docker-compose.yml",
+    ]
+    for p in ui_paths:
+        assert main._UI_PATH_RE.match(p), p
+    for p in non_ui_paths:
+        assert not main._UI_PATH_RE.match(p), p
+
+
+def test_bg_trigger_visual_verify_dedupes_per_head_and_skips_non_ui(monkeypatch):
+    runs: list[tuple[str, int, str]] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append((repo, pr_num, kwargs.get("trigger", "")))
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    async def _fake_non_ui_paths(repo, pr_num, *, token):
+        return ["backend/main.py", "docs/visual-intelligence.md"]
+
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_non_ui_paths)
+
+    # Non-UI PR: pre-filter stops before any verification run.
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "a" * 40))
+    assert runs == []
+
+    # UI-touching PR runs exactly once per head SHA (redeliveries deduped).
+    async def _fake_ui_paths(repo, pr_num, *, token):
+        return ["web/src/App.tsx", "backend/main.py"]
+
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_ui_paths)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
+    assert runs == [("acme/web-app", 7, "auto")]
+
+    # A new head SHA verifies again.
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "c" * 40))
+    assert runs == [("acme/web-app", 7, "auto"), ("acme/web-app", 7, "auto")]
+
+
+def test_bg_trigger_visual_verify_respects_disabled_policy_and_missing_auth(monkeypatch):
+    runs: list[int] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append(pr_num)
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    def _fake_cfg_disabled(repo, *, base_ref=None):
+        return ({"enabled": False, "mode": "off"}, None)
+
+    async def _fake_paths(repo, pr_num, *, token):
+        return ["web/src/App.tsx"]
+
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_paths)
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+
+    # Policy off/disabled: nothing runs.
+    monkeypatch.setattr(main, "_load_repo_visual_config_with_error", _fake_cfg_disabled)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "d" * 40))
+    assert runs == []
+
+    # No GitHub auth: nothing runs (no fetch, no publish is possible).
+    monkeypatch.setattr(
+        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
+    )
+
+    async def _no_token(repo, *, tenant_id=None):
+        return ("", "none")
+
+    monkeypatch.setattr(main.github_app, "token_for_repo", _no_token)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "e" * 40))
+    assert runs == []
+
+
+def test_webhook_schedules_visual_trigger_for_code_changing_pr_actions(api_client, monkeypatch):
+    # Unsigned deliveries are accepted only when no API token is configured.
+    monkeypatch.delenv("BACKEND_API_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_APP_WEBHOOK_SECRET", raising=False)
+    scheduled: list[tuple[str, int, str]] = []
+
+    async def _fake_bg(repo, pr_number, head_sha, tenant_id=None):
+        scheduled.append((repo, pr_number, head_sha))
+
+    monkeypatch.setattr(main, "_bg_trigger_visual_verify", _fake_bg)
+    payload = {
+        "action": "opened",
+        "pull_request": {"number": 9, "title": "t", "head": {"sha": HEAD_SHA, "ref": "feat"}},
+        "repository": {"full_name": "acme/web-app"},
+        "sender": {"type": "User"},
+    }
+    resp = api_client.post("/webhooks/github", json=payload)
+    assert resp.status_code == 202, resp.text
+    assert scheduled == [("acme/web-app", 9, HEAD_SHA)]
+
+    # Closed PRs never schedule a visual run.
+    scheduled.clear()
+    closed = dict(payload, action="closed")
+    resp = api_client.post("/webhooks/github", json=closed)
+    assert resp.status_code == 202, resp.text
+    assert scheduled == []
+
+
 def test_remaining_pr60_review_fixes(tmp_path, monkeypatch):
     # 1. Distinct routes with identical slugs get distinct scenario IDs
     p_slug = plan_visual_verification(
