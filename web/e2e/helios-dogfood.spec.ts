@@ -35,7 +35,7 @@ async function runAxeAudit(page: Page) {
 }
 
 test.describe("Helios Web Dashboard Dogfooding", () => {
-  test("renders main dashboard overview in light and dark themes with zero critical a11y regressions", async ({ page }) => {
+  test("renders main dashboard overview in light and dark themes with zero critical a11y regressions", async ({ page, isMobile }) => {
     await installMockApi(page);
     await page.goto("/");
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
@@ -43,6 +43,13 @@ test.describe("Helios Web Dashboard Dogfooding", () => {
     const violations = await runAxeAudit(page);
     const critical = violations.filter((v) => v.impact === "critical");
     expect(critical, `Unexpected critical a11y violations: ${JSON.stringify(critical)}`).toEqual([]);
+
+    // On mobile (< md), the theme toggle lives inside the slide-over navigation drawer.
+    if (isMobile) {
+      const openMenuBtn = page.getByRole("button", { name: "Open menu" });
+      await expect(openMenuBtn).toBeVisible();
+      await openMenuBtn.click();
+    }
 
     // Switch theme (dark mode) via the visible theme control and verify root class toggles cleanly
     const darkThemeBtn = page.locator('button[aria-label="Dark theme"]:visible').first();
