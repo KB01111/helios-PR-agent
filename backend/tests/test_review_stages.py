@@ -184,8 +184,8 @@ def _statuses(result: dict) -> dict[str, str]:
 
 
 def test_recorder_plans_transitions_and_timings():
-    clock = iter([0.0, 0.5])
-    rec = st.StageRecorder(clock=lambda: next(clock))
+    ticks = iter([0.0, 0.5])
+    rec = st.StageRecorder(clock=lambda: next(ticks, 0.5))
     rec.plan(["diff", "walkthrough"])
     assert {s["id"]: s["status"] for s in rec.snapshot()["stages"]} == {
         "diff": st.PENDING,
