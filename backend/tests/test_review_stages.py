@@ -80,14 +80,24 @@ index 1111111..2222222 100644
 """
 
 
-def _github(diff: str = DIFF, reviews: list | None = None, comments: list | None = None):
+def _github(diff: str = DIFF, reviews: list | None = None, comments: list | None = None, repo_config: str | None = None):
     reviews = reviews if reviews is not None else []
     comments = comments if comments is not None else []
 
     def handler(method, url, headers, params, body):
         accept = str((headers or {}).get("Accept") or "")
         if "/contents/" in url:
-            return _FakeResp(404)  # no .pragent.yaml in the fake repo
+            if repo_config is None:
+                return _FakeResp(404)  # no .pragent.yaml in the fake repo
+            import base64
+
+            return _FakeResp(200, {
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(repo_config.encode()).decode(),
+                "sha": "cfgsha",
+                "path": ".pragent.yaml",
+            })
         if url.endswith("/pulls/9"):
             if "diff" in accept:
                 return _FakeResp(200, text=diff)
@@ -348,10 +358,10 @@ def test_focused_pass_failure_marks_that_pass_failed(monkeypatch):
         raise RuntimeError("focused pass down")
 
     monkeypatch.setattr(publisher, "run_specialist_pass", boom)
-    result = _run(agent={
-        "id": "reviewer",
-        "specialists": {"enabled": True},
-    })
+    # The repo opts in; REVIEW_SPECIALIST_PASSES is the operator override that
+    # makes the run deterministic whatever is committed in .pragent.yaml.
+    monkeypatch.setenv("REVIEW_SPECIALIST_PASSES", "1")
+    result = _run()
     assert result["status"] == "completed"  # one failed pass never fails the review
     statuses = _statuses(result)
     failed = [sid for sid, status in statuses.items() if sid.startswith("specialists:") and status == st.FAILED]
@@ -359,13 +369,22 @@ def test_focused_pass_failure_marks_that_pass_failed(monkeypatch):
     assert result["specialists"]["roles_failed"]
 
 
-def test_disabled_specialist_passes_are_recorded_as_guidance_only():
+def test_disabled_specialist_passes_are_recorded_as_guidance_only(monkeypatch):
+    monkeypatch.delenv("REVIEW_SPECIALIST_PASSES", raising=False)
     result = _run()
     statuses = _statuses(result)
     skipped_roles = [sid for sid, status in statuses.items() if sid.startswith("specialists:") and status == st.SKIPPED]
     assert skipped_roles, f"focus roles should appear as skipped passes, got {statuses}"
     stage = next(s for s in result["pipeline"]["stages"] if s["id"] == skipped_roles[0])
     assert "guidance only" in (stage["detail"] or "")
+
+
+PRE_MERGE_CONFIG = """\
+pre_merge_checks:
+  - name: Changelog updated
+    mode: error
+    instructions: Public API changes must update CHANGELOG.md
+"""
 
 
 def test_pre_merge_evaluation_failure_is_not_reported_as_passing(monkeypatch):
@@ -378,18 +397,12 @@ def test_pre_merge_evaluation_failure_is_not_reported_as_passing(monkeypatch):
         }
 
     monkeypatch.setattr(publisher, "evaluate_pre_merge_checks", failing_checks)
-    async def llm(messages, json_mode):
-        return _walkthrough_reply()
-
-    result = _run(
-        agent={"id": "reviewer", "pre_merge_checks": [{"name": "Changelog", "instructions": "update CHANGELOG", "mode": "error"}]},
-        llm=llm,
-    )
+    result = _run(gh=_github(repo_config=PRE_MERGE_CONFIG))
     statuses = _statuses(result)
     assert statuses["pre_merge_checks"] == st.FAILED
     stage = next(s for s in result["pipeline"]["stages"] if s["id"] == "pre_merge_checks")
     assert "treat as unknown" in (stage["detail"] or "")
-    # And the sticky comment says so instead of looking clean.
+    # And the log says so instead of the PR looking clean.
     joined = "\n".join(result.get("logs") or [])
     assert "pre-merge evaluation unavailable" in joined
 
@@ -397,16 +410,14 @@ def test_pre_merge_evaluation_failure_is_not_reported_as_passing(monkeypatch):
 def test_pre_merge_checks_evaluated_are_recorded_with_counts(monkeypatch):
     async def ok_checks(*args, **kwargs):
         return {
-            "checks": [{"name": "Changelog", "mode": "error", "passed": False, "detail": "no entry"}],
+            "checks": [{"name": "Changelog updated", "mode": "error", "passed": False, "detail": "no entry"}],
             "linked_issues": [],
             "status": "done",
             "reason": "",
         }
 
     monkeypatch.setattr(publisher, "evaluate_pre_merge_checks", ok_checks)
-    result = _run(
-        agent={"id": "reviewer", "pre_merge_checks": [{"name": "Changelog", "instructions": "update CHANGELOG", "mode": "error"}]},
-    )
+    result = _run(gh=_github(repo_config=PRE_MERGE_CONFIG))
     stages = {s["id"]: s for s in result["pipeline"]["stages"]}
     assert stages["pre_merge_checks"]["status"] == st.DONE
     assert stages["pre_merge_checks"]["counts"]["failed"] == 1
@@ -414,16 +425,17 @@ def test_pre_merge_checks_evaluated_are_recorded_with_counts(monkeypatch):
 
 
 def test_skipped_review_reports_passes_that_never_ran():
+    # A draft PR is skipped by the default auto_review config (`drafts: false`).
     result = _run(pr={
         "repo": "o/r",
         "pr_number": 9,
         "sha": "head1234",
         "base_ref": "main",
         "github_token": "tok",
-        "title": "[skip ci] wip",
+        "title": "WIP: harden token check",
         "draft": True,
         "action": "opened",
-    }, agent={"id": "reviewer", "auto_review": {"drafts": False}})
+    })
     assert result["status"] == "skipped"
     statuses = _statuses(result)
     assert statuses["diff"] == st.SKIPPED
