@@ -63,8 +63,13 @@ services:
       HELIOS_R2_ACCESS_KEY_ID: ${HELIOS_R2_ACCESS_KEY_ID:-}
       HELIOS_R2_SECRET_ACCESS_KEY: ${HELIOS_R2_SECRET_ACCESS_KEY:-}
       HELIOS_R2_REGION: ${HELIOS_R2_REGION:-auto}
-      # Local-FS artifact fallback; backed by the visual-artifacts volume below.
-      HELIOS_VISUAL_ARTIFACT_DIR: ${HELIOS_VISUAL_ARTIFACT_DIR:-/data/visual-artifacts}
+      # Documented S3/AWS aliases (read by _visual_artifact_store).
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      # Local-FS artifact fallback; pinned to the visual-artifacts volume mount below.
+      HELIOS_VISUAL_ARTIFACT_DIR: /data/visual-artifacts
       HELIOS_VISUAL_SIGNING_SECRET: ${HELIOS_VISUAL_SIGNING_SECRET:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"

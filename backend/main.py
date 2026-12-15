@@ -7019,6 +7019,33 @@ def _load_repo_visual_config_with_error(
     return VisualVerificationConfig().model_dump(mode="json"), None
 
 
+async def _ensure_base_branch_config_cached(
+    repo: str, base_ref: str | None, *, tenant_id: str | None = None
+) -> None:
+    """Populate the base-branch `.pragent.yaml` cache so visual policy isn't defaulted.
+
+    No-op when an explicit saved visual override exists, the cache already
+    matches ``base_ref``, or no ref/token is available. Best-effort.
+    """
+    ref = (base_ref or "").strip()
+    if not ref:
+        return
+    try:
+        if await store.arget_json(_visual_config_key(repo)):
+            return
+        cached = await store.arget_json(dm.repo_config_key(repo))
+        if isinstance(cached, dict) and cached.get("ref") == ref:
+            return
+        token, _kind = await github_app.token_for_repo(repo, tenant_id=tenant_id)
+        if token:
+            await review_mod.load_repo_config(repo, ref, token, use_absent_cache=True)
+    except Exception as exc:
+        log.warning(
+            "visual policy: could not load base-branch config for %s@%s (%s: %s)",
+            repo, ref, type(exc).__name__, exc,
+        )
+
+
 def _load_repo_visual_config(repo: str, *, base_ref: str | None = None) -> dict[str, Any]:
     cfg, _ = _load_repo_visual_config_with_error(repo, base_ref=base_ref)
     return cfg
@@ -7245,6 +7272,7 @@ async def _run_visual_verification(
     provider: str | None = None,
     intentional_redesign: bool = False,
     trigger: str = "api",
+    expected_head_sha: str | None = None,
 ) -> dict[str, Any]:
     """Run the visual verification pipeline for one PR and publish its evidence.
 
@@ -7279,10 +7307,19 @@ async def _run_visual_verification(
         if re.fullmatch(r"[a-fA-F0-9]{40}", raw_mc) and str(snapshot.get("mergeable_state") or "").lower() != "dirty":
             merge_candidate_sha = raw_mc
 
+    await _ensure_base_branch_config_cached(repo, target_branch, tenant_id=tenant_id)
     cfg_dict, cfg_err = _load_repo_visual_config_with_error(repo, base_ref=target_branch)
     if comparison_strategy:
         cfg_dict["comparison_strategy"] = comparison_strategy
     cfg = VisualVerificationConfig.model_validate(cfg_dict)
+
+    if expected_head_sha and head_sha.lower() != expected_head_sha.lower():
+        # Automatic runs are bound to the claimed head: never fall back to
+        # stored state for another revision (the caller releases its claim).
+        raise _VisualTriggerUnavailable(
+            "PR head %s does not match expected %s; skipping automatic visual verification."
+            % (head_sha[:12] or "<unknown>", expected_head_sha[:12])
+        )
 
     # Fallback to latest stored visual/readiness SHAs when GitHub snapshot is offline
     if not head_sha or not base_sha:
@@ -7539,13 +7576,18 @@ async def _fetch_pr_changed_paths(repo: str, pr_num: int, *, token: str) -> list
                     return None
                 if not batch:
                     break
+                if not all(isinstance(f, dict) and str(f.get("filename") or "").strip() for f in batch):
+                    log.warning(
+                        "visual auto-trigger: changed-files response for %s#%s had a malformed entry; proceeding fail-open",
+                        repo, pr_num,
+                    )
+                    return None
                 paths.extend(
                     {
                         "filename": str(f.get("filename") or ""),
                         "previous_filename": str(f.get("previous_filename") or ""),
                     }
                     for f in batch
-                    if isinstance(f, dict)
                 )
                 if len(batch) < 100:
                     break
@@ -7648,6 +7690,7 @@ async def _bg_trigger_visual_verify(
                 repo, pr_number, head_repo,
             )
             return
+        await _ensure_base_branch_config_cached(repo, base_ref, tenant_id=tenant_id)
         cfg, cfg_err = await asyncio.to_thread(
             _load_repo_visual_config_with_error, repo, base_ref=base_ref
         )
@@ -7685,7 +7728,9 @@ async def _bg_trigger_visual_verify(
             log.debug("visual auto-trigger skipped for %s#%s: dedupe hit for head sha", repo, pr_number)
             return
         try:
-            await _run_visual_verification(repo, pr_number, tenant_id=tenant_id, trigger="auto")
+            await _run_visual_verification(
+                repo, pr_number, tenant_id=tenant_id, trigger="auto", expected_head_sha=head_sha
+            )
         except Exception:
             try:
                 await store.ardelete(dedupe_key)
