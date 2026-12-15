@@ -210,7 +210,8 @@ def test_efficiency_parallel_passes_cut_latency_and_tokens_stay_bounded(capsys, 
         print(f"\nefficiency: sequential={timings['sequential']:.2f}s calls={sizes['sequential'][0]} | "
               f"parallel={timings['parallel']:.2f}s calls={sizes['parallel'][0]} | chars={sizes['parallel'][1]}")
     assert sizes["sequential"] == sizes["parallel"]  # same work, no extra calls
-    assert sizes["parallel"][0] == 2  # one walkthrough + one findings call for a small PR
+    # one walkthrough + one findings call + one fact-check call for a small PR
+    assert sizes["parallel"][0] == 3
     assert timings["parallel"] < timings["sequential"] * 0.75
 
 

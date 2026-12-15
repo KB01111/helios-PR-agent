@@ -2600,6 +2600,39 @@ def _review(pr: int, gh, llm, **ctx):
     ))
 
 
+@pytest.mark.parametrize(("verdict", "kept_source"), [
+    ("CONFIRMED", "llm"),
+    ("REFUTED", "tool"),
+    ("UNVERIFIABLE", "tool"),
+    (None, "tool"),
+])
+def test_publisher_only_replaces_scanner_hit_with_confirmed_finding(monkeypatch, verdict, kept_source):
+    gh = _small_review_env(monkeypatch, 60, _file_diff("src/app.py", 3))
+    finding = {
+        "file": "src/app.py", "start_line": 1, "end_line": 1, "side": "RIGHT",
+        "severity": "major", "category": "bug", "title": "LLM finding",
+        "body": "Possible defect on line 1", "confidence": 0.95,
+    }
+    tool_hit = dm.Finding(**{**finding, "title": "Scanner finding", "source": "tool"})
+    monkeypatch.setattr(publisher_module(), "_deterministic_tool_findings", lambda *a, **kw: [tool_hit])
+    checked = False
+
+    async def llm(messages, _):
+        nonlocal checked
+        system = messages[0]["content"]
+        if "PR walkthrough" in system:
+            return json.dumps({"summary": "ok", "effort": 1})
+        if "skeptical senior engineer" in system:
+            checked = True
+            return json.dumps({"verdicts": [{"id": 0, "verdict": verdict}]} if verdict else {})
+        return json.dumps({"findings": [finding]})
+
+    result = _review(60, gh, llm)
+    assert checked
+    assert result["status"] == "completed"
+    assert [item["source"] for item in result["new_findings"]] == [kept_source]
+
+
 def test_walkthrough_and_findings_run_concurrently(monkeypatch):
     gh = _small_review_env(monkeypatch, 60, _file_diff("src/app.py", 3))
     in_flight = 0

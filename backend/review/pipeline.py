@@ -55,6 +55,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
         resolve_llm_provider,
     )
 
+from . import factcheck
 from .diff import DiffFile, ParsedDiff
 
 log = logging.getLogger("pr-agent.review.pipeline")
@@ -900,6 +901,11 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
     source_raw = str(raw.get("source") or "llm").strip().lower()
     source = source_raw if source_raw in ("llm", "tool", "memory") else "llm"
 
+    raw_evidence = raw.get("evidence")
+    if isinstance(raw_evidence, list):
+        raw_evidence = "\n".join(str(x) for x in raw_evidence)
+    evidence = str(raw_evidence)[:2000] if isinstance(raw_evidence, str) and raw_evidence.strip() else None
+
     raw_lids = raw.get("learning_ids") or []
     learning_ids: list[str] = []
     if isinstance(raw_lids, (str, int)):
@@ -925,6 +931,7 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
             source=source,  # type: ignore[arg-type]
             state="open",
             learning_ids=learning_ids,
+            evidence=evidence,
         )
     except Exception:
         return None
@@ -1001,6 +1008,7 @@ async def generate_findings(
             '"side": "RIGHT", "severity": "critical|major|minor|nit", '
             '"category": "bug|security|perf|maintainability|style|test|docs", '
             '"title": "Short specific title", "body": "Concrete impact & explanation", '
+            '"evidence": "the exact diff line(s) the claim rests on, copied verbatim without [R..] prefixes", '
             '"suggestion_patch": "exact replacement code for start_line..end_line or null (NO markdown fences)", '
             '"confidence": 0.85, "learning_ids": []}]}\n'
             "Strict accuracy rules:\n"
@@ -1012,7 +1020,14 @@ async def generate_findings(
             "can state the concrete input or state that triggers the bug; use 0.5-0.7 for plausible but unverified concerns.\n"
             "5. Never invent code outside the diff. If correctness depends on code you cannot see, lower the confidence "
             "and say what to verify instead of asserting a defect.\n"
-            "6. If no real issues exist, return `{\"findings\": []}`."
+            "6. `evidence` is REQUIRED: copy, character for character, the line(s) of the diff your claim is about. "
+            "Findings whose evidence is not found verbatim in the diff are discarded, and every finding is "
+            "independently fact-checked against the full file before it is posted.\n"
+            "7. Before claiming something is missing (a clamp, guard, null check, error propagation, cleanup, "
+            "event handling), search the diff for it. If it is present anywhere in the shown code, do not report it. "
+            "Do not claim how a library, OS API or framework behaves unless the diff itself shows it.\n"
+            "8. Do not report intentional behaviour, style preferences, refactors, or requests for more tests as bugs.\n"
+            "9. If no real issues exist, return `{\"findings\": []}`."
         ),
     ]
 
@@ -1237,8 +1252,14 @@ def verify_and_filter_findings(
     existing_findings: Sequence[dict[str, Any]] | None = None,
     existing_fingerprints: set[str] | None = None,
     stats: dict[str, int] | None = None,
+    require_evidence: bool = False,
+    defer_batch_selection: bool = False,
 ) -> list[dict[str, Any]]:
     """Pass C: Deterministic verifier and noise filter.
+
+    - With ``require_evidence``, an LLM finding whose quoted ``evidence`` does
+      not appear verbatim in that file's diff is dropped as ungrounded
+      (``dropped_ungrounded``).
 
     - Validates `(file, end_line, side)` exists in `ParsedDiff` (adjusting minor non-suggestion
       offsets or dropping out-of-diff hallucinations so GitHub Review API won't HTTP 422).
@@ -1247,12 +1268,12 @@ def verify_and_filter_findings(
       `assertive`: confidence >= 0.50, max 6 nits; `chill` also drops pure style nits).
     - Suppresses findings matching `memories["dismissed"]` patterns.
     - Computes `datamodel.finding_fingerprint` and dedupes against previously stored
-      open/dismissed findings for the PR (and within the batch).
+      open/dismissed findings for the PR. Unless ``defer_batch_selection`` is set,
+      also dedupes within the batch and applies the nit cap.
     """
     prof = (profile or "chill").strip().lower()
     limits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])
     min_conf: float = limits["min_confidence"]
-    max_nits: int = limits["max_nits"]
     drop_style_nits: bool = bool(limits.get("drop_style_nits"))
 
     counters = stats if stats is not None else {}
@@ -1265,6 +1286,7 @@ def verify_and_filter_findings(
         "dropped_duplicate",
         "dropped_nit_cap",
         "dropped_style_nit",
+        "dropped_ungrounded",
         "kept",
     ):
         counters.setdefault(k, 0)
@@ -1375,6 +1397,16 @@ def verify_and_filter_findings(
         if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
             counters["dropped_style_nit"] += 1
             continue
+        # A quote that is not in the diff proves the model described code it
+        # imagined. A missing quote is tolerated here; Pass D fact-checks it.
+        if (
+            require_evidence
+            and coerced.source == "llm"
+            and coerced.evidence
+            and not factcheck.evidence_supported(df, coerced.evidence, redact=redaction.redact_text)
+        ):
+            counters["dropped_ungrounded"] += 1
+            continue
 
         code_span = df.code_span(start_line, end_line, side)
         fp = dm.finding_fingerprint(df.path, code_span, coerced.category, coerced.title)
@@ -1393,6 +1425,7 @@ def verify_and_filter_findings(
             "source": coerced.source,
             "state": "open",
             "learning_ids": list(coerced.learning_ids),
+            "evidence": coerced.evidence,
             "code_span": str(code_span or "")[:8000],
             "fingerprint": fp,
         }
@@ -1407,9 +1440,32 @@ def verify_and_filter_findings(
 
         candidates.append(finding_dict)
 
-    # Highest severity, richer context-aware LLM/memory findings before standalone tool hits on the same line
-    candidates.sort(
+    if defer_batch_selection:
+        counters["kept"] = len(candidates)
+        return candidates
+    return select_finding_batch(candidates, profile=profile, stats=counters)
+
+
+def select_finding_batch(
+    candidates: list[dict[str, Any]],
+    *,
+    profile: str,
+    stats: dict[str, int],
+    fact_checked: bool = False,
+) -> list[dict[str, Any]]:
+    """Apply batch dedupe and the nit cap to validated candidates."""
+    prof = (profile or "chill").strip().lower()
+    max_nits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])["max_nits"]
+
+    def unconfirmed(finding: dict[str, Any]) -> bool:
+        return fact_checked and finding.get("source") == "llm" and "fact_check" not in finding
+
+    # Unconfirmed LLM findings kept during an outage cannot take a tool's slot.
+    # Otherwise prefer higher severity and richer context on the same line.
+    candidates = sorted(
+        candidates,
         key=lambda f: (
+            unconfirmed(f),
             _SEVERITY_ORDER.get(f["severity"], 9),
             1 if f.get("source") == "tool" else 0,
             -float(f["confidence"]),
@@ -1421,28 +1477,33 @@ def verify_and_filter_findings(
     verified: list[dict[str, Any]] = []
     seen_batch_fps: set[str] = set()
     seen_slots: set[tuple[str, int, str]] = set()
+    tool_slots: set[tuple[str, int, str]] = set()
     nit_count = 0
 
     for item in candidates:
         fp = item["fingerprint"]
         if fp in seen_batch_fps:
-            counters["dropped_duplicate"] += 1
+            stats["dropped_duplicate"] += 1
             continue
         # Avoid double-commenting when both LLM and static scanner flag the same (file, line, category)
         slot = (item["file"], int(item["end_line"]), item["category"])
-        if item.get("source") == "tool" and slot in seen_slots:
-            counters["dropped_duplicate"] += 1
+        if (item.get("source") == "tool" and slot in seen_slots) or (
+            unconfirmed(item) and slot in tool_slots
+        ):
+            stats["dropped_duplicate"] += 1
             continue
         if item["severity"] == "nit":
             if nit_count >= max_nits:
-                counters["dropped_nit_cap"] += 1
+                stats["dropped_nit_cap"] += 1
                 continue
             nit_count += 1
         seen_batch_fps.add(fp)
         seen_slots.add(slot)
+        if item.get("source") == "tool":
+            tool_slots.add(slot)
         verified.append(item)
 
-    counters["kept"] = len(verified)
+    stats["kept"] = len(verified)
     return verified
 
 
