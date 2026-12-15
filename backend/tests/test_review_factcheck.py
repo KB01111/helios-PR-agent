@@ -177,3 +177,32 @@ def test_informational_checks_do_not_count_as_passed(monkeypatch):
 def test_collector_resolves_qlty_usage_status():
     f = collector._normalize_commit_status({"context": "qlty usage", "state": "pending", "id": 7})
     assert f.resolution_state == "RESOLVED"
+
+
+def test_left_side_findings_are_judged_against_the_diff_not_head_file():
+    df = parse_unified_diff(DIFF).get_file("src/live.rs")
+    left = factcheck._code_context({"side": "LEFT", "start_line": 96, "end_line": 96}, df, "fn a() {}\n")
+    right = factcheck._code_context({"side": "RIGHT", "start_line": 96, "end_line": 96}, df, "fn a() {}\n")
+    assert "Diff hunks only" in left and "Full file at PR head" in right
+
+
+def test_fetch_head_files_runs_in_parallel_and_respects_deadline():
+    import time
+
+    class Resp:
+        def __init__(self, code, text=""):
+            self.status_code, self.text = code, text
+
+    class Client:
+        async def get(self, url, **kw):
+            if "slow" in url:
+                await asyncio.sleep(5)
+            await asyncio.sleep(0.2)
+            return Resp(200, "code here")
+
+    t0 = time.monotonic()
+    out = asyncio.run(factcheck.fetch_head_files(
+        Client(), "o/r", ["a.py", "b.py", "c.py", "d.py", "slow.py"], "sha", "tok", timeout_s=1.0,
+    ))
+    assert set(out) == {"a.py", "b.py", "c.py", "d.py"}
+    assert time.monotonic() - t0 < 2.5

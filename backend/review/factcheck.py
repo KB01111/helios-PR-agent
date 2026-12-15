@@ -20,6 +20,7 @@ This module adds two guards, both applied only to ``source == "llm"`` findings
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import urllib.parse
@@ -115,6 +116,7 @@ async def fetch_head_files(
     github_token: str,
     *,
     limit: int = 20,
+    timeout_s: float = 30.0,
 ) -> dict[str, str]:
     """Best-effort raw file contents at ``head_sha``. Missing files are skipped."""
     out: dict[str, str] = {}
@@ -125,19 +127,30 @@ async def fetch_head_files(
         "Accept": "application/vnd.github.raw+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    for path in list(dict.fromkeys(paths))[:limit]:
-        try:
-            resp = await client.get(
-                f"{GITHUB_API}/repos/{repo}/contents/{urllib.parse.quote(path)}",
-                params={"ref": head_sha},
-                headers=headers,
-            )
-            if resp.status_code == 200:
-                text = resp.text
-                if text and "\x00" not in text[:2048]:
-                    out[path] = text
-        except Exception as exc:  # network/timeout: verifier falls back to hunks
-            log.debug("factcheck: could not fetch %s (%s)", path, type(exc).__name__)
+    sem = asyncio.Semaphore(5)
+
+    async def _one(path: str) -> None:
+        async with sem:
+            try:
+                resp = await client.get(
+                    f"{GITHUB_API}/repos/{repo}/contents/{urllib.parse.quote(path)}",
+                    params={"ref": head_sha},
+                    headers=headers,
+                )
+                if resp.status_code == 200:
+                    text = resp.text
+                    if text and "\x00" not in text[:2048]:
+                        out[path] = text
+            except Exception as exc:  # network/timeout: verifier falls back to hunks
+                log.debug("factcheck: could not fetch %s (%s)", path, type(exc).__name__)
+
+    # Parallel and bounded overall, so slow GitHub responses cannot delay
+    # publication; files that miss the deadline fall back to diff hunks.
+    tasks = [asyncio.ensure_future(_one(p)) for p in list(dict.fromkeys(paths))[:limit]]
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=timeout_s)
+        for t in pending:
+            t.cancel()
     return out
 
 
@@ -146,8 +159,12 @@ def _numbered(lines: list[str], start: int) -> str:
 
 
 def _code_context(finding: dict[str, Any], df: DiffFile | None, contents: str | None) -> str:
-    """The code the verifier judges against: head file (windowed if large) or hunks."""
-    if contents:
+    """The code the verifier judges against: head file (windowed if large) or hunks.
+
+    LEFT-side findings point at the old file, and deleted lines are not in the
+    head file, so they are judged against the diff hunks instead.
+    """
+    if contents and str(finding.get("side") or "RIGHT").upper() != "LEFT":
         lines = contents.splitlines()
         if len(contents) <= _MAX_FILE_CHARS:
             return f"Full file at PR head:\n{_numbered(lines, 1)}"
