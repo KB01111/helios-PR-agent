@@ -81,6 +81,13 @@ from .specialists import (
     run_specialist_pass,
     specialist_budget,
 )
+from .stages import (
+    StageRecorder,
+    mark_stage,
+    recorder_for,
+    stage_label,
+    summarize,
+)
 
 __all__ = [
     # config
@@ -132,6 +139,12 @@ __all__ = [
     "plan_for_diff",
     "run_specialist_pass",
     "specialist_budget",
+    # stage record
+    "StageRecorder",
+    "mark_stage",
+    "recorder_for",
+    "stage_label",
+    "summarize",
     # publisher
     "VALID_FINDING_STATES",
     "find_finding_by_comment_id",

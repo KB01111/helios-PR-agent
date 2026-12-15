@@ -14,6 +14,7 @@ import {
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
+import { PipelineStages } from "@/components/pipeline-stages";
 import { PrIntelligence, createStaleResponseGuard } from "@/components/pr-intelligence";
 import { VisualChangesPanel } from "@/components/visual-changes";
 import {
@@ -39,7 +40,7 @@ import {
 } from "@/components/ui";
 import { useApi, useQuery, type Finding, type FixRun, type PrDetail as PrDetailData, type Walkthrough, type WorkflowIntelligence } from "@/lib/api";
 import { navigate, useLocation, useSearchParam } from "@/lib/router";
-import { trackReviewRun, useReviewSettled } from "@/lib/review-tracker";
+import { trackReviewRun, useLiveRun, useReviewSettled } from "@/lib/review-tracker";
 import { AiFixDialog, BAND, FixVerificationList } from "./inbox";
 
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
@@ -111,6 +112,9 @@ export default function PrDetailPage() {
   const [dismissReason, setDismissReason] = useState("");
   const [fixTarget, setFixTarget] = useState<{ scope: "single" | "all-critical" | "all-major" | "all"; finding?: Finding } | null>(null);
   const [fixPending, setFixPending] = useState(false);
+  // Run shown by the pipeline checklist: the one started from this page, else
+  // the PR's latest run while it is still working.
+  const [startedRunId, setStartedRunId] = useState<string | null>(null);
 
   const q = useQuery(
     async (): Promise<PrDetailData> => {
@@ -173,6 +177,11 @@ export default function PrDetailPage() {
     void fixesQ.reload();
     void reloadWorkflow();
   });
+  // Follow the run whose passes the checklist reports: the one started from this
+  // page, else the PR's newest run. Declared before the early returns below, so
+  // the hook order never depends on whether the detail has loaded yet.
+  const latestRun = q.data?.latest_run ?? null;
+  const pipelineRun = useLiveRun(api, startedRunId ?? latestRun?.run_id ?? null, latestRun);
 
   if (!parsed) {
     return (
@@ -213,6 +222,9 @@ export default function PrDetailPage() {
   // Specialist passes are reported per review run, so read them from the run the
   // detail endpoint already returns rather than inventing a second fetch.
   const specialists = detail.latest_run?.specialists ?? null;
+  // Prefer the run this page started; otherwise follow the PR's newest run so a
+  // review kicked off by a webhook still reports its passes live.
+  const pipeline = pipelineRun.run?.pipeline ?? null;
 
   const setState = async (f: Finding, state: "dismissed" | "resolved" | "open", reason?: string) => {
     const ok = await run(f.fingerprint, () => api.setFinding(repo, prNumber, f.fingerprint, state, reason), state === "dismissed" ? "Finding dismissed & taught to repo memory" : `Finding marked ${state}`);
@@ -231,6 +243,7 @@ export default function PrDetailPage() {
     );
     if (!out) return;
     if (out.run_id) {
+      setStartedRunId(out.run_id);
       trackReviewRun(api, out.run_id, `${repo}#${prNumber}`, toast, () => void reloadDetail(), forceFull);
     }
     void reloadDetail();
@@ -359,6 +372,9 @@ export default function PrDetailPage() {
           </div>
         )}
       </Card>
+
+      {/* Which review passes ran, and which are still running */}
+      <PipelineStages pipeline={pipeline} live={pipelineRun.live} title="Review pipeline" />
 
       {/* Workflow intelligence */}
       <PrIntelligence

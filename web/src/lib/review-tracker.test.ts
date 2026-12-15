@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api, Run } from "./api";
-import { activeReviewLabels, describeRun, trackReviewRun } from "./review-tracker";
+import { activeReviewLabels, describeRun, isRunActive, summarizePipeline, trackReviewRun } from "./review-tracker";
 const run = (over: Partial<Run>): Run => ({
   run_id: "rev-1", agent_id: "a", repo: "o/r", pr_number: 3, sha: "", action: "manual", status: "completed", created_at: "", ...over,
 });
@@ -104,5 +104,48 @@ describe("active review labels", () => {
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(2000);
     expect(activeReviewLabels()).toEqual([]);
+  });
+});
+
+describe("isRunActive", () => {
+  it("is true only for queued and running", () => {
+    expect(isRunActive("queued")).toBe(true);
+    expect(isRunActive("RUNNING")).toBe(true);
+    expect(isRunActive("completed")).toBe(false);
+    expect(isRunActive("completed_no_comment")).toBe(false);
+    expect(isRunActive("failed")).toBe(false);
+    expect(isRunActive(null)).toBe(false);
+    expect(isRunActive(undefined)).toBe(false);
+  });
+});
+
+describe("summarizePipeline", () => {
+  it("counts every status and ignores absent payloads", () => {
+    expect(summarizePipeline(null)).toEqual({ done: 0, total: 0, running: 0, failed: 0, degraded: 0, skipped: 0, pending: 0 });
+    expect(summarizePipeline({ stages: [] })).toMatchObject({ total: 0, done: 0 });
+
+    const summary = summarizePipeline({
+      stages: [
+        { id: "diff", label: "Diff & context", status: "done" },
+        { id: "walkthrough", label: "Walkthrough", status: "degraded" },
+        { id: "findings:1", label: "Findings batch 1", status: "done" },
+        { id: "specialists:security_reviewer", label: "Security pass", status: "failed" },
+        { id: "pre_merge_checks", label: "Pre-merge checks", status: "skipped" },
+        { id: "publish", label: "Publish to GitHub", status: "running" },
+      ],
+    });
+    expect(summary).toEqual({ done: 2, total: 6, running: 1, failed: 1, degraded: 1, skipped: 1, pending: 0 });
+  });
+
+  it("treats an unknown or missing status as pending rather than done", () => {
+    const summary = summarizePipeline({
+      stages: [
+        { id: "diff", label: "Diff", status: "weird" },
+        { id: "publish", label: "Publish" } as never,
+      ],
+    });
+    expect(summary.done).toBe(0);
+    expect(summary.total).toBe(2);
+    expect(summary.pending).toBe(2);
   });
 });

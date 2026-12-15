@@ -1573,7 +1573,7 @@ async def evaluate_pre_merge_checks(
 ) -> dict[str, Any]:
     """Evaluate `.pragent.yaml` custom `pre_merge_checks` and linked GitHub issues against the diff.
 
-    Returns `{"checks": [...], "linked_issues": [...]}`.
+    Returns `{"checks": [...], "linked_issues": [...], "status": "done"|"skipped"|"failed", "reason": str}`.
 
     Fails *closed* for blocking checks: when the evaluator errors, returns
     non-JSON, omits a configured check, or returns an unparseable ``passed``
@@ -1610,7 +1610,7 @@ async def evaluate_pre_merge_checks(
         })
 
     if not norm_checks and not norm_issues:
-        return {"checks": [], "linked_issues": []}
+        return {"checks": [], "linked_issues": [], "status": "skipped", "reason": "nothing configured"}
 
     repo = str(pr_meta.get("repo") or "owner/repo")
     pr_number = int(pr_meta.get("pr_number") or 0)
@@ -1673,6 +1673,8 @@ async def evaluate_pre_merge_checks(
         return {
             "checks": [_unevaluated_check(c, f"evaluator unavailable ({type(exc).__name__})") for c in norm_checks],
             "linked_issues": [],
+            "status": "failed",
+            "reason": f"{type(exc).__name__} from the model call",
         }
 
     extracted = extract_json(raw)
@@ -1685,6 +1687,8 @@ async def evaluate_pre_merge_checks(
         return {
             "checks": [_unevaluated_check(c, "evaluator returned invalid JSON") for c in norm_checks],
             "linked_issues": [],
+            "status": "failed",
+            "reason": "the model returned non-JSON output",
         }
 
     check_meta = {c["name"].lower(): c for c in norm_checks}
@@ -1742,4 +1746,9 @@ async def evaluate_pre_merge_checks(
             "evidence": str(row.get("evidence") or "").strip()[:240],
         })
 
-    return {"checks": eval_checks, "linked_issues": eval_issues}
+    return {
+        "checks": eval_checks,
+        "linked_issues": eval_issues,
+        "status": "done",
+        "reason": "",
+    }

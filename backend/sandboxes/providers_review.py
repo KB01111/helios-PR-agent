@@ -482,10 +482,18 @@ class ReviewOnlyProvider:
             from memory import retrieve_for_diff
             from merge import recompute_pr_readiness
             from review import run_structured_review
+            from review.stages import DEGRADED, DONE, FAILED, SKIPPED, mark_stage
         except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
             from backend.memory import retrieve_for_diff  # type: ignore[no-redef]
             from backend.merge import recompute_pr_readiness  # type: ignore[no-redef]
             from backend.review import run_structured_review  # type: ignore[no-redef]
+            from backend.review.stages import (  # type: ignore[no-redef]
+                DEGRADED,
+                DONE,
+                FAILED,
+                SKIPPED,
+                mark_stage,
+            )
 
         raw_repo = str(pr_context.get("repo") or "")
         memories_provider = None
@@ -503,6 +511,7 @@ class ReviewOnlyProvider:
         )
 
         # Best-effort post-review merge readiness recompute (skip discarded stale-head reviews)
+        pipeline = result.get("pipeline") if isinstance(result.get("pipeline"), dict) else None
         if (
             result.get("status") in ("completed", "completed_no_comment")
             and not result.get("stale_head")
@@ -531,11 +540,32 @@ class ReviewOnlyProvider:
                         result.setdefault("logs", []).append(
                             f"review_only: merge readiness computed ({rep.get('score')}/100, {rep.get('band')})."
                         )
+                        mark_stage(
+                            pipeline,
+                            "readiness",
+                            DONE,
+                            counts={"score": rep.get("score"), "band": str(rep.get("band") or "")},
+                        )
+                    else:
+                        mark_stage(pipeline, "readiness", DEGRADED, detail="no readiness report was produced")
             except Exception as exc:
                 log.warning("review_only: post-review readiness recompute failed (%s)", type(exc).__name__)
                 result.setdefault("logs", []).append(
                     f"review_only: merge readiness recompute skipped ({type(exc).__name__})."
                 )
+                mark_stage(
+                    pipeline,
+                    "readiness",
+                    FAILED,
+                    detail=f"recompute failed ({type(exc).__name__})",
+                )
+        else:
+            skipped_because = (
+                "discarded: the PR head moved on"
+                if result.get("stale_head")
+                else "readiness recompute is disabled for this run"
+            )
+            mark_stage(pipeline, "readiness", SKIPPED, detail=skipped_because)
 
         return result
 

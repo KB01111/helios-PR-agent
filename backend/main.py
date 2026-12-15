@@ -1755,6 +1755,10 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["design_review"] = result["design_review"]
         if isinstance(result.get("specialists"), dict):
             patch["specialists"] = result["specialists"]
+        if isinstance(result.get("pipeline"), dict):
+            # Per-stage status for the review passes (the live record is written
+            # as they run; this guarantees the terminal state survives).
+            patch["pipeline"] = result["pipeline"]
         if isinstance(result.get("impeccable_review"), dict):
             patch["impeccable_review"] = result["impeccable_review"]
         if isinstance(result.get("screenshots"), list):

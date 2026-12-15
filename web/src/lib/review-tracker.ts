@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { Api, Run } from "./api";
+import { useEffect, useRef, useState } from "react";
+import type { Api, PipelineState, PipelineStage, Run } from "./api";
 
 type Toast = (text: string, tone?: "success" | "error", action?: { label: string; run: () => void }) => void;
 
@@ -10,6 +10,90 @@ const watching = new Set<string>();
 const watchers = new Set<(labels: string[]) => void>();
 /** Run id -> the label the user started it with ("owner/repo#42"). */
 const activeLabels = new Map<string, string>();
+
+/** How often an open pipeline view refetches its run while it is still working. */
+export const LIVE_RUN_POLL_MS = 3000;
+
+/** True while a run is still on its way to a terminal status. */
+export function isRunActive(status: string | null | undefined): boolean {
+  return ACTIVE.has(String(status ?? "").toLowerCase());
+}
+
+/** Counts by status for a stage record; everything unknown counts as unknown. */
+export function summarizePipeline(pipeline: PipelineState | null | undefined): {
+  done: number;
+  total: number;
+  running: number;
+  failed: number;
+  degraded: number;
+  skipped: number;
+  pending: number;
+} {
+  const stages: PipelineStage[] = Array.isArray(pipeline?.stages)
+    ? pipeline!.stages!.filter((s): s is PipelineStage => !!s && typeof s === "object")
+    : [];
+  const out = { done: 0, total: stages.length, running: 0, failed: 0, degraded: 0, skipped: 0, pending: 0 };
+  for (const stage of stages) {
+    const status = String(stage.status ?? "").toLowerCase();
+    if (status === "done") out.done++;
+    else if (status === "running") out.running++;
+    else if (status === "failed") out.failed++;
+    else if (status === "degraded") out.degraded++;
+    else if (status === "skipped") out.skipped++;
+    else out.pending++;
+  }
+  return out;
+}
+
+/**
+ * Follow one run record while it is queued or running, so a stage checklist
+ * fills in live. Stops on a terminal status, on unmount, or when the caller
+ * switches to another run id; a late response for a previous id is dropped.
+ */
+export function useLiveRun(api: Api, runId: string | null | undefined, initial: Run | null = null) {
+  const [run, setRun] = useState<Run | null>(initial);
+  const [live, setLive] = useState(false);
+  const initialRef = useRef(initial);
+  initialRef.current = initial;
+
+  useEffect(() => {
+    setRun(initialRef.current);
+    if (!runId) {
+      setLive(false);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      let next: Run;
+      try {
+        next = await api.run(runId);
+      } catch {
+        if (!cancelled) setLive(false);
+        return; // keep whatever stage state we already have; the tracker still reports the outcome
+      }
+      if (cancelled) return;
+      if (next.run_id === runId) setRun(next);
+      if (isRunActive(next.status)) {
+        setLive(true);
+        timer = setTimeout(tick, LIVE_RUN_POLL_MS);
+        return;
+      }
+      setLive(false);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+    // `initial` is deliberately not a dependency: the caller reloads the page's
+    // own data on settle, and re-running this effect on every reload would reset
+    // the poll loop while a review is in flight.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, runId]);
+
+  return { run, live };
+}
 
 function publishActive() {
   const labels = [...activeLabels.values()];
