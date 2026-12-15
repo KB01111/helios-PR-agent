@@ -206,3 +206,17 @@ def test_fetch_head_files_runs_in_parallel_and_respects_deadline():
     ))
     assert set(out) == {"a.py", "b.py", "c.py", "d.py"}
     assert time.monotonic() - t0 < 2.5
+
+
+def test_quota_exhausted_check_run_is_not_a_failing_ci():
+    quota = {
+        "name": "qlty check", "status": "completed", "conclusion": "failure",
+        "output": {"title": "Qlty did not run", "summary": "Qlty did not run because you are out of minutes."},
+    }
+    real = {
+        "name": "ci/build", "status": "completed", "conclusion": "failure",
+        "output": {"title": "Build failed", "summary": "2 tests failed"},
+    }
+    failing, pending = signals._classify_checks([quota, real], [])
+    assert [f["name"] for f in failing] == ["ci/build"]
+    assert pending == []

@@ -76,6 +76,24 @@ def is_informational_check(name: str) -> bool:
     return low in {" ".join(item.lower().split()) for item in extra.split(",") if item.strip()}
 
 
+# A check run that failed only because the vendor could not run (plan out of
+# minutes / quota exhausted) says nothing about the code, so it must not block.
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"out of (?:free )?(?:minutes|credits|quota)"
+    r"|(?:minutes|credits|quota|usage limit|plan limit)[^.\n]{0,40}(?:exhausted|exceeded|used up)"
+    r"|(?:exceeded|reached)[^.\n]{0,30}(?:usage|plan|quota|minutes)[^.\n]{0,20}limit"
+    r"|did not run because",
+    re.IGNORECASE,
+)
+
+
+def is_quota_exhausted_run(run: dict[str, Any]) -> bool:
+    """True when a failed check run only reports that the vendor is out of quota."""
+    output = run.get("output") if isinstance(run.get("output"), dict) else {}
+    text = " ".join(str(output.get(k) or "") for k in ("title", "summary"))
+    return bool(_QUOTA_EXHAUSTED_RE.search(text))
+
+
 class MergeSignals(BaseModel):
     """Deterministic inputs consumed by ``compute_readiness``."""
 
@@ -224,6 +242,8 @@ def _classify_checks(
                 seen_pend.add(low)
                 pending.append(_check_entry(name, url))
         elif conclusion in FAILING_CHECK_CONCLUSIONS:
+            if is_quota_exhausted_run(run):
+                continue
             if low not in seen_fail:
                 seen_fail.add(low)
                 failing.append(_check_entry(name, url))
