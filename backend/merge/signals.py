@@ -67,13 +67,13 @@ _INFORMATIONAL_CHECK_RE = re.compile(r"^qlty[\s/:_-]*usage$", re.IGNORECASE)
 
 def is_informational_check(name: str) -> bool:
     """True for checks that never represent CI work (quota/usage indicators)."""
-    low = (name or "").strip().lower()
+    low = " ".join((name or "").lower().split())
     if not low:
         return False
     if _INFORMATIONAL_CHECK_RE.match(low):
         return True
     extra = os.environ.get("MERGE_INFORMATIONAL_CHECKS", "")
-    return low in {item.strip().lower() for item in extra.split(",") if item.strip()}
+    return low in {" ".join(item.lower().split()) for item in extra.split(",") if item.strip()}
 
 
 class MergeSignals(BaseModel):
@@ -253,9 +253,11 @@ def _count_passed_checks(
     check_runs: list[dict[str, Any]],
     commit_statuses: list[dict[str, Any]],
 ) -> int:
-    """Distinct external checks/statuses on head whose conclusion is ``success``."""
+    """Distinct external CI checks/statuses on head that report success."""
     passed_runs = 0
     for run in _dedupe_check_runs(check_runs):
+        if is_informational_check(str(run.get("name") or "check")):
+            continue
         if (
             str(run.get("status") or "").strip().lower() == "completed"
             and str(run.get("conclusion") or "").strip().lower() == "success"
@@ -263,8 +265,11 @@ def _count_passed_checks(
             passed_runs += 1
     status_names: set[str] = set()
     for st in commit_statuses:
-        if isinstance(st, dict) and not is_own_status(st) and str(st.get("state") or "").lower() == "success":
-            status_names.add("status:" + str(st.get("context") or "status").strip().lower())
+        if not isinstance(st, dict) or is_own_status(st):
+            continue
+        name = str(st.get("context") or "status").strip()
+        if not is_informational_check(name) and str(st.get("state") or "").lower() == "success":
+            status_names.add("status:" + name.lower())
     return passed_runs + len(status_names)
 
 

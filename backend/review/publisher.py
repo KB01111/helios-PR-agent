@@ -80,6 +80,7 @@ from .pipeline import (
     generate_findings,
     generate_walkthrough,
     resolve_llm_runtime,
+    select_finding_batch,
     verify_and_filter_findings,
 )
 from . import factcheck
@@ -2331,7 +2332,7 @@ async def run_structured_review(
                         "review_only: full PR diff unavailable for inline anchor validation; keeping findings in sticky summary."
                     )
 
-        # 6. Pass C (Deterministic Verifier & Dedupe)
+        # 6. Pass C (Deterministic Verifier). Keep scanner candidates for Pass D.
         verify_stats: dict[str, int] = {}
         new_findings = verify_and_filter_findings(
             combined_raw_findings,
@@ -2342,6 +2343,7 @@ async def run_structured_review(
             existing_findings=existing_findings,
             stats=verify_stats,
             require_evidence=True,
+            defer_batch_selection=True,
         )
         logs.append(
             f"review_only: Pass C kept {len(new_findings)}/{verify_stats.get('input', 0)} finding(s) "
@@ -2349,8 +2351,7 @@ async def run_structured_review(
             f"out_of_diff={verify_stats.get('dropped_out_of_diff', 0)}, "
             f"low_conf={verify_stats.get('dropped_low_confidence', 0)}, "
             f"dismissed={verify_stats.get('dropped_dismissed', 0)}, "
-            f"dupes={verify_stats.get('dropped_duplicate', 0)}, "
-            f"nit_cap={verify_stats.get('dropped_nit_cap', 0)})."
+            f"prior_dupes={verify_stats.get('dropped_duplicate', 0)})."
         )
 
         # 6b. Pass D (adversarial fact-check): an independent call judges each LLM
@@ -2380,6 +2381,10 @@ async def run_structured_review(
                 f"unverifiable={fc_stats.get('dropped_unverifiable', 0)}, "
                 f"errors={fc_stats.get('fact_check_errors', 0)}, files={len(head_files)})."
             )
+
+        new_findings = select_finding_batch(
+            new_findings, profile=merged_cfg["profile"], stats=verify_stats, fact_checked=True,
+        )
 
         await publication.enter_async_context(
             store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)

@@ -1253,6 +1253,7 @@ def verify_and_filter_findings(
     existing_fingerprints: set[str] | None = None,
     stats: dict[str, int] | None = None,
     require_evidence: bool = False,
+    defer_batch_selection: bool = False,
 ) -> list[dict[str, Any]]:
     """Pass C: Deterministic verifier and noise filter.
 
@@ -1267,12 +1268,12 @@ def verify_and_filter_findings(
       `assertive`: confidence >= 0.50, max 6 nits; `chill` also drops pure style nits).
     - Suppresses findings matching `memories["dismissed"]` patterns.
     - Computes `datamodel.finding_fingerprint` and dedupes against previously stored
-      open/dismissed findings for the PR (and within the batch).
+      open/dismissed findings for the PR. Unless ``defer_batch_selection`` is set,
+      also dedupes within the batch and applies the nit cap.
     """
     prof = (profile or "chill").strip().lower()
     limits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])
     min_conf: float = limits["min_confidence"]
-    max_nits: int = limits["max_nits"]
     drop_style_nits: bool = bool(limits.get("drop_style_nits"))
 
     counters = stats if stats is not None else {}
@@ -1402,7 +1403,7 @@ def verify_and_filter_findings(
             require_evidence
             and coerced.source == "llm"
             and coerced.evidence
-            and not factcheck.evidence_supported(df, coerced.evidence)
+            and not factcheck.evidence_supported(df, coerced.evidence, redact=redaction.redact_text)
         ):
             counters["dropped_ungrounded"] += 1
             continue
@@ -1439,9 +1440,32 @@ def verify_and_filter_findings(
 
         candidates.append(finding_dict)
 
-    # Highest severity, richer context-aware LLM/memory findings before standalone tool hits on the same line
-    candidates.sort(
+    if defer_batch_selection:
+        counters["kept"] = len(candidates)
+        return candidates
+    return select_finding_batch(candidates, profile=profile, stats=counters)
+
+
+def select_finding_batch(
+    candidates: list[dict[str, Any]],
+    *,
+    profile: str,
+    stats: dict[str, int],
+    fact_checked: bool = False,
+) -> list[dict[str, Any]]:
+    """Apply batch dedupe and the nit cap to validated candidates."""
+    prof = (profile or "chill").strip().lower()
+    max_nits = PROFILE_THRESHOLDS.get(prof, PROFILE_THRESHOLDS["chill"])["max_nits"]
+
+    def unconfirmed(finding: dict[str, Any]) -> bool:
+        return fact_checked and finding.get("source") == "llm" and "fact_check" not in finding
+
+    # Unconfirmed LLM findings kept during an outage cannot take a tool's slot.
+    # Otherwise prefer higher severity and richer context on the same line.
+    candidates = sorted(
+        candidates,
         key=lambda f: (
+            unconfirmed(f),
             _SEVERITY_ORDER.get(f["severity"], 9),
             1 if f.get("source") == "tool" else 0,
             -float(f["confidence"]),
@@ -1453,28 +1477,33 @@ def verify_and_filter_findings(
     verified: list[dict[str, Any]] = []
     seen_batch_fps: set[str] = set()
     seen_slots: set[tuple[str, int, str]] = set()
+    tool_slots: set[tuple[str, int, str]] = set()
     nit_count = 0
 
     for item in candidates:
         fp = item["fingerprint"]
         if fp in seen_batch_fps:
-            counters["dropped_duplicate"] += 1
+            stats["dropped_duplicate"] += 1
             continue
         # Avoid double-commenting when both LLM and static scanner flag the same (file, line, category)
         slot = (item["file"], int(item["end_line"]), item["category"])
-        if item.get("source") == "tool" and slot in seen_slots:
-            counters["dropped_duplicate"] += 1
+        if (item.get("source") == "tool" and slot in seen_slots) or (
+            unconfirmed(item) and slot in tool_slots
+        ):
+            stats["dropped_duplicate"] += 1
             continue
         if item["severity"] == "nit":
             if nit_count >= max_nits:
-                counters["dropped_nit_cap"] += 1
+                stats["dropped_nit_cap"] += 1
                 continue
             nit_count += 1
         seen_batch_fps.add(fp)
         seen_slots.add(slot)
+        if item.get("source") == "tool":
+            tool_slots.add(slot)
         verified.append(item)
 
-    counters["kept"] = len(verified)
+    stats["kept"] = len(verified)
     return verified
 
 

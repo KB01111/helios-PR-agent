@@ -48,6 +48,32 @@ def test_evidence_must_appear_in_the_diff():
     assert not factcheck.evidence_supported(df, "")
 
 
+def test_exact_short_lines_can_support_a_quote():
+    diff = DIFF.replace("    let budget = MAX_PIXELS as f32;", " -123").replace(
+        "+    ((w * scale) as u32, (h * scale) as u32)", "+b = 2",
+    )
+    df = parse_unified_diff(diff).get_file("src/live.rs")
+    assert factcheck.evidence_supported(df, "-123\nb = 2\n}")
+    assert not factcheck.evidence_supported(df, "-123\n}")
+    assert not factcheck.evidence_supported(df, "b = 2\nlet scale = (budget / (w * h)).sqrt().min(1.);\nmin(")
+
+
+def test_pass_c_grounds_llm_evidence_in_redacted_diff():
+    parsed = parse_unified_diff(DIFF.replace(
+        "+    let scale = (budget / (w * h)).sqrt().min(1.);",
+        '+    password = "example_value"',
+    ))
+    kept = verify_and_filter_findings(
+        [
+            _finding(title="Redacted evidence", evidence='[R95] +    password = "[REDACTED]"'),
+            _finding(title="Raw evidence", evidence='password = "example_value"'),
+            _finding(title="Scanner evidence", source="tool", category="security", evidence='password = "example_value"'),
+        ],
+        parsed, require_evidence=True,
+    )
+    assert [f["title"] for f in kept] == ["Redacted evidence", "Scanner evidence"]
+
+
 def test_pass_c_drops_findings_quoting_code_not_in_diff():
     parsed = parse_unified_diff(DIFF)
     stats: dict[str, int] = {}
@@ -127,11 +153,25 @@ def test_qlty_usage_status_is_not_pending_ci():
 
 
 def test_informational_checks_are_configurable(monkeypatch):
-    monkeypatch.setenv("MERGE_INFORMATIONAL_CHECKS", "Vendor quota, other")
+    monkeypatch.setenv("MERGE_INFORMATIONAL_CHECKS", " , Vendor  QUOTA, other, ")
     _, pending = signals._classify_checks(
-        [{"name": "vendor quota", "status": "in_progress"}], [],
+        [{"name": " vendor\tquota ", "status": "in_progress"}], [],
     )
     assert pending == []
+    assert not signals.is_informational_check("  ")
+
+
+def test_informational_checks_do_not_count_as_passed(monkeypatch):
+    monkeypatch.setenv("MERGE_INFORMATIONAL_CHECKS", "Vendor quota")
+    runs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in ("qlty usage", "vendor  quota", "ci/build")
+    ]
+    statuses = [
+        {"context": context, "state": "success"}
+        for context in ("qlty usage", "Vendor\tQuota", "ci/test", "CI/test")
+    ]
+    assert signals._count_passed_checks(runs, statuses) == 2
 
 
 def test_collector_resolves_qlty_usage_status():

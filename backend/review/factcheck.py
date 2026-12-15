@@ -37,8 +37,8 @@ log = logging.getLogger("pr-agent.review.factcheck")
 
 GITHUB_API = "https://api.github.com"
 
-# Prefixes the model may copy from the numbered diff: "[R12] +", "[L3] -", "+", "-".
-_DIFF_PREFIX_RE = re.compile(r"^\s*(?:\[[RL]\d+\]\s?)?[+\- ]?")
+# Prefixes on lines in the numbered diff, such as "[R12] +" or "[L3] -".
+_DIFF_PREFIX_RE = re.compile(r"^\s*\[[RL]\d+\]\s?[+\- ]?")
 _MAX_FILE_CHARS = 40_000
 _CONTEXT_RADIUS = 60  # lines either side of a finding when a file is too large
 _BATCH = 10
@@ -52,15 +52,6 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
-def _evidence_lines(evidence: str) -> list[str]:
-    out: list[str] = []
-    for raw in (evidence or "").splitlines():
-        line = _norm(_DIFF_PREFIX_RE.sub("", raw, count=1))
-        if line and line not in ("...", "…"):
-            out.append(line)
-    return out
-
-
 def _diff_lines(df: DiffFile) -> list[str]:
     lines: list[str] = []
     for hunk in df.hunks:
@@ -71,25 +62,44 @@ def _diff_lines(df: DiffFile) -> list[str]:
     return lines
 
 
-def evidence_supported(df: DiffFile, evidence: str | None) -> bool:
-    """True when every quoted evidence line appears in this file's diff.
+def evidence_supported(
+    df: DiffFile,
+    evidence: str | None,
+    *,
+    redact: Callable[[str], str] | None = None,
+) -> bool:
+    """Require quoted lines to match the diff and contain enough code overall.
 
-    A quoted line may be a fragment of a diff line (models often trim long
-    lines), but it must be a real substring of one; very short fragments are
-    rejected because they would match almost anything.
+    Short lines must match exactly. Longer lines may match real substrings.
     """
-    wanted = _evidence_lines(evidence or "")
-    if not wanted:
-        return False
-    haystack = _diff_lines(df)
-    if not haystack:
-        return False
-    for line in wanted:
-        if len(line) < 6:
+    if redact is None:
+        haystack = _diff_lines(df)
+    else:
+        # Redact the numbered diff as a whole, just as in the prompt, so
+        # credentials spanning several lines are also replaced.
+        haystack = [
+            _norm(line[prefix.end():])
+            for line in redact(df.render_numbered()).splitlines()
+            if (prefix := _DIFF_PREFIX_RE.match(line))
+        ]
+
+    matched: set[str] = set()
+    for raw in (evidence or "").splitlines():
+        prefix = _DIFF_PREFIX_RE.match(raw)
+        line = _norm(raw[prefix.end():] if prefix else raw)
+        # A bare + or - can be real code or a copied diff marker. Try the
+        # actual code first, and only strip the marker as a fallback.
+        fragment = line[1:].lstrip() if not prefix and line.startswith(("+", "-")) else line
+        if not line or fragment in ("...", "…"):
+            continue
+        for part in (line, fragment) if fragment and fragment != line else (line,):
+            if part in haystack or (len(part) >= 6 and any(part in candidate for candidate in haystack)):
+                matched.add(part)
+                break
+        else:
             return False
-        if not any(line in candidate for candidate in haystack):
-            return False
-    return True
+
+    return sum(len(line.replace(" ", "")) for line in matched if any(c.isalnum() for c in line)) >= 6
 
 
 # ---------------------------------------------------------------------------
