@@ -2062,6 +2062,349 @@ def test_review_fixes_runner_cache_corruption_and_retry_timeout():
     assert "retry timed out" in first_res.failure_reason.lower()
 
 
+# ---------------------------------------------------------------------------
+# 23. Automatic visual trigger (webhook hook, UI pre-filter, per-head dedupe)
+# ---------------------------------------------------------------------------
+
+
+def test_ui_path_pre_filter_matches_only_ui_affecting_paths():
+    # Planner-based pre-filter (design.visual.planner._is_ui_impacting_file ->
+    # design.config.is_ui_file with cfg ui_globs): root-relative layouts are
+    # not required — suffix/glob matching covers nested app trees.
+    ui_paths = [
+        "web/src/App.tsx",
+        "web/package.json",
+        "src/components/button.tsx",
+        "app/page.tsx",
+        "pages/index.tsx",
+        "components/Button.tsx",
+        "frontend/src/App.tsx",
+        "apps/web/src/App.tsx",
+        "packages/ui/src/x.tsx",
+        "public/index.html",
+        "styles/globals.css",
+        "index.html",
+        "vite.config.ts",
+        "playwright.config.ts",
+        "tailwind.config.ts",
+        "package-lock.json",
+        "components.json",
+    ]
+    non_ui_paths = [
+        "backend/main.py",
+        "backend/design/config.py",
+        "docs/visual-intelligence.md",
+        "docs/guide.md",
+        "cloudflare-worker/worker.js",
+        "README.md",
+        ".github/workflows/ci.yml",
+        "deploy/docker-compose.yml",
+        "e2e/helios-dogfood.spec.ts",
+    ]
+    assert not hasattr(main, "_UI_PATH_RE")
+    for p in ui_paths:
+        assert main._is_ui_change([p]), p
+    for p in non_ui_paths:
+        assert not main._is_ui_change([p]), p
+    # previous_filename is honoured exactly like the planner (renames from UI).
+    renamed_from_ui = [{"filename": "docs/moved.md", "previous_filename": "app/page.tsx"}]
+    assert main._is_ui_change(renamed_from_ui)
+
+
+def test_bg_trigger_visual_verify_dedupes_per_head_and_skips_non_ui(monkeypatch):
+    runs: list[tuple[str, int, str]] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append((repo, pr_num, kwargs.get("trigger", "")))
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    async def _fake_non_ui_paths(repo, pr_num, *, token):
+        return ["backend/main.py", "docs/visual-intelligence.md"]
+
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_non_ui_paths)
+
+    # Non-UI PR: pre-filter stops before any verification run.
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "a" * 40))
+    assert runs == []
+
+    # UI-touching PR runs exactly once per head SHA (redeliveries deduped).
+    async def _fake_ui_paths(repo, pr_num, *, token):
+        return ["web/src/App.tsx", "backend/main.py"]
+
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_ui_paths)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "b" * 40))
+    assert runs == [("acme/web-app", 7, "auto")]
+
+    # A new head SHA verifies again.
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 7, "c" * 40))
+    assert runs == [("acme/web-app", 7, "auto"), ("acme/web-app", 7, "auto")]
+
+
+def test_bg_trigger_visual_verify_respects_disabled_policy_and_missing_auth(monkeypatch):
+    runs: list[int] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append(pr_num)
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    def _fake_cfg_disabled(repo, *, base_ref=None):
+        return ({"enabled": False, "mode": "off"}, None)
+
+    async def _fake_paths(repo, pr_num, *, token):
+        return ["web/src/App.tsx"]
+
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_paths)
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+
+    # Policy off/disabled: nothing runs.
+    monkeypatch.setattr(main, "_load_repo_visual_config_with_error", _fake_cfg_disabled)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "d" * 40))
+    assert runs == []
+
+    # No GitHub auth: nothing runs (no fetch, no publish is possible).
+    monkeypatch.setattr(
+        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
+    )
+
+    async def _no_token(repo, *, tenant_id=None):
+        return ("", "none")
+
+    monkeypatch.setattr(main.github_app, "token_for_repo", _no_token)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "e" * 40))
+    assert runs == []
+
+    # S1: the skipped (token-missing) attempt must not burn the dedupe window —
+    # the same SHA proceeds once a token is available.
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "e" * 40))
+    assert runs == [8]
+
+    # Likewise a policy-disabled skip does not consume the same-SHA claim.
+    runs.clear()
+    monkeypatch.setattr(main, "_load_repo_visual_config_with_error", _fake_cfg_disabled)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "d" * 40))
+    assert runs == []
+    monkeypatch.setattr(
+        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
+    )
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 8, "d" * 40))
+    assert runs == [8]
+
+
+def test_webhook_schedules_visual_trigger_for_code_changing_pr_actions(api_client, monkeypatch):
+    # Unsigned deliveries are accepted only when no API token is configured.
+    monkeypatch.delenv("BACKEND_API_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_APP_WEBHOOK_SECRET", raising=False)
+    scheduled: list[tuple[Any, ...]] = []
+
+    def _fake_schedule(repo, pr_number, head_sha, tenant_id=None, *, base_ref=None, head_repo=None):
+        scheduled.append((repo, pr_number, head_sha, tenant_id, base_ref, head_repo))
+
+    monkeypatch.setattr(main, "_schedule_bg_visual_verify", _fake_schedule)
+    payload = {
+        "action": "opened",
+        "pull_request": {
+            "number": 9,
+            "title": "t",
+            "head": {"sha": HEAD_SHA, "ref": "feat", "repo": {"full_name": "acme/web-app"}},
+            "base": {"ref": "main"},
+        },
+        "repository": {"full_name": "acme/web-app"},
+        "sender": {"type": "User"},
+    }
+    for action in ("opened", "reopened", "synchronize", "ready_for_review"):
+        scheduled.clear()
+        resp = api_client.post("/webhooks/github", json=dict(payload, action=action))
+        assert resp.status_code == 202, (action, resp.text)
+        assert scheduled == [("acme/web-app", 9, HEAD_SHA, None, "main", "acme/web-app")], action
+
+    # Closed PRs and non-code-changing actions never schedule a visual run.
+    for action, extra in (("closed", {}), ("labeled", {"label": {"name": "bug"}})):
+        scheduled.clear()
+        resp = api_client.post("/webhooks/github", json=dict(payload, action=action, **extra))
+        assert resp.status_code == 202, (action, resp.text)
+        assert scheduled == [], action
+
+    # Bot-authored PRs are intentionally excluded from the AUTO trigger
+    # (S5 document-branch pin; manual endpoint remains available).
+    scheduled.clear()
+    resp = api_client.post(
+        "/webhooks/github", json=dict(payload, sender={"type": "Bot", "login": "pr-agent[bot]"})
+    )
+    assert resp.status_code == 202, resp.text
+    assert scheduled == []
+
+    # B3: installation-bound webhook with no resolved tenant must skip.
+    scheduled.clear()
+    monkeypatch.setattr(
+        main.tenancy, "resolve_tenant_for_repo",
+        lambda repo, repo_id=None, installation_id=None: None,
+    )
+    monkeypatch.setattr(main.tenancy, "resolve_tenant_for_installation", lambda inst_id: None)
+    resp = api_client.post("/webhooks/github", json=dict(payload, installation={"id": 4242}))
+    assert resp.status_code == 202, resp.text
+    assert scheduled == []
+
+    # N1: an invalid head SHA never schedules.
+    rest = dict(
+        payload,
+        pull_request=dict(payload["pull_request"], head={"sha": "not-a-sha", "ref": "feat"}),
+    )
+    resp = api_client.post("/webhooks/github", json=rest)
+    assert resp.status_code == 202, resp.text
+    assert scheduled == []
+
+
+def test_bg_trigger_visual_verify_skips_fork_none_paths_and_run_failures(monkeypatch):
+    runs: list[int] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append(pr_num)
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    async def _fake_ui_paths(repo, pr_num, *, token):
+        return [{"filename": "app/page.tsx", "previous_filename": ""}]
+
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_ui_paths)
+    monkeypatch.setattr(
+        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
+    )
+
+    # S6: fork head_repo skips the auto trigger.
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    asyncio.run(
+        main._bg_trigger_visual_verify("acme/web-app", 10, "7" * 40, head_repo="someone/web-app")
+    )
+    assert runs == []
+
+    # S3: paths=None (unreachable/truncated) fails open and still runs.
+    async def _none_paths(repo, pr_num, *, token):
+        return None
+
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _none_paths)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 10, "8" * 40))
+    assert runs == [10]
+
+    # S1: _run raising releases the dedupe claim; a retry of the same SHA runs.
+    runs.clear()
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_ui_paths)
+
+    async def _flaky_run(repo, pr_num, **kwargs):
+        runs.append(pr_num)
+        if len(runs) == 1:
+            raise RuntimeError("transient")
+
+    monkeypatch.setattr(main, "_run_visual_verification", _flaky_run)
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 10, "9" * 40))
+    asyncio.run(main._bg_trigger_visual_verify("acme/web-app", 10, "9" * 40))
+    assert runs == [10, 10]
+
+
+def test_fetch_pr_changed_paths_truncated_and_error_fail_open(monkeypatch):
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, resp):
+            self._resp = resp
+            self.pages: list[int] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            self.pages.append(int((params or {}).get("page", 0)))
+            return self._resp
+
+    # 3 full pages of 100 -> truncated -> None (fail-open), not a partial list.
+    full = _Resp(200, [{"filename": f"backend/f{i}.py"} for i in range(100)])
+    fake_client = _Client(full)
+    monkeypatch.setattr(main.gh_http, "client", lambda timeout=None: fake_client)
+    assert asyncio.run(main._fetch_pr_changed_paths("acme/web-app", 7, token="t")) is None
+    assert fake_client.pages == [1, 2, 3]
+
+    # Non-200 -> None (fail-open sentinel).
+    monkeypatch.setattr(main.gh_http, "client", lambda timeout=None: _Client(_Resp(500, {})))
+    assert asyncio.run(main._fetch_pr_changed_paths("acme/web-app", 7, token="t")) is None
+
+    # Malformed (non-list) 200 body -> None, never a partial/empty list.
+    monkeypatch.setattr(main.gh_http, "client", lambda timeout=None: _Client(_Resp(200, {"message": "nope"})))
+    assert asyncio.run(main._fetch_pr_changed_paths("acme/web-app", 7, token="t")) is None
+
+    # Short first page -> planner-shaped entries incl. previous_filename.
+    short = _Resp(200, [{"filename": "app/page.tsx", "previous_filename": "pages/index.tsx"}])
+    monkeypatch.setattr(main.gh_http, "client", lambda timeout=None: _Client(short))
+    out = asyncio.run(main._fetch_pr_changed_paths("acme/web-app", 7, token="t"))
+    assert out == [{"filename": "app/page.tsx", "previous_filename": "pages/index.tsx"}]
+
+
+def test_schedule_bg_visual_verify_creates_tracked_task(monkeypatch):
+    runs: list[int] = []
+
+    async def _fake_run(repo, pr_num, **kwargs):
+        runs.append(pr_num)
+
+    async def _fake_token(repo, *, tenant_id=None):
+        return ("ghs_test", "app")
+
+    async def _fake_paths(repo, pr_num, *, token):
+        return ["web/src/App.tsx"]
+
+    monkeypatch.setattr(main, "_run_visual_verification", _fake_run)
+    monkeypatch.setattr(main.github_app, "token_for_repo", _fake_token)
+    monkeypatch.setattr(main, "_fetch_pr_changed_paths", _fake_paths)
+    monkeypatch.setattr(
+        main, "_load_repo_visual_config_with_error", lambda repo, *, base_ref=None: ({}, None)
+    )
+
+    async def _scenario():
+        task = main._schedule_bg_visual_verify("acme/web-app", 11, "a" * 40, base_ref="main")
+        assert task is not None
+        assert task in main._bg_visual_tasks
+        await task
+        assert task not in main._bg_visual_tasks
+
+    asyncio.run(_scenario())
+    assert runs == [11]
+
+
+def test_manual_visual_verify_still_404s_when_unavailable(api_client, monkeypatch):
+    admin_hdrs = _auth_headers("org_alpha", "admin", "user_alpha")
+    created = api_client.post(
+        "/agents",
+        headers=admin_hdrs,
+        json={"name": "Alpha Visual Agent Manual", "target_repos": ["acme/web-app"]},
+    )
+    assert created.status_code == 200, created.text
+
+    async def _unavailable(repo, pr_num, **kwargs):
+        raise main._VisualTriggerUnavailable("Could not resolve PR head SHA for visual verification.")
+
+    monkeypatch.setattr(main, "_run_visual_verification", _unavailable)
+    resp = api_client.post("/repos/acme/web-app/pulls/9/visual/verify", headers=admin_hdrs, json={})
+    assert resp.status_code == 404, resp.text
+
+
 def test_remaining_pr60_review_fixes(tmp_path, monkeypatch):
     # 1. Distinct routes with identical slugs get distinct scenario IDs
     p_slug = plan_visual_verification(

@@ -44,8 +44,37 @@ services:
       # so process env is only the initial/default value.
       HELIOS_CODESANDBOX_EXEC: ${HELIOS_CODESANDBOX_EXEC:-0}
       SANDBOX_DEFAULT_PROVIDER: ${SANDBOX_DEFAULT_PROVIDER:-auto}
+      # Workflow gate / bot identity (see backend/.env.example).
+      HELIOS_BOT_LOGINS: ${HELIOS_BOT_LOGINS:-}
+      HELIOS_GATE_MODE: ${HELIOS_GATE_MODE:-}
+      HELIOS_WORKFLOW_ENABLED: ${HELIOS_WORKFLOW_ENABLED:-}
+      # Visual verification (before/after UI screenshots): Vercel Sandbox capture
+      # and R2/S3 artifact storage. Empty Vercel/R2 vars fall back to the local
+      # provider/FS artifact store — auto visual runs still execute and may
+      # publish INCOMPLETE (not a silent no-op).
+      VERCEL_TOKEN: ${VERCEL_TOKEN:-}
+      VERCEL_API_TOKEN: ${VERCEL_API_TOKEN:-}
+      VERCEL_OIDC_TOKEN: ${VERCEL_OIDC_TOKEN:-}
+      VERCEL_TEAM_ID: ${VERCEL_TEAM_ID:-}
+      VERCEL_PROJECT_ID: ${VERCEL_PROJECT_ID:-}
+      PR_DESIGN_CHROMIUM: ${PR_DESIGN_CHROMIUM:-}
+      HELIOS_R2_ENDPOINT: ${HELIOS_R2_ENDPOINT:-}
+      HELIOS_R2_BUCKET: ${HELIOS_R2_BUCKET:-}
+      HELIOS_R2_ACCESS_KEY_ID: ${HELIOS_R2_ACCESS_KEY_ID:-}
+      HELIOS_R2_SECRET_ACCESS_KEY: ${HELIOS_R2_SECRET_ACCESS_KEY:-}
+      HELIOS_R2_REGION: ${HELIOS_R2_REGION:-auto}
+      # Documented S3/AWS aliases (read by _visual_artifact_store).
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      # Local-FS artifact fallback; pinned to the visual-artifacts volume mount below.
+      HELIOS_VISUAL_ARTIFACT_DIR: /data/visual-artifacts
+      HELIOS_VISUAL_SIGNING_SECRET: ${HELIOS_VISUAL_SIGNING_SECRET:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - visual-artifacts:/data/visual-artifacts
     depends_on:
       redis:
         condition: service_healthy
@@ -64,3 +93,4 @@ services:
 volumes:
   redis-data:
   durable-data:
+  visual-artifacts:
