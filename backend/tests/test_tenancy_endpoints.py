@@ -133,6 +133,28 @@ def test_agent_isolation_between_tenants(client):
     assert agent_id in {agent["id"] for agent in legacy_list.json()}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_manual_review_preserves_stored_stages(monkeypatch, fails):
+    saved_pipeline = {"stages": [{"id": "walkthrough", "status": "done"}]}
+    final_pipeline = {"stages": [*saved_pipeline["stages"], {"id": "readiness", "status": "degraded"}]}
+
+    async def fake_run(self, cfg, pr_context):
+        key = f"run:{pr_context['run_id']}"
+        record = await store.arget_json(key)
+        await store.arset_json(key, {**record, "pipeline": saved_pipeline, "logs": ["stage saved"]})
+        if fails:
+            raise RuntimeError("provider error")
+        return {"status": "completed", "pipeline": final_pipeline}
+
+    monkeypatch.setattr(main.ReviewOnlyProvider, "run", fake_run)
+    await main._run_manual_review_for_pr("acme/x", 7, agent_cfg={"id": "manual"}, run_id="rev-manual")
+    record = await store.arget_json("run:rev-manual")
+    assert record["status"] == ("failed" if fails else "completed")
+    assert record["pipeline"] == (saved_pipeline if fails else final_pipeline)
+    assert record["logs"][0] == "stage saved"
+
+
 def test_pr_detail_walkthrough_and_tenant_repo_gate(client):
     store.rset_json(
         "run:rev-seed1",
@@ -151,6 +173,10 @@ def test_pr_detail_walkthrough_and_tenant_repo_gate(client):
             },
         },
     )
+    store.rset_json("run:design-seed", {
+        "run_id": "design-seed", "agent_kind": "design", "tenant_id": "org_a",
+        "repo": "acme/x", "pr_number": 7, "status": "completed", "created_at": "2026-01-02T00:00:00+00:00",
+    })
     a = _tenant("org_a", "admin", "user_a")
     # Deny-by-default: a tenant with no agents has enabled nothing yet.
     assert client.get("/repos/acme/x/pulls/7/detail", headers=a).status_code == 403
@@ -160,6 +186,8 @@ def test_pr_detail_walkthrough_and_tenant_repo_gate(client):
     assert detail.status_code == 200, detail.text
     body = detail.json()
     assert body["walkthrough"]["summary"] == "Adds the thing."
+    assert body["latest_code_review_run"]["run_id"] == "rev-seed1"
+    assert body["latest_design_run"]["run_id"] == "design-seed"
     assert body["readiness"]["findings"] == []
 
     # Tenant B enabled a different repo only: acme/x is not theirs.

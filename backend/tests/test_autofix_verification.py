@@ -121,6 +121,30 @@ def test_verify_unparseable_answer_keeps_objections_and_is_not_verified():
     assert verdict.objections  # nosec B101
 
 
+@pytest.mark.parametrize("objections", [1, False, {"unexpected": "shape"}, ["valid", 1], None])
+def test_malformed_objections_cannot_verify_a_fix(objections):
+    reply = json.dumps({"verdict": "fixed", "confidence": 0.99, "objections": objections})
+
+    async def run():
+        async with _client(reply) as http:
+            return await fix_verify.verify_fix(
+                repo=REPO, pr_number=PR, file_path="app.py",
+                findings=[FINDING], original=ORIGINAL, proposed=FIXED, client=http,
+            )
+
+    verdict = __import__("asyncio").run(run())
+    assert verdict.verdict == "partial"  # nosec B101
+    assert verdict.reason == "unparseable verdict"  # nosec B101
+    assert "invalid objections" in verdict.objections[0]  # nosec B101
+
+
+def test_diff_preserves_changes_to_line_terminators():
+    diff, _ = fix_verify._diff("hello", "hello\n")
+    assert "-hello\n\\ No newline at end of file\n+hello" in diff  # nosec B101
+    diff, _ = fix_verify._diff("hello\r\nworld\n", "hello\nworld\n")
+    assert "-hello\r\n+hello\n world" in diff  # nosec B101
+
+
 def test_verify_normalizes_aliases_and_clamps_confidence():
     reply = json.dumps({"verdict": "PASS", "confidence": 4.2, "objections": "  spacing\tissue  "})
 

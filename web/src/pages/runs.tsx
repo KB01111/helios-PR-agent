@@ -36,7 +36,7 @@ import {
   useAction,
 } from "@/components/ui";
 import { useApi, useQuery, type Run } from "@/lib/api";
-import { summarizePipeline, useLiveRun } from "@/lib/review-tracker";
+import { summarizePipeline, useLiveRun, useReviewSettled } from "@/lib/review-tracker";
 
 const STATUS_TONE: Record<string, "success" | "warning" | "danger" | "info" | "neutral"> = {
   succeeded: "success",
@@ -156,9 +156,9 @@ export default function RunsPage() {
   const [detail, setDetail] = useState<Run | null>(null);
   const [detailTab, setDetailTab] = useState<"logs" | "json">("logs");
   // Keep the open run's stage checklist current while it is still working.
-  const liveRun = useLiveRun(api, detail?.run_id ?? null, detail);
-
+  useReviewSettled(q.reload);
   const runs = q.data?.runs ?? [];
+  const liveRun = useLiveRun(api, detail?.run_id, runs.find((item) => item.run_id === detail?.run_id) ?? detail);
   const agentNames = q.data?.agentNames ?? new Map<string, string>();
   const approver = user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? "dashboard";
 

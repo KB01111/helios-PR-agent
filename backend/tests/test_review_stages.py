@@ -80,7 +80,10 @@ index 1111111..2222222 100644
 """
 
 
-def _github(diff: str = DIFF, reviews: list | None = None, comments: list | None = None, repo_config: str | None = None):
+def _github(
+    diff: str = DIFF, reviews: list | None = None, comments: list | None = None,
+    repo_config: str | None = None, description: str = "",
+):
     reviews = reviews if reviews is not None else []
     comments = comments if comments is not None else []
 
@@ -106,7 +109,7 @@ def _github(diff: str = DIFF, reviews: list | None = None, comments: list | None
                 "head": {"sha": "head1234", "ref": "feat"},
                 "base": {"ref": "main", "sha": "base000"},
                 "title": "Harden token check",
-                "body": "",
+                "body": description,
                 "state": "open",
                 "draft": False,
                 "user": {"login": "dev"},
@@ -159,11 +162,12 @@ def _small_diff_budget(monkeypatch):
     yield
 
 
-def _run(agent: dict | None = None, pr: dict | None = None, llm=None, gh=None):
+def _run(agent: dict | None = None, pr: dict | None = None, llm=None, gh=None, *, force_full=False):
     return asyncio.run(run_structured_review(
         agent or {"id": "reviewer"},
         pr or {"repo": "o/r", "pr_number": 9, "sha": "head1234", "base_ref": "main", "github_token": "tok"},
         github_client=gh or _github(),
+        force_full=force_full,
         llm_call=llm or (lambda messages, json_mode: _async(_walkthrough_reply())),
     ))
 
@@ -253,6 +257,33 @@ def test_recorder_persists_through_a_failing_writer_without_raising():
     assert rec.status_of("diff") == st.DONE
 
 
+def test_recorder_close_drains_an_in_flight_store_write():
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        writes = []
+
+        async def write(payload):
+            status = payload["stages"][0]["status"]
+            if status == st.RUNNING:
+                started.set()
+                await release.wait()
+            writes.append(status)
+
+        recorder = st.StageRecorder(run_id="rev-in-flight", write=write)
+        recorder.begin("diff")
+        await started.wait()
+        recorder.end("diff", st.DONE)
+        closing = asyncio.create_task(recorder.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        release.set()
+        await closing
+        assert writes == [st.RUNNING, st.DONE]
+
+    asyncio.run(run())
+
+
 def test_recorder_without_a_run_id_is_a_no_op():
     rec = st.recorder_for({"repo": "o/r", "pr_number": 9})
     rec.plan(["diff"])
@@ -339,6 +370,23 @@ def test_walkthrough_failure_is_reported_as_a_fallback():
     assert "deterministic summary" in (walkthrough["detail"] or "")
 
 
+def test_walkthrough_schema_fallback_remains_degraded_on_checkpoint_reuse():
+    calls = []
+
+    async def llm(messages, json_mode):
+        if "PR walkthrough" in messages[0]["content"]:
+            calls.append("walkthrough")
+            return "Plain markdown walkthrough."
+        return _walkthrough_reply()
+
+    pr = {"repo": "o/r", "pr_number": 9, "sha": "head1234", "base_ref": "main",
+          "github_token": "tok", "run_id": "rev-fallback"}
+    for _ in range(2):
+        result = _run(pr=pr, llm=llm, force_full=True)
+        assert _statuses(result)["walkthrough"] == st.DEGRADED
+    assert calls == ["walkthrough", "walkthrough"]
+
+
 def test_findings_failure_fails_the_review_and_its_stage():
     async def llm(messages, json_mode):
         raise RuntimeError("provider exploded")
@@ -405,6 +453,15 @@ def test_pre_merge_evaluation_failure_is_not_reported_as_passing(monkeypatch):
     # And the log says so instead of the PR looking clean.
     joined = "\n".join(result.get("logs") or [])
     assert "pre-merge evaluation unavailable" in joined
+
+
+@pytest.mark.parametrize("repo_config", [None, PRE_MERGE_CONFIG])
+def test_unavailable_linked_issues_are_reported_in_stage_and_summary(repo_config):
+    comments = []
+    gh = _github(comments=comments, repo_config=repo_config, description="Fixes #42")
+    result = _run(gh=gh, pr={"repo": "o/r", "pr_number": 9, "github_token": "tok"})
+    assert _statuses(result)["linked_issues"] == st.DEGRADED
+    assert "could not fetch #42" in comments[0]["body"]
 
 
 def test_pre_merge_checks_evaluated_are_recorded_with_counts(monkeypatch):

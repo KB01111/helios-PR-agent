@@ -897,7 +897,8 @@ export interface PrDetail {
   readiness?: PullReadiness | null;
   walkthrough?: Walkthrough | null;
   latest_design_run?: Run | null;
-  /** Most recent run for this PR (carries `specialists` when the engine reported a plan). */
+  latest_code_review_run?: Run | null;
+  /** Most recent run of any kind for this PR. */
   latest_run?: Run | null;
   fixes?: FixRun[];
   activity?: unknown[];

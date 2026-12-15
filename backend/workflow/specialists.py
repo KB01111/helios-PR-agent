@@ -252,6 +252,7 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
     from .impact import classify_path  # local import: impact imports context
 
     flags: set[str] = set()
+    scoring_flags: set[str] = set()
     changed_code_files = 0
     for raw in paths or ():
         path = str(raw or "").strip()
@@ -271,6 +272,7 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
             flags.add("dependencies")
         if kind not in ("test", "docs"):
             changed_code_files += 1
+            scoring_flags.update(path_flags | {"public_api"})
             flags.add("public_api")
     if changed_code_files >= _BROAD_CHANGE_FILES:
         flags.add("broad_change")
@@ -278,7 +280,7 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, set[str]]:
     if changed_code_files == 0:
         return "low", flags
 
-    score = sum(points for family, points in _FAMILY_SCORES if flags & family)
+    score = sum(points for family, points in _FAMILY_SCORES if scoring_flags & family)
     score = max(0, min(100, score))
     band = "low"
     for threshold, name in _BAND_BOUNDS:

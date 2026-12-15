@@ -652,6 +652,7 @@ def fallback_walkthrough(parsed_diff: ParsedDiff, reason: str = "") -> dict[str,
         "effort": _heuristic_effort(parsed_diff),
         "file_table": _default_file_table(parsed_diff),
         "sequence_diagram": None,
+        "fallback_reason": f"deterministic summary — {reason}" if reason else "deterministic summary",
     }
 
 
@@ -721,7 +722,7 @@ async def generate_walkthrough(
         if isinstance(extracted, dict):
             normalized = _normalize_walkthrough(extracted, parsed_diff)
             if normalized is not None:
-                return normalized
+                return {**normalized, "fallback_reason": None}
         if attempt == 0:
             if logs is not None:
                 logs.append("review: Pass A returned non-JSON walkthrough; retrying once with schema repair.")
@@ -746,6 +747,7 @@ async def generate_walkthrough(
     )
     return {
         "summary": fallback_summary,
+        "fallback_reason": "structured walkthrough was unavailable",
         "effort": _heuristic_effort(parsed_diff),
         "file_table": _default_file_table(parsed_diff),
         "sequence_diagram": None,
@@ -1694,8 +1696,9 @@ async def evaluate_pre_merge_checks(
     check_meta = {c["name"].lower(): c for c in norm_checks}
     eval_checks: list[dict[str, Any]] = []
     seen_checks: set[str] = set()
-    for row in extracted.get("checks") or []:
-        if not isinstance(row, dict):
+    check_rows = extracted.get("checks")
+    for row in check_rows if isinstance(check_rows, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("passed"), bool) or not isinstance(row.get("detail"), str):
             continue
         rname = str(row.get("name") or "").strip()
         meta = check_meta.get(rname.lower())
@@ -1724,20 +1727,16 @@ async def evaluate_pre_merge_checks(
     issue_meta = {i["number"]: i for i in norm_issues}
     eval_issues: list[dict[str, Any]] = []
     seen_issues: set[int] = set()
-    for row in extracted.get("linked_issues") or []:
-        if not isinstance(row, dict):
+    issue_rows = extracted.get("linked_issues")
+    for row in issue_rows if isinstance(issue_rows, list) else []:
+        if not isinstance(row, dict) or type(row.get("number")) is not int or not isinstance(row.get("evidence"), str):
             continue
-        try:
-            num = int(row.get("number") or 0)
-        except (TypeError, ValueError):
-            continue
+        num = row["number"]
         meta = issue_meta.get(num)
-        if meta is None or num in seen_issues:
+        addressed = str(row.get("addressed") or "").strip().lower()
+        if meta is None or num in seen_issues or addressed not in ("yes", "partial", "no"):
             continue
         seen_issues.add(num)
-        addressed = str(row.get("addressed") or "partial").strip().lower()
-        if addressed not in ("yes", "partial", "no"):
-            addressed = "partial"
         eval_issues.append({
             "number": num,
             "title": meta["title"],
@@ -1746,9 +1745,16 @@ async def evaluate_pre_merge_checks(
             "evidence": str(row.get("evidence") or "").strip()[:240],
         })
 
+    missing_checks = len(check_meta.keys() - seen_checks)
+    missing_issues = len(issue_meta.keys() - seen_issues)
+    missing = []
+    if missing_checks:
+        missing.append(f"{missing_checks} configured check result(s)")
+    if missing_issues:
+        missing.append(f"{missing_issues} linked issue assessment(s)")
     return {
         "checks": eval_checks,
         "linked_issues": eval_issues,
-        "status": "done",
-        "reason": "",
+        "status": "failed" if missing else "done",
+        "reason": "missing valid results for " + " and ".join(missing) if missing else "",
     }

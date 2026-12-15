@@ -142,6 +142,29 @@ def test_extract_linked_issue_numbers():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("reply", [
+    {},
+    {"checks": [{"name": "Review", "passed": "false", "detail": ""}], "linked_issues": 3},
+    {"checks": [{"name": "Review", "passed": True, "detail": ""}],
+     "linked_issues": [{"number": 42, "addressed": "unknown", "evidence": ""}]},
+])
+async def test_pre_merge_evaluation_requires_valid_results_for_every_item(reply):
+    async def fake_llm(messages, json_mode):
+        return json.dumps(reply)
+
+    out = await pipeline.evaluate_pre_merge_checks(
+        parse_unified_diff(""),
+        {"repo": "octo/api", "pr_number": 7},
+        checks=[{"name": "Review"}],
+        linked_issues=[{"number": 42}],
+        llm_call=fake_llm,
+    )
+    assert out["status"] == "failed"
+    assert "linked issue assessment" in out["reason"]
+    assert out["linked_issues"] == []
+
+
+@pytest.mark.anyio
 async def test_evaluate_pre_merge_checks_and_merge_signals_integration():
     diff_text = """diff --git a/api/routes.py b/api/routes.py
 --- a/api/routes.py
@@ -173,6 +196,7 @@ async def test_evaluate_pre_merge_checks_and_merge_signals_integration():
         linked_issues=[{"number": 42, "title": "Add health endpoint", "body": "Need /health", "html_url": "https://github.com/octo/api/issues/42"}],
         llm_call=fake_llm,
     )
+    assert out["status"] == "done"
     assert len(out["checks"]) == 2
     assert out["checks"][0]["passed"] is False
     assert out["checks"][0]["mode"] == "error"

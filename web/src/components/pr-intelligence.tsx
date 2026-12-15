@@ -224,7 +224,9 @@ export function SpecialistPasses({ specialists }: { specialists: WorkflowSpecial
                 </Badge>
               ))
             ) : (
-              <span className="text-muted-foreground">no focused pass was justified by this diff</span>
+              <span className="text-muted-foreground">
+                {failed.length ? "No focused pass completed" : "no focused pass was justified by this diff"}
+              </span>
             )}
             {failed.map((role) => (
               <Badge key={role} tone="warning">

@@ -45,54 +45,66 @@ export function summarizePipeline(pipeline: PipelineState | null | undefined): {
   return out;
 }
 
+/** Keep a newer pipeline snapshot and never regress a settled run to active. */
+function reconcileRun(current: Run | null, next: Run, preferCurrentOnTie = false): Run {
+  if (current?.run_id !== next.run_id) return next;
+  const currentActive = isRunActive(current.status);
+  const nextActive = isRunActive(next.status);
+  if (currentActive !== nextActive) return nextActive ? current : next;
+  const currentAt = current.pipeline?.updated_at ?? "";
+  const nextAt = next.pipeline?.updated_at ?? "";
+  return nextAt < currentAt || (nextAt === currentAt && preferCurrentOnTie) ? current : next;
+}
+
 /**
- * Follow one run record while it is queued or running, so a stage checklist
- * fills in live. Stops on a terminal status, on unmount, or when the caller
- * switches to another run id; a late response for a previous id is dropped.
+ * Follow one run while it is active. Caller reloads can supply fresher data
+ * for the same run without restarting its polling loop.
  */
 export function useLiveRun(api: Api, runId: string | null | undefined, initial: Run | null = null) {
-  const [run, setRun] = useState<Run | null>(initial);
-  const [live, setLive] = useState(false);
-  const initialRef = useRef(initial);
-  initialRef.current = initial;
+  const [run, setRun] = useState<Run | null>(null);
+  const [liveId, setLiveId] = useState<string | null>(null);
+  const latest = useRef<Run | null>(null);
 
   useEffect(() => {
-    setRun(initialRef.current);
-    if (!runId) {
-      setLive(false);
-      return;
+    if (latest.current?.run_id !== runId) latest.current = null;
+    if (initial && initial.run_id === runId) {
+      latest.current = reconcileRun(latest.current, initial);
+      setRun(latest.current);
     }
+  }, [initial, runId]);
+
+  useEffect(() => {
+    setLiveId(null);
+    if (!runId) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
-      let next: Run;
+      const beforeRequest = latest.current;
+      let next: Run | undefined;
       try {
         next = await api.run(runId);
       } catch {
-        if (!cancelled) setLive(false);
-        return; // keep whatever stage state we already have; the tracker still reports the outcome
+        // Keep the last snapshot visible and retry transient failures.
       }
       if (cancelled) return;
-      if (next.run_id === runId) setRun(next);
-      if (isRunActive(next.status)) {
-        setLive(true);
-        timer = setTimeout(tick, LIVE_RUN_POLL_MS);
-        return;
+      if (next?.run_id === runId) {
+        latest.current = reconcileRun(latest.current, next, latest.current !== beforeRequest);
+        setRun(latest.current);
       }
-      setLive(false);
+      const current = latest.current;
+      const polling = !current || isRunActive(current.status);
+      setLiveId(polling ? runId : null);
+      if (polling) timer = setTimeout(tick, LIVE_RUN_POLL_MS);
     };
     void tick();
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-    // `initial` is deliberately not a dependency: the caller reloads the page's
-    // own data on settle, and re-running this effect on every reload would reset
-    // the poll loop while a review is in flight.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, runId]);
 
-  return { run, live };
+  const visibleRun = run?.run_id === runId ? run : initial?.run_id === runId ? initial : null;
+  return { run: visibleRun, live: liveId === runId && isRunActive(visibleRun?.status) };
 }
 
 function publishActive() {

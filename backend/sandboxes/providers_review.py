@@ -534,7 +534,10 @@ class ReviewOnlyProvider:
                         agent_config=effective_cfg,
                         weights=effective_weights,
                     )
-                    if isinstance(readiness_res, dict) and isinstance(readiness_res.get("report"), dict):
+                    if isinstance(readiness_res, dict) and readiness_res.get("skipped"):
+                        reason = str(readiness_res["skipped"]).replace("_", " ")
+                        mark_stage(pipeline, "readiness", DEGRADED, detail=f"recompute skipped: {reason}")
+                    elif isinstance(readiness_res, dict) and isinstance(readiness_res.get("report"), dict):
                         rep = readiness_res["report"]
                         result["readiness"] = rep
                         result.setdefault("logs", []).append(

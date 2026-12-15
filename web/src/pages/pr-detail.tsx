@@ -180,7 +180,7 @@ export default function PrDetailPage() {
   // Follow the run whose passes the checklist reports: the one started from this
   // page, else the PR's newest run. Declared before the early returns below, so
   // the hook order never depends on whether the detail has loaded yet.
-  const latestRun = q.data?.latest_run ?? null;
+  const latestRun = q.data?.latest_code_review_run ?? null;
   const pipelineRun = useLiveRun(api, startedRunId ?? latestRun?.run_id ?? null, latestRun);
 
   if (!parsed) {
@@ -219,9 +219,7 @@ export default function PrDetailPage() {
   const effort = effortBadge(wt);
   const designRun = detail.latest_design_run ?? null;
   const screenshots = Array.isArray(designRun?.screenshots) ? designRun!.screenshots : [];
-  // Specialist passes are reported per review run, so read them from the run the
-  // detail endpoint already returns rather than inventing a second fetch.
-  const specialists = detail.latest_run?.specialists ?? null;
+  const specialists = pipelineRun.run?.specialists ?? null;
   // Prefer the run this page started; otherwise follow the PR's newest run so a
   // review kicked off by a webhook still reports its passes live.
   const pipeline = pipelineRun.run?.pipeline ?? null;

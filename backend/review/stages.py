@@ -375,7 +375,7 @@ class StageRecorder:
         while True:
             self._dirty = False
             await self._write_snapshot()
-            if not self._dirty:
+            if self._closed or not self._dirty:
                 return
             await asyncio.sleep(self._flush_interval_s)
 
@@ -414,15 +414,8 @@ class StageRecorder:
                 self.end(sid, SKIPPED, detail=detail)
             elif status == RUNNING:
                 self.end(sid, FAILED, detail=detail)
-        task = self._task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # pragma: no cover - cancelled mid-flush
-                pass
+        await self.flush()
         self._task = None
-        await self._write_snapshot()
 
 
 def summarize(stages: Sequence[dict[str, Any]] | None) -> dict[str, int]:
