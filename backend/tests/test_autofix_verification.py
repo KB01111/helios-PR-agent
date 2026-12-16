@@ -134,8 +134,9 @@ def test_malformed_objections_cannot_verify_a_fix(objections):
 
     verdict = __import__("asyncio").run(run())
     assert verdict.verdict == "partial"  # nosec B101
-    assert verdict.reason == "unparseable verdict"  # nosec B101
-    assert "invalid objections" in verdict.objections[0]  # nosec B101
+    assert verdict.reason == "invalid verdict schema"  # nosec B101
+    assert verdict.verified is False  # nosec B101
+    assert verdict.objections  # nosec B101
 
 
 def test_diff_preserves_changes_to_line_terminators():

@@ -1696,32 +1696,37 @@ async def evaluate_pre_merge_checks(
     check_meta = {c["name"].lower(): c for c in norm_checks}
     eval_checks: list[dict[str, Any]] = []
     seen_checks: set[str] = set()
+    reported_checks: set[str] = set()
     check_rows = extracted.get("checks")
     for row in check_rows if isinstance(check_rows, list) else []:
-        if not isinstance(row, dict) or not isinstance(row.get("passed"), bool) or not isinstance(row.get("detail"), str):
+        if not isinstance(row, dict):
+            continue
+        raw_detail = row.get("detail")
+        if raw_detail is not None and not isinstance(raw_detail, str):
             continue
         rname = str(row.get("name") or "").strip()
         meta = check_meta.get(rname.lower())
         if meta is None:
             continue
         key = meta["name"].lower()
-        if key in seen_checks:
+        if key in reported_checks:
             continue
         passed = _coerce_passed(row.get("passed"))
         if passed is None:
             eval_checks.append(_unevaluated_check(meta, "evaluator returned no usable pass/fail verdict"))
-            seen_checks.add(key)
+            reported_checks.add(key)
             continue
+        reported_checks.add(key)
         seen_checks.add(key)
         eval_checks.append({
             "name": meta["name"],
             "mode": meta["mode"],
             "passed": passed,
             "evaluated": True,
-            "detail": str(row.get("detail") or "").strip()[:240],
+            "detail": str(raw_detail or "").strip()[:240],
         })
     for meta in norm_checks:
-        if meta["name"].lower() not in seen_checks:
+        if meta["name"].lower() not in reported_checks:
             eval_checks.append(_unevaluated_check(meta, "evaluator did not report on this check"))
 
     issue_meta = {i["number"]: i for i in norm_issues}
