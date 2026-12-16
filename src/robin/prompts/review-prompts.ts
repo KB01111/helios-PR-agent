@@ -15,6 +15,7 @@ export function getReviewPrompt(extraInstructions = ""): string {
     "- Each diff line is prefixed with its line number in the NEW file (blank for removed lines and headers). Copy that exact number into `line`; never guess or recount. Use null only for findings that are not tied to one line.",
     "- You see only the changed lines, not the whole file. Do not flag something as undefined, unused, or missing just because it is not visible in the diff.",
     ...SHARED_GUIDELINES,
+    ...GROUNDING_RULES,
     "- Do not hallucinate issues. Only flag problems actually visible in the diff.",
   ];
 
@@ -48,11 +49,29 @@ export function getAgentReviewPrompt(extraInstructions = "", maxTurns = 10): str
     "- Each diff line is prefixed with its line number in the NEW file (blank for removed lines and headers). Copy that exact number into `line`; never guess or recount. Use null only for findings that are not tied to one line.",
     "- `file` and `line` must point at a line that appears in the diff so the comment can be placed inline. If the change breaks code in an unchanged file, attach the finding to the changed line that causes it and name the affected file and line in the description.",
     ...SHARED_GUIDELINES,
+    ...GROUNDING_RULES,
     "- Do not hallucinate issues. Only flag problems you can support with the diff or with what you read through the tools.",
   ];
 
   return withExtraInstructions(prompt, extraInstructions);
 }
+
+/**
+ * Rules aimed at the failure modes that get review comments rejected: claims about code that the code
+ * contradicts, "fixes" that are already the code, and requests outside what the PR set out to do.
+ * Every finding is also fact-checked against the real files before it is posted.
+ */
+const GROUNDING_RULES = [
+  "",
+  "Grounding rules (every finding is fact-checked against the full file at the PR head before it is posted):",
+  "- Before you claim something is missing, unclamped, unhandled, undocumented, untested, or happens in the wrong order, read the surrounding code and look for it. The guard, rollback, doc comment, test or correct ordering is often a few lines away.",
+  "- For an ordering claim (\"X runs before Y\"), read the whole function and state the actual order with line numbers. If the code already does it in the order you want, there is no finding.",
+  "- `evidence` must quote the exact lines you relied on, with their line numbers. A finding without a quote of the code that proves it is not a finding.",
+  "- Drop a finding for matching code only if the proposed fix matches the complete range it would replace, including whitespace unless you can prove the difference is harmless. An illustrative snippet or identical code elsewhere does not show that the target already contains the fix.",
+  "- Stay inside the PR's stated scope. Do not ask for new settings, options, features, refactors or follow-up work the PR description does not claim. If it is worth mentioning, make it a `suggestion`, not a defect. Treat anything the description calls a known limitation or non-goal as intentional.",
+  "- Do not report intended behaviour as a bug, and do not state a library or API behaviour you have not confirmed from the code or documentation.",
+  "- If you are not sure, leave it out. A short list of real defects is better than a long list that a maintainer has to refute.",
+];
 
 const SHARED_GUIDELINES = [
   "- Be balanced and universal: judge the change in its project context, not against enterprise-only practices unless the risk is real for this repository.",

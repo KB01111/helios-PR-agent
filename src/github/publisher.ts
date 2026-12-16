@@ -36,6 +36,16 @@ export function extractValidDiffLines(patch: string | undefined): Set<number> {
   return valid;
 }
 
+function formatVerificationStatus(finding: ReviewFinding): string | null {
+  if (finding.verified === true && finding.verification) {
+    return `**Verified against the code:** ${finding.verification}`;
+  }
+  if (finding.verified === false) {
+    return "_Not verified: the verifier did not confirm this finding, so it cannot block merge._";
+  }
+  return null;
+}
+
 function formatFindingBody(finding: ReviewFinding): string {
   const parts: string[] = [];
   const meta: string[] = [SEVERITY_BADGE[finding.severity]];
@@ -48,6 +58,10 @@ function formatFindingBody(finding: ReviewFinding): string {
   parts.push("", finding.description);
   if (finding.evidence) {
     parts.push("", `**Evidence:** ${finding.evidence}`);
+  }
+  const verificationStatus = formatVerificationStatus(finding);
+  if (verificationStatus) {
+    parts.push("", verificationStatus);
   }
   if (finding.recommendation) {
     parts.push("", `**Recommendation:** ${finding.recommendation}`);
@@ -73,6 +87,8 @@ export interface PublishReviewParams {
   specialists: string[];
   prunedCount: number;
   agentStats?: { turns: number; toolCalls: number };
+  /** Plain-text lines shown under the summary table (verifier outage, advisory provider, ...). */
+  notes?: string[];
 }
 
 export async function publishPullRequestReview(
@@ -125,12 +141,18 @@ export async function publishPullRequestReview(
     `| ${params.review.high.length} | ${params.review.medium.length} | ${params.review.low.length} | ${params.review.suggestions.length} | ${params.prunedCount} |`,
   ];
 
+  if (params.notes && params.notes.length > 0) {
+    bodyLines.push("", ...params.notes.map((note) => `> ${note}`));
+  }
+
   if (unanchoredFindings.length > 0) {
     bodyLines.push("", "### General / File-Level Findings", "");
     for (const f of unanchoredFindings) {
       const loc = f.file ? `\`${f.file}${f.line ? `:${f.line}` : ""}\` — ` : "";
       bodyLines.push(`- ${SEVERITY_BADGE[f.severity]} ${loc}${f.description}`);
       if (f.evidence) bodyLines.push(`  - *Evidence:* ${f.evidence}`);
+      const verificationStatus = formatVerificationStatus(f);
+      if (verificationStatus) bodyLines.push(`  - ${verificationStatus}`);
       if (f.recommendation) bodyLines.push(`  - *Recommendation:* ${f.recommendation}`);
     }
   }
