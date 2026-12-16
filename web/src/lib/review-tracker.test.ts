@@ -108,14 +108,30 @@ describe("active review labels", () => {
 });
 
 describe("isRunActive", () => {
-  it("is true only for queued and running", () => {
+  it("is true for queued, approved, and running, and false for terminal statuses", () => {
     expect(isRunActive("queued")).toBe(true);
+    expect(isRunActive("approved")).toBe(true);
+    expect(isRunActive("APPROVED")).toBe(true);
     expect(isRunActive("RUNNING")).toBe(true);
     expect(isRunActive("completed")).toBe(false);
     expect(isRunActive("completed_no_comment")).toBe(false);
     expect(isRunActive("failed")).toBe(false);
     expect(isRunActive(null)).toBe(false);
     expect(isRunActive(undefined)).toBe(false);
+  });
+
+  it("keeps polling through approved -> running -> completed", async () => {
+    vi.useFakeTimers();
+    const statuses = ["approved", "running", "completed"];
+    const api = { run: vi.fn(async () => run({ status: statuses.shift() ?? "completed", findings_count: 0 })) } as unknown as Api;
+    const toast = vi.fn();
+    const settled = vi.fn();
+    trackReviewRun(api, "rev-approved", "o/r#4", toast, settled);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(api.run).toHaveBeenCalledTimes(3);
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(settled).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });
 

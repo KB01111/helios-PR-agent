@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from workflow import specialists
+from workflow import impact, specialists
 from workflow.context import (
     InMemoryLedgerBackend,
     Ledger,
@@ -268,6 +268,15 @@ def test_classify_paths_workflow_and_db_combine_to_critical():
     ])
     assert band == "critical"  # nosec B101
     assert {"workflow", "db"} <= flags  # nosec B101
+
+
+def test_classify_path_test_prefixed_workflow_retains_workflow_classification():
+    kind, flags = impact.classify_path(".github/workflows/test_deploy.yml")
+    assert kind == "workflow"  # nosec B101
+    assert "workflow" in flags and "test" not in flags  # nosec B101
+    band, path_flags = specialists.classify_paths([".github/workflows/test_deploy.yml"])
+    assert band == "high"  # nosec B101
+    assert "workflow" in path_flags and "test" not in path_flags  # nosec B101
 
 
 # -- CodeRabbit follow-ups: findings ------------------------------------------

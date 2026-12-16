@@ -563,11 +563,12 @@ class ReviewOnlyProvider:
                     detail=f"recompute failed ({type(exc).__name__})",
                 )
         else:
-            skipped_because = (
-                "discarded: the PR head moved on"
-                if result.get("stale_head")
-                else "readiness recompute is disabled for this run"
-            )
+            if result.get("stale_head"):
+                skipped_because = "discarded: the PR head moved on"
+            elif pr_context.get("skip_readiness"):
+                skipped_because = "readiness recompute is disabled for this run"
+            else:
+                skipped_because = f"review did not complete ({result.get('status') or 'unknown'})"
             mark_stage(pipeline, "readiness", SKIPPED, detail=skipped_because)
 
         return result

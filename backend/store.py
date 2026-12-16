@@ -529,6 +529,10 @@ async def arset_json(key: str, obj: object, ex: int | None = None, nx: bool = Fa
     return await _to_thread(rset_json, key, obj, ex=ex, nx=nx)
 
 
+async def arset_if_equal(key: str, expected: str, value: str) -> bool:
+    return await _to_thread(rset_if_equal, key, expected, value)
+
+
 def _ping_roundtrip() -> bool:
     """SET/GET/DEL probe used when the backend has no cheap PING."""
     key = f"__store_ping__:{uuid.uuid4().hex}"
