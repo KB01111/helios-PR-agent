@@ -90,6 +90,7 @@ from .specialists import cache_key as specialist_cache_key
 from .specialists import plan_for_diff, run_specialist_pass, specialist_budget
 from .stages import (
     BASE_STAGES,
+    DEGRADED,
     DONE,
     StageRecorder,
     recorder_for,
@@ -2332,32 +2333,72 @@ async def _run_structured_review(
                     _no_linked_issue_results()
                 raise
             # A failed evaluation used to look exactly like "nothing failed": no
-            # checks recorded, no blockers. Say so on the stage and in the PR comment.
+            # checks recorded, no blockers. Derive each stage's outcome from its
+            # own returned results so a partial failure does not clobber a
+            # completed sibling stage, while keeping valid results for scoring.
             eval_status = str(out.get("status") or "done")
             eval_reason = str(out.get("reason") or "").strip()
             checks_evaluated = list(out.get("checks") or [])
             issues_evaluated = list(out.get("linked_issues") or [])
-            if eval_status == "failed":
-                reason = f"could not be evaluated — {eval_reason or 'model error'}; treat as unknown"
-                if pre_merge_checks_cfg:
+            reason = f"could not be evaluated — {eval_reason or 'model error'}; treat as unknown"
+
+            expected_check_names = {
+                str(c.get("name") or "").strip().lower()
+                for c in pre_merge_checks_cfg
+                if isinstance(c, dict) and str(c.get("name") or "").strip()
+            }
+            valid_check_names = {
+                str(c.get("name") or "").strip().lower()
+                for c in checks_evaluated
+                if isinstance(c, dict)
+                and c.get("evaluated", True)
+                and str(c.get("name") or "").strip()
+            }
+            checks_missing = bool(expected_check_names - valid_check_names) or (
+                not expected_check_names and eval_status == "failed"
+            )
+
+            expected_issue_nums: set[int] = set()
+            for iss in linked_issues_raw:
+                if not isinstance(iss, dict):
+                    continue
+                try:
+                    num = int(iss.get("number") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if num > 0:
+                    expected_issue_nums.add(num)
+            valid_issue_nums: set[int] = set()
+            for iss in issues_evaluated:
+                if not isinstance(iss, dict):
+                    continue
+                try:
+                    num = int(iss.get("number") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if num > 0:
+                    valid_issue_nums.add(num)
+            issues_missing = bool(expected_issue_nums - valid_issue_nums) or (
+                not expected_issue_nums and eval_status == "failed"
+            )
+
+            if pre_merge_checks_cfg:
+                if eval_status == "failed" and checks_missing:
                     rec.fail("pre_merge_checks", reason)
                 else:
-                    rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
-                if linked_issues_raw:
-                    rec.fail("linked_issues", reason)
-                else:
-                    _no_linked_issue_results()
-            else:
-                if pre_merge_checks_cfg:
                     failed_n = sum(1 for c in checks_evaluated if not c.get("passed", True))
                     rec.end("pre_merge_checks", DONE, counts={
                         "checks": len(checks_evaluated),
                         "failed": failed_n,
                         "configured": len(pre_merge_checks_cfg),
                     })
+            else:
+                rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
+
+            if linked_issues_raw:
+                if eval_status == "failed" and issues_missing:
+                    rec.fail("linked_issues", reason)
                 else:
-                    rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
-                if linked_issues_raw:
                     rec.end(
                         "linked_issues", DEGRADED if issue_fetch_note else DONE,
                         detail=issue_fetch_note or None,
@@ -2366,8 +2407,8 @@ async def _run_structured_review(
                             "addressed": sum(1 for i in issues_evaluated if i.get("addressed") == "yes"),
                         },
                     )
-                else:
-                    _no_linked_issue_results()
+            else:
+                _no_linked_issue_results()
             return out
 
         spec_diff, spec_notes = specialist_budget(batches) if specialist_roles else ("", [])

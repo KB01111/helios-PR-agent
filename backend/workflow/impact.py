@@ -64,6 +64,13 @@ class ImpactReport:
     sensitive_surfaces: dict[str, list[str]] = field(default_factory=dict)
 
 
+_TEST_SOURCE_EXTS = (
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs",
+    ".cpp", ".cc", ".c", ".h", ".hpp", ".swift", ".scala",
+)
+
+
 def _classify(path: str) -> tuple[str, set[str]]:
     base = posixpath.basename(path)
     p = path.lower()
@@ -74,7 +81,8 @@ def _classify(path: str) -> tuple[str, set[str]]:
         or stem in ("test.cs", "tests.cs")
         or (base.endswith(("Test.cs", "Tests.cs")) and len(base) > 7)
     )
-    if ("/tests/" in p or p.startswith("tests/") or stem.startswith("test_")
+    if ("/tests/" in p or p.startswith("tests/")
+            or (stem.startswith("test_") and stem.endswith(_TEST_SOURCE_EXTS))
             or stem.endswith(("_test.py", "_test.rs", "_test.cpp", "_test.cc"))
             or is_cs_test
             or ".test." in p or ".spec." in p

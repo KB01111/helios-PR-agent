@@ -499,3 +499,100 @@ def test_skipped_review_reports_passes_that_never_ran():
     assert "auto-review rules" in next(
         s for s in result["pipeline"]["stages"] if s["id"] == "walkthrough"
     )["detail"]
+
+
+def test_partial_pre_merge_failure_preserves_completed_sibling_stage_and_degraded_issues(monkeypatch):
+    # Issue #1 fetches cleanly, #2 fails to fetch -> issue_fetch_note is non-empty,
+    # exercising DEGRADED on linked_issues without NameError.
+    def fake_gh():
+        gh = _github(repo_config=PRE_MERGE_CONFIG, description="Fixes #1 and fixes #2")
+        orig_get = gh.get
+
+        async def get(url, *args, **kwargs):
+            if url.endswith("/issues/1"):
+                return _FakeResp(200, {"number": 1, "title": "Fix bug", "body": "details", "html_url": "https://github.com/o/r/issues/1"})
+            if url.endswith("/issues/2"):
+                return _FakeResp(500, {"message": "boom"})
+            return await orig_get(url, *args, **kwargs)
+
+        gh.get = get  # type: ignore[method-assign]
+        return gh
+
+    async def partial_eval(*args, **kwargs):
+        # Pre-merge check evaluated validly, but linked issue #1 was omitted -> eval_status="failed".
+        return {
+            "checks": [{"name": "Changelog updated", "mode": "error", "passed": True, "evaluated": True, "detail": "ok"}],
+            "linked_issues": [],
+            "status": "failed",
+            "reason": "missing valid results for 1 linked issue assessment(s)",
+        }
+
+    monkeypatch.setattr(publisher, "evaluate_pre_merge_checks", partial_eval)
+    result = _run(gh=fake_gh(), pr={"repo": "o/r", "pr_number": 9, "github_token": "tok"})
+    stages = {s["id"]: s for s in result["pipeline"]["stages"]}
+    assert stages["pre_merge_checks"]["status"] == st.DONE
+    assert stages["linked_issues"]["status"] == st.FAILED
+
+    # Now all linked issues are evaluated while issue #2 failed to fetch -> DEGRADED (no NameError).
+    async def ok_eval(*args, **kwargs):
+        return {
+            "checks": [{"name": "Changelog updated", "mode": "error", "passed": True, "evaluated": True, "detail": "ok"}],
+            "linked_issues": [{"number": 1, "title": "Fix bug", "url": None, "addressed": "yes", "evidence": "done"}],
+            "status": "done",
+            "reason": "",
+        }
+
+    monkeypatch.setattr(publisher, "evaluate_pre_merge_checks", ok_eval)
+    result2 = _run(gh=fake_gh(), pr={"repo": "o/r", "pr_number": 9, "github_token": "tok"}, force_full=True)
+    stages2 = {s["id"]: s for s in result2["pipeline"]["stages"]}
+    assert stages2["pre_merge_checks"]["status"] == st.DONE
+    assert stages2["linked_issues"]["status"] == st.DEGRADED
+
+
+def test_run_record_writer_cas_preserves_concurrent_failure(monkeypatch):
+    import store
+
+    run_id = "rev-cas-race"
+    key = f"run:{run_id}"
+    store.rset_json(key, {"run_id": run_id, "status": "running", "logs": ["started"]})
+
+    orig_arset_if_equal = store.arset_if_equal
+    raced = {"done": False}
+
+    async def racing_cas(k: str, expected: str, value: str) -> bool:
+        if not raced["done"]:
+            raced["done"] = True
+            # Simulate another worker marking the run failed before our CAS lands.
+            store.rset_json(key, {"run_id": run_id, "status": "failed", "logs": ["started", "ERROR: boom"]})
+        return await orig_arset_if_equal(k, expected, value)
+
+    monkeypatch.setattr(store, "arset_if_equal", racing_cas)
+    writer = st.run_record_writer(run_id)
+    ok = asyncio.run(writer({"stages": [{"id": "diff", "label": "Diff", "status": st.DONE}]}))
+    assert ok is True
+    saved = store.rget_json(key)
+    assert isinstance(saved, dict)
+    assert saved["status"] == "failed"
+    assert "ERROR: boom" in saved["logs"]
+    assert saved["pipeline"]["stages"][0]["status"] == st.DONE
+
+
+def test_readiness_skip_reason_distinguishes_incomplete_review(monkeypatch):
+    from sandboxes import providers_review
+
+    async def failed_review(*args, **kwargs):
+        return {
+            "status": "failed",
+            "logs": ["review failed"],
+            "pipeline": {"stages": [{"id": "readiness", "label": "Merge readiness", "status": st.PENDING}]},
+        }
+
+    import review as review_pkg
+
+    monkeypatch.setattr(review_pkg, "run_structured_review", failed_review)
+    provider = providers_review.ReviewOnlyProvider()
+    res = asyncio.run(provider.run({"id": "a"}, {"repo": "o/r", "pr_number": 9, "github_token": "tok"}))
+    readiness = next(s for s in res["pipeline"]["stages"] if s["id"] == "readiness")
+    assert readiness["status"] == st.SKIPPED
+    assert "did not complete" in (readiness["detail"] or "")
+    assert "disabled" not in (readiness["detail"] or "")

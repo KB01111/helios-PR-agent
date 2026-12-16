@@ -21,6 +21,7 @@ own, like ``review.specialists``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -164,21 +165,29 @@ def _store_module() -> Any:
 
 
 def run_record_writer(run_id: str) -> StageWriter:
-    """Writer that merges the stage snapshot into ``run:{run_id}``.
+    """Writer that merges the stage snapshot into ``run:{run_id}`` via CAS.
 
-    Merges rather than replaces so a status, log or result the dispatcher wrote
-    concurrently is never lost, and never creates the record for an unknown id.
+    Uses compare-and-set with reload and retry so a concurrent status, log, or
+    result update from another worker/dispatcher is never overwritten, and never
+    creates the record for an unknown id.
     """
 
     async def _write(payload: dict[str, Any]) -> bool:
         try:
             store = _store_module()
-            record = await store.arget_json(f"run:{run_id}")
-            if not isinstance(record, dict):
-                return False
-            record["pipeline"] = payload
-            await store.arset_json(f"run:{run_id}", record)
-            return True
+            key = f"run:{run_id}"
+            for _ in range(5):
+                raw = await store.arget(key)
+                if raw is None:
+                    return False
+                record = json.loads(raw)
+                if not isinstance(record, dict):
+                    return False
+                record["pipeline"] = payload
+                if await store.arset_if_equal(key, raw, json.dumps(record)):
+                    return True
+            log.warning("stage snapshot write lost CAS race for run=%s", run_id)
+            return False
         except Exception as exc:  # never let telemetry break a review
             log.warning("stage snapshot write failed for run=%s (%s)", run_id, type(exc).__name__)
             return False

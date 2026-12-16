@@ -3,7 +3,7 @@ import type { Api, PipelineState, PipelineStage, Run } from "./api";
 
 type Toast = (text: string, tone?: "success" | "error", action?: { label: string; run: () => void }) => void;
 
-const ACTIVE = new Set(["queued", "running"]);
+const ACTIVE = new Set(["queued", "approved", "running"]);
 const POLL_MS = [2000, 3000, 5000, 8000];
 const GIVE_UP_MS = 20 * 60 * 1000;
 const watching = new Set<string>();
