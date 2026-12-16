@@ -45,8 +45,8 @@ export interface ActiveProviderState {
  * The free OpenRouter fallback is an unpinned router (`openrouter/free`): every request can be served by a
  * different, arbitrary model. Reviews and verification done on it are advisory and must not block a merge.
  */
-export function isAdvisoryProvider(state: Pick<ActiveProviderState, "slot">): boolean {
-  return state.slot === "openrouter-free";
+export function isAdvisoryProvider(state: Pick<ActiveProviderState, "slot" | "model">): boolean {
+  return state.slot === "openrouter-free" || state.model === "openrouter/free";
 }
 
 /** The subset of `LLMClient` the failover chain needs, plus the optional effort downgrade hook. */

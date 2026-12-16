@@ -12,16 +12,9 @@ import type { ReviewFinding } from "../robin/review-parser";
 const ANNOTATION_WIDTH = 5; // matches NUMBER_WIDTH in robin/diff-annotate.ts
 const ANNOTATION_GAP = 2;
 
-/** Replacements shorter than this (normalized, no spaces) are too generic to compare (`}`, `return;`). */
+/** Replacements shorter than this (excluding whitespace) are too generic to compare (`}`, `return;`). */
 const MIN_COMPARABLE_CHARS = 12;
-/** How far from the finding's line a matching block still counts as "the code is already there". */
-const NEIGHBOURHOOD_LINES = 25;
-
 export type FileLines = ReadonlyMap<number, string>;
-
-export function normalizeCodeLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
 
 /** New-file lines (added + context) per path, read back out of the line-annotated diff. */
 export function newFileLinesFromAnnotatedDiff(annotatedDiff: string): Map<string, Map<number, string>> {
@@ -39,7 +32,7 @@ export function newFileLinesFromAnnotatedDiff(annotatedDiff: string): Map<string
     if (!current) continue;
 
     const num = raw.slice(0, ANNOTATION_WIDTH).trim();
-    if (!/^\d+$/.test(num)) continue; // removed lines, hunk headers and markers carry no number
+    if (!/^\d+$/.test(num) || (body[0] !== "+" && body[0] !== " ")) continue; // removed lines, hunk headers and markers carry no number
     // body[0] is the diff marker (`+` or a space); the rest is file content.
     current.set(Number(num), body.slice(1));
   }
@@ -48,46 +41,24 @@ export function newFileLinesFromAnnotatedDiff(annotatedDiff: string): Map<string
 
 export function linesFromFileContent(content: string): Map<number, string> {
   const lines = new Map<number, string>();
-  content.split(/\r?\n/).forEach((text, index) => lines.set(index + 1, text));
+  const rows = content.split("\n");
+  if (rows.at(-1) === "") rows.pop(); // A terminal newline does not add a file line.
+  rows.forEach((text, index) => lines.set(index + 1, text));
   return lines;
 }
 
-function comparableLines(text: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .map(normalizeCodeLine)
-    .filter((line) => line.length > 0);
-}
-
-/**
- * True when `replacement` already appears, as a contiguous run of non-blank lines, in
- * `existing` near the finding. Whitespace is ignored.
- */
+/** True only when every line in the exact replacement range is available and identical. */
 export function isAlreadyPresent(
   replacement: string,
   existing: FileLines,
-  anchorLine?: number,
-  minChars = MIN_COMPARABLE_CHARS,
+  startLine: number,
+  endLine = startLine,
 ): boolean {
-  const wanted = comparableLines(replacement);
-  if (wanted.length === 0) return false;
-  if (wanted.join("").replace(/\s/g, "").length < minChars) return false;
-
-  const candidates: string[] = [];
-  const sortedNumbers = [...existing.keys()].sort((a, b) => a - b);
-  for (const lineNo of sortedNumbers) {
-    if (anchorLine !== undefined && Math.abs(lineNo - anchorLine) > NEIGHBOURHOOD_LINES + wanted.length) continue;
-    const text = normalizeCodeLine(existing.get(lineNo) ?? "");
-    if (text) candidates.push(text);
-  }
-
-  outer: for (let start = 0; start + wanted.length <= candidates.length; start++) {
-    for (let offset = 0; offset < wanted.length; offset++) {
-      if (candidates[start + offset] !== wanted[offset]) continue outer;
-    }
-    return true;
-  }
-  return false;
+  if (!Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) || startLine < 1) return false;
+  if (replacement.replace(/\s/g, "").length < MIN_COMPARABLE_CHARS) return false;
+  const wanted = replacement.split("\n");
+  return wanted.length === endLine - startLine + 1 &&
+    wanted.every((line, offset) => existing.get(startLine + offset) === line);
 }
 
 export interface NoOpFinding {
@@ -108,18 +79,17 @@ export function partitionNoOpFindings(
 
   for (const finding of findings) {
     const lines = finding.file ? linesFor(finding.file) : undefined;
-    const anchor = finding.line;
-    let reason: string | null = null;
+    const end = finding.line;
+    const start = finding.startLine ?? end;
 
-    if (lines) {
-      if (finding.suggestion && isAlreadyPresent(finding.suggestion, lines, anchor)) {
-        reason = `the suggested change is identical to code already at ${finding.file}:${finding.startLine ?? anchor ?? "?"}`;
-      } else if (finding.codeSnippet && isAlreadyPresent(finding.codeSnippet, lines, anchor, MIN_COMPARABLE_CHARS * 2)) {
-        reason = `the proposed code is identical to code already at ${finding.file}:${anchor ?? "?"}`;
-      }
+    // Only suggestion declares an exact replacement. A codeSnippet can be an example.
+    if (lines && finding.suggestion && start !== undefined && end !== undefined &&
+        isAlreadyPresent(finding.suggestion, lines, start, end)) {
+      noOps.push({
+        finding,
+        reason: `the suggested change is identical to code already at ${finding.file}:${start}`,
+      });
     }
-
-    if (reason) noOps.push({ finding, reason });
     else kept.push(finding);
   }
   return { kept, noOps };

@@ -6,7 +6,7 @@ import { resolveGitHubToken } from "../github/auth";
 import { GitHubClient, type PullRequestFile, type PullRequestMetadata } from "../github/client";
 import { publishPullRequestReview } from "../github/publisher";
 import { searchProjectKnowledge } from "../knowledge/rag";
-import { buildProviderChain, FallbackLlmClient, isAdvisoryProvider } from "../llm/fallback-client";
+import { buildProviderChain, FallbackLlmClient, isAdvisoryProvider, type ActiveProviderState } from "../llm/fallback-client";
 import { evaluateMergeGate } from "../review/merge-gate";
 import { verifyFindingsAdversarially } from "../review/verifier";
 import { runAgentReview } from "../robin/agent-review";
@@ -361,7 +361,7 @@ export class PrReviewWorkflow extends WorkflowEntrypoint<Env, ReviewWorkflowPara
               analysis.parsed.suggestions.length;
             let review = analysis.parsed;
             let prunedCount = 0;
-            let verifierSlot: string | null = null;
+            let verifierProvider: ActiveProviderState | null = null;
             const notes: string[] = [];
 
             if (candidateCount > 0 && !verifierEnabled) {
@@ -377,7 +377,7 @@ export class PrReviewWorkflow extends WorkflowEntrypoint<Env, ReviewWorkflowPara
               });
               review = verified.review;
               prunedCount = verified.prunedCount;
-              verifierSlot = llm.activeState.slot;
+              verifierProvider = llm.activeState;
               if (!verified.verifierAvailable) {
                 notes.push("The evidence verifier was unavailable: findings are unverified and cannot block merge.");
               } else if (verified.unverifiedCount > 0) {
@@ -389,7 +389,7 @@ export class PrReviewWorkflow extends WorkflowEntrypoint<Env, ReviewWorkflowPara
 
             const advisoryProvider =
               isAdvisoryProvider(analysis.provider) ||
-              (verifierSlot !== null && isAdvisoryProvider({ slot: verifierSlot as typeof analysis.provider.slot }));
+              (verifierProvider !== null && isAdvisoryProvider(verifierProvider));
             if (advisoryProvider) {
               notes.push(
                 "This review ran on the free fallback model router, so its findings are advisory and cannot block merge.",

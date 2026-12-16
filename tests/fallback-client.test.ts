@@ -3,6 +3,7 @@ import type { Env } from "../src/env";
 import {
   buildProviderChain,
   FallbackLlmClient,
+  isAdvisoryProvider,
   resolveOpenRouterBaseUrl,
   shouldFailoverError,
 } from "../src/llm/fallback-client";
@@ -28,6 +29,14 @@ function baseEnv(overrides: Partial<Env> = {}): Env {
     ...overrides,
   };
 }
+
+it("keeps the free router advisory when configured in the ordinary OpenRouter slot", () => {
+  const env = baseEnv();
+  const paidChain = buildProviderChain(env);
+  const freeChain = buildProviderChain(env, { fallbackModel: "openrouter/free" });
+  expect(paidChain.filter(isAdvisoryProvider).map((provider) => provider.slot)).toEqual(["openrouter-free"]);
+  expect(freeChain.filter(isAdvisoryProvider).map((provider) => provider.slot)).toEqual(["openrouter"]);
+});
 
 describe("OpenCode Go & OpenRouter provider detection", () => {
   it("recognizes both official OpenCode Go paths and Cloudflare AI Gateway custom paths", () => {

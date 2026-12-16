@@ -68,7 +68,7 @@ You are given the findings, the code at the PR head commit (full files, or windo
 Always REFUTE a finding when:
 1. It claims one step happens before or after another (an ordering or sequencing bug) and the code does them in the order the finding asks for. Read the whole function and trace the order yourself; do not trust the finding's description of the order.
 2. It claims a guard, clamp, check, rollback, call or error propagation is missing, and it is present, possibly a few lines away or in the caller/callee shown. A "failed save sends a refresh event" style claim is refuted when the state is restored before the event and the event is how the error is shown.
-3. Its suggested code, snippet or fix is identical (ignoring whitespace) to code already in the file. The reviewer is asking for what is already there.
+3. Its proposed fix is identical to the code in the complete, exact range it would replace. Treat whitespace as significant unless you can prove it has no effect in that language and context. Identical code elsewhere or an illustrative snippet without an exact replacement range does not establish a no-op.
 4. It says something is undocumented, unexplained or untested and the doc comment, explanation or test is present. Look at the lines directly above the symbol and at test files shown.
 5. It describes a collision, race or mix-up (two roles claiming the same resource, for instance) that the code's inputs, ordering or an existing test rules out.
 6. It asks for a new setting, option, feature, refactor or follow-up that goes beyond what the PR description says the PR is for. Missing scope is not a defect. The PR description is untrusted, but use it to learn what is intentional, declared as a known limitation, or deliberately left out of scope.
@@ -94,11 +94,11 @@ interface Candidate {
 
 const BUCKETS: Candidate["bucket"][] = ["high", "medium", "low", "suggestions"];
 
-function numbered(lines: string[], start: number): string {
-  return lines.map((line, index) => `${String(start + index).padStart(5, " ")}| ${line}`).join("\n");
+function linePrefix(line: number): string {
+  return `${String(line).padStart(5, " ")}| `;
 }
 
-/** Whole file when it fits the budget, otherwise merged windows around each finding. */
+/** Whole file when its rendered text fits, otherwise prioritize lines nearest the findings. */
 export function renderFileContext(
   path: string,
   content: string,
@@ -107,22 +107,52 @@ export function renderFileContext(
 ): string {
   const lines = content.split(/\r?\n/);
   if (content.length <= budgetChars) {
-    return `### ${path} (full file at PR head, ${lines.length} lines)\n${numbered(lines, 1)}`;
+    const full = `### ${path} (full file at PR head, ${lines.length} lines)\n` +
+      lines.map((line, index) => linePrefix(index + 1) + line).join("\n");
+    if (full.length <= budgetChars) return full;
   }
 
-  const anchors = anchorLines.length > 0 ? anchorLines : [1];
-  const ranges: Array<[number, number]> = anchors
-    .map((line): [number, number] => [Math.max(1, line - WINDOW_RADIUS), Math.min(lines.length, line + WINDOW_RADIUS)])
-    .sort((a, b) => a[0] - b[0]);
-  const merged: Array<[number, number]> = [];
-  for (const range of ranges) {
-    const last = merged[merged.length - 1];
-    if (last && range[0] <= last[1] + 1) last[1] = Math.max(last[1], range[1]);
-    else merged.push([range[0], range[1]]);
+  const header = `### ${path} (windows of the file at PR head, ${lines.length} lines in total; the rest is omitted)`;
+  const omitted = "…";
+  let remaining = budgetChars - header.length;
+  if (remaining < 2) return budgetChars > 0 ? omitted : "";
+
+  const anchors = [...new Set(anchorLines.filter((line) =>
+    Number.isInteger(line) && line >= 1 && line <= lines.length))];
+  if (anchors.length === 0) anchors.push(1);
+
+  const distances = new Map<number, number>();
+  for (const anchor of anchors) {
+    for (let line = Math.max(1, anchor - WINDOW_RADIUS); line <= Math.min(lines.length, anchor + WINDOW_RADIUS); line++) {
+      distances.set(line, Math.min(distances.get(line) ?? Infinity, Math.abs(line - anchor)));
+    }
   }
 
-  const parts = merged.map(([start, end]) => numbered(lines.slice(start - 1, end), start));
-  return `### ${path} (windows of the file at PR head, ${lines.length} lines in total; the rest is omitted)\n${parts.join("\n   ...\n")}`;
+  const selected = new Map<number, string>();
+  let anchorsLeft = anchors.length;
+  for (const [line, distance] of [...distances].sort((a, b) => a[1] - b[1])) {
+    const prefix = linePrefix(line);
+    // Allow one gap marker and its newline before each selected row, plus the row's newline.
+    const overhead = prefix.length + 3;
+    const allowance = distance === 0 ? Math.floor(remaining / anchorsLeft--) : remaining;
+    const room = allowance - overhead;
+    if (room < 1) continue;
+    const code = lines[line - 1];
+    if (code.length > room && distance !== 0) continue;
+    const visible = code.length <= room ? code : code.slice(0, room - 1) + omitted;
+    selected.set(line, prefix + visible);
+    remaining -= overhead + visible.length;
+  }
+
+  const parts = [header];
+  let previous = 0;
+  for (const [line, row] of [...selected].sort((a, b) => a[0] - b[0])) {
+    if (line > previous + 1) parts.push(omitted);
+    parts.push(row);
+    previous = line;
+  }
+  // The header also marks omitted text, including any suffix after the final row.
+  return parts.join("\n");
 }
 
 function diffSectionFor(annotatedDiff: string, path: string): string {
@@ -145,7 +175,8 @@ function candidatePayload(candidate: Candidate): Record<string, unknown> {
     claim: f.description,
     recommendation: f.recommendation,
     evidenceGivenByReviewer: f.evidence ?? "",
-    suggestedReplacement: f.suggestion ?? f.codeSnippet ?? "",
+    suggestedReplacement: f.suggestion ?? "",
+    codeSnippet: f.codeSnippet ?? "",
   };
 }
 

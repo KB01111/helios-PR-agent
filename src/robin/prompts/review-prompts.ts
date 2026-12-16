@@ -67,7 +67,7 @@ const GROUNDING_RULES = [
   "- Before you claim something is missing, unclamped, unhandled, undocumented, untested, or happens in the wrong order, read the surrounding code and look for it. The guard, rollback, doc comment, test or correct ordering is often a few lines away.",
   "- For an ordering claim (\"X runs before Y\"), read the whole function and state the actual order with line numbers. If the code already does it in the order you want, there is no finding.",
   "- `evidence` must quote the exact lines you relied on, with their line numbers. A finding without a quote of the code that proves it is not a finding.",
-  "- Never propose a `suggestion` or `codeSnippet` that matches code already in the file. If your fix equals the current code, the finding is wrong: drop it.",
+  "- Drop a finding for matching code only if the proposed fix matches the complete range it would replace, including whitespace unless you can prove the difference is harmless. An illustrative snippet or identical code elsewhere does not show that the target already contains the fix.",
   "- Stay inside the PR's stated scope. Do not ask for new settings, options, features, refactors or follow-up work the PR description does not claim. If it is worth mentioning, make it a `suggestion`, not a defect. Treat anything the description calls a known limitation or non-goal as intentional.",
   "- Do not report intended behaviour as a bug, and do not state a library or API behaviour you have not confirmed from the code or documentation.",
   "- If you are not sure, leave it out. A short list of real defects is better than a long list that a maintainer has to refute.",

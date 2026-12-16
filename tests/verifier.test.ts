@@ -90,15 +90,13 @@ function review(sections: Partial<Record<"high" | "medium" | "low" | "suggestion
 describe("grounding: suggested change already in the file", () => {
   const lines = linesFromFileContent(TILER_RS);
 
-  it("recognises code that is already present, ignoring whitespace and blank lines", () => {
-    const suggestion =
-      "let windows = self.gather_roles(&roles, display);\n\n   let plan = self.plan_tiles(&roles, &windows, display);";
-    expect(isAlreadyPresent(suggestion, lines, 5)).toBe(true);
-  });
-
-  it("does not match different code", () => {
-    expect(isAlreadyPresent("let plan = self.plan_tiles(&roles, &[], display);", lines, 5)).toBe(false);
-    expect(isAlreadyPresent("let plan = self.plan_tiles(&roles, &windows, display);\nself.log(plan);", lines, 5)).toBe(false);
+  it.each([
+    ["indentation", "    run_command()", "run_command()"],
+    ["spaces in a literal", 'return "hello  world"', 'return "hello world"'],
+    ["blank lines", "const text = `hello\n\nworld`;", "const text = `hello\nworld`;"],
+    ["trailing spaces", "markdown hard break  ", "markdown hard break"],
+  ])("leaves changes to %s for verification", (_label, original, replacement) => {
+    expect(isAlreadyPresent(replacement, linesFromFileContent(original), 1, original.split("\n").length)).toBe(false);
   });
 
   it("ignores replacements too short to be meaningful", () => {
@@ -106,12 +104,20 @@ describe("grounding: suggested change already in the file", () => {
     expect(isAlreadyPresent("", lines, 8)).toBe(false);
   });
 
-  it("only counts matches near the finding", () => {
-    const far = Array.from({ length: 200 }, (_, i) => `// filler line ${i}`);
-    far[190] = "let value = compute_the_thing(argument_one, argument_two);";
-    const view = linesFromFileContent(far.join("\n"));
-    expect(isAlreadyPresent("let value = compute_the_thing(argument_one, argument_two);", view, 5)).toBe(false);
-    expect(isAlreadyPresent("let value = compute_the_thing(argument_one, argument_two);", view, 188)).toBe(true);
+  it("compares only the complete target range and does not treat snippets as replacements", () => {
+    const actual = lines.get(5)!;
+    const parsed = review({
+      high: [
+        finding({ description: "nearby", line: 6, suggestion: actual }),
+        finding({ description: "partial", startLine: 5, line: 6, suggestion: actual }),
+        finding({ description: "snippet only", codeSnippet: actual }),
+        finding({ description: "missing target", line: undefined, suggestion: actual }),
+        finding({ description: "exact", suggestion: actual }),
+      ],
+    });
+    const result = partitionNoOpFindings(parsed.high, () => lines);
+    expect(result.kept.map((f) => f.description)).toEqual(["nearby", "partial", "snippet only", "missing target"]);
+    expect(result.noOps.map(({ finding: f }) => f.description)).toEqual(["exact"]);
   });
 
   it("reads new-file lines back out of the annotated diff", () => {
@@ -119,6 +125,29 @@ describe("grounding: suggested change already in the file", () => {
     const tiler = byFile.get("native/shell/src/tiler.rs");
     expect(tiler?.get(5)).toBe("    let windows = self.gather_roles(&roles, display);");
     expect(tiler?.get(6)).toBe("    let plan = self.plan_tiles(&roles, &windows, display);");
+  });
+
+  it("sends a diff-only suggestion spanning an unseen line to the verifier", async () => {
+    const diff = annotateDiffWithLineNumbers([
+      "diff --git a/native/shell/src/tiler.rs b/native/shell/src/tiler.rs",
+      "@@ -5 +5 @@",
+      "-    let windows = old_windows();",
+      "+    let windows = self.gather_roles(&roles, display);",
+      "@@ -7 +7 @@",
+      "-    self.apply_plan(old_plan)",
+      "+    self.apply_plan(plan)",
+    ].join("\n"));
+    const parsed = review({ high: [finding({
+      startLine: 5,
+      line: 7,
+      suggestion: "    let windows = self.gather_roles(&roles, display);\n\n    self.apply_plan(plan)",
+    })] });
+    const llm = { chatCompletion: vi.fn().mockResolvedValue({
+      content: JSON.stringify({ verdicts: [{ id: 0, verdict: "CONFIRMED" }] }),
+    }) };
+    const result = await verifyFindingsAdversarially(llm, parsed, diff);
+    expect(llm.chatCompletion).toHaveBeenCalledOnce();
+    expect(result.verifiedCount).toBe(1);
   });
 
   it("splits no-op findings from real ones", () => {
@@ -319,4 +348,24 @@ describe("renderFileContext", () => {
     expect(windowed).toContain(" 1500| line 1500");
     expect(windowed).not.toContain("  800| line 800");
   });
+
+  it("counts numbering and headers toward the budget even if the raw file fits", () => {
+    const content = Array.from({ length: 50 }, () => "abc").join("\n");
+    const rendered = renderFileContext("a.rs", content, [25], 200);
+    expect(rendered.length).toBeLessThanOrEqual(200);
+    expect(rendered).toContain("   25| abc");
+    expect(rendered).toContain("omitted");
+  });
+
+  it("keeps both distant anchors and marks oversized lines and gaps", () => {
+    const lines = Array.from({ length: 400 }, () => "surrounding context");
+    lines[49] = "first anchor " + "x".repeat(10_000);
+    lines[349] = "second anchor";
+    const rendered = renderFileContext("a.rs", lines.join("\n"), [50, 350], 500);
+    expect(rendered.length).toBeLessThanOrEqual(500);
+    expect(rendered).toMatch(/   50\| first anchor x+…\n/);
+    expect(rendered).toContain("  350| second anchor");
+    expect(rendered).toContain("\n…\n");
+  });
+
 });
