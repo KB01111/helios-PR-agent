@@ -599,8 +599,9 @@ def test_specialists_config_defaults_off_round_trips_and_renders():
     assert "enabled: true" in rendered
     assert "max_passes: 3" in rendered
 
-    # Out-of-range values are clamped instead of failing the whole config.
-    assert RepoConfig.model_validate({"specialists": {"max_passes": 99}}).specialists.max_passes == 3
+    # Out-of-range values are clamped to [0, 3].
+    clamped = RepoConfig.model_validate({"specialists": {"max_passes": 99}})
+    assert clamped.specialists.max_passes == 3
 
 
 # ---------------------------------------------------------------------------

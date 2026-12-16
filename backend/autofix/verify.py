@@ -164,17 +164,17 @@ def _diff(original: str, proposed: str, *, cap: int = _MAX_TEXT_CHARS) -> tuple[
     """Unified diff of proposed vs original (empty string when identical)."""
     if original == proposed:
         return "", False
-    chunks = list(
-        difflib.unified_diff(
-            original.splitlines(),
-            proposed.splitlines(),
-            fromfile="before",
-            tofile="after",
-            lineterm="",
-            n=3,
-        )
+    chunks = difflib.unified_diff(
+        original.splitlines(keepends=True),
+        proposed.splitlines(keepends=True),
+        fromfile="before",
+        tofile="after",
+        n=3,
     )
-    text = "\n".join(chunks)
+    text = "".join(
+        chunk if chunk.endswith("\n") else chunk + "\n\\ No newline at end of file\n"
+        for chunk in chunks
+    ).removesuffix("\n")
     if len(text) > cap:
         return text[:cap] + "\n... (diff truncated)", True
     return text, False
@@ -399,6 +399,12 @@ async def verify_fix(
     raw_verdict = parsed.get("verdict")
     raw_confidence = parsed.get("confidence")
     raw_objections = parsed.get("objections")
+    if isinstance(raw_objections, str):
+        raw_objections_list: list[Any] | None = [raw_objections]
+    elif isinstance(raw_objections, list) and all(isinstance(item, str) for item in raw_objections):
+        raw_objections_list = raw_objections
+    else:
+        raw_objections_list = None
     if (
         not isinstance(raw_verdict, str)
         or not raw_verdict.strip()
@@ -407,7 +413,7 @@ async def verify_fix(
         or not isinstance(raw_confidence, (int, float))
         or not math.isfinite(float(raw_confidence))
         or "objections" not in parsed
-        or not isinstance(raw_objections, (list, str))
+        or raw_objections_list is None
     ):
         return FixVerdict(
             verdict="partial",
@@ -418,13 +424,9 @@ async def verify_fix(
 
     verdict = _normalize_verdict(raw_verdict)
     confidence = max(0.0, min(1.0, float(raw_confidence)))
-    if isinstance(raw_objections, str):
-        raw_objections_list: list[Any] = [raw_objections]
-    else:
-        raw_objections_list = raw_objections
     objections = [
-        re.sub(r"\s+", " ", str(item)).strip()[:400]
+        re.sub(r"\s+", " ", item).strip()[:400]
         for item in raw_objections_list
-        if isinstance(item, str) and item.strip()
+        if item.strip()
     ][:6]
     return FixVerdict(verdict=verdict, confidence=confidence, objections=objections)

@@ -248,8 +248,8 @@ function NotAllowed({ userId }: { userId: string }) {
         <details className="mt-5 rounded-lg border border-border/80 bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-muted-foreground">
           <summary className="cursor-pointer font-medium text-foreground/85">Self-hosted or single-operator setup?</summary>
           <p className="mt-2 leading-relaxed">
-            Add this account ID to the Worker&apos;s <code>ALLOWED_USER_IDS</code> variable and redeploy, or turn on
-            self-serve organizations on the backend so any signed-in account can join.
+            Add this account ID to the Worker&apos;s <code>ALLOWED_USER_IDS</code> variable and redeploy, or
+            set the Worker&apos;s <code>SELF_SERVE_ORGS=1</code> and redeploy. Self-serve access requires an active Clerk organization.
           </p>
           <pre className="mt-2 overflow-x-auto rounded border border-border bg-background px-2 py-1 font-mono text-[11px] select-all">
             {userId}
@@ -430,10 +430,11 @@ function Shell({ me }: { me: Me }) {
         first.focus();
       }
     };
+    const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", onKey);
     return () => {
-      document.body.style.overflow = "";
+      document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", onKey);
       desktopMq?.removeEventListener?.("change", onDesktopChange);
       if (!paletteOpenRef.current && !desktopMq?.matches) {

@@ -507,7 +507,27 @@ export interface Run {
   screenshots?: { name: string; route: string; viewport: string; theme: string; url: string; image_url?: string }[];
   /** Focused review passes for this run (opt-in per repo). Absent when the engine reported none. */
   specialists?: WorkflowSpecialists;
+  /** Per-pass status of the review pipeline. Absent for runs recorded before stage tracking. */
+  pipeline?: PipelineState | null;
   [k: string]: unknown;
+}
+
+/** One review pass recorded by the engine while the review runs. */
+export interface PipelineStage {
+  id: string;
+  label: string;
+  status: "pending" | "running" | "done" | "failed" | "skipped" | "degraded" | string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  detail?: string | null;
+  counts?: Record<string, unknown>;
+}
+
+export interface PipelineState {
+  run_id?: string | null;
+  stages?: PipelineStage[];
+  updated_at?: string | null;
 }
 
 /** Independent verifier outcome for one edited file of an AI fix run. */
@@ -877,7 +897,8 @@ export interface PrDetail {
   readiness?: PullReadiness | null;
   walkthrough?: Walkthrough | null;
   latest_design_run?: Run | null;
-  /** Most recent run for this PR (carries `specialists` when the engine reported a plan). */
+  latest_code_review_run?: Run | null;
+  /** Most recent run of any kind for this PR. */
   latest_run?: Run | null;
   fixes?: FixRun[];
   activity?: unknown[];

@@ -88,6 +88,13 @@ from .external_scanners import EXTERNAL_TOOLS, run_external_scanners
 from .scanner import SCAN_RULES, _file_allowed, scan_diff_file, scan_parsed_diff
 from .specialists import cache_key as specialist_cache_key
 from .specialists import plan_for_diff, run_specialist_pass, specialist_budget
+from .stages import (
+    BASE_STAGES,
+    DONE,
+    StageRecorder,
+    recorder_for,
+    stage_id,
+)
 
 log = logging.getLogger("pr-agent.review.publisher")
 
@@ -1167,6 +1174,10 @@ _SECRET_SCAN_RULES = tuple(r for r in SCAN_RULES if r.rule_id.startswith("secret
 _FULL_SCAN_TOOLS = frozenset({"security", "secrets", "static_scanner", "gitleaks", "semgrep"})
 
 
+def _full_scan_enabled(configured_tools: Iterable[str] | None) -> bool:
+    return bool({str(t).strip().lower() for t in (configured_tools or [])} & _FULL_SCAN_TOOLS)
+
+
 def _deterministic_tool_findings(
     parsed_diff: ParsedDiff,
     *,
@@ -1179,8 +1190,6 @@ def _deterministic_tool_findings(
     disabled the scanner entirely. Lightweight secret rules now ALWAYS run;
     the full rule set (SQLi, yaml.load, ...) still requires a scan tool.
     """
-    tools = {str(t).strip().lower() for t in (configured_tools or []) if str(t).strip()}
-
     def _secret_only() -> list[dm.Finding]:
         secret_hits: list[dm.Finding] = []
         for df in parsed_diff.files:
@@ -1192,7 +1201,7 @@ def _deterministic_tool_findings(
                     return secret_hits
         return secret_hits
 
-    if tools & _FULL_SCAN_TOOLS:
+    if _full_scan_enabled(configured_tools):
         # Mandatory secret coverage must not be starved by the full scan's
         # 25-hit cap: earlier non-secret hits (file order) could fill it and
         # leave secrets in later files undetected. Run the secret-only scan
@@ -1227,6 +1236,7 @@ def _review_result(
     merged_config: dict[str, Any] | None = None,
     stale_head: bool = False,
     specialists: dict[str, Any] | None = None,
+    pipeline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "provider": "review_only",
@@ -1249,6 +1259,8 @@ def _review_result(
         out["stale_head"] = True
     if specialists is not None:
         out["specialists"] = specialists
+    if pipeline is not None:
+        out["pipeline"] = pipeline
     return out
 
 
@@ -1361,26 +1373,28 @@ async def _fetch_linked_issues(
     repo: str,
     issue_numbers: Sequence[int],
     github_token: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[int]]:
     if not issue_numbers or not github_token:
-        return []
+        return [], list(issue_numbers)
     headers = {
         "Authorization": f"Bearer {github_token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     out: list[dict[str, Any]] = []
-    for num in issue_numbers[:5]:
+    missing: list[int] = []
+    for num in issue_numbers:
         try:
             resp = await client.get(f"{GITHUB_API}/repos/{repo}/issues/{int(num)}", headers=headers)
-            if resp.status_code != 200:
-                continue
-            data = resp.json()
-            if isinstance(data, dict) and not data.get("pull_request"):
-                out.append(data)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("number") == num and not data.get("pull_request"):
+                    out.append(data)
+                    continue
         except Exception:
-            continue
-    return out
+            pass
+        missing.append(num)
+    return out, missing
 
 
 _BLOCKING_SEVERITIES = frozenset({"critical", "major"})
@@ -1585,6 +1599,63 @@ async def run_structured_review(
 ) -> dict[str, Any]:
     """End-to-end Phase 1 structured PR review orchestrator.
 
+    Thin wrapper over :func:`_run_structured_review` that owns the per-stage
+    record: it plans the stages, closes them honestly whatever the outcome, and
+    attaches the final snapshot as ``result["pipeline"]`` so the run record (and
+    the dashboard) can report which passes finished.
+    """
+    recorder = recorder_for(pr_context)
+    try:
+        result = await _run_structured_review(
+            agent_config,
+            pr_context,
+            memories=memories,
+            memories_provider=memories_provider,
+            force_full=force_full,
+            github_client=github_client,
+            llm_client=llm_client,
+            llm_call=llm_call,
+            stage_recorder=recorder,
+        )
+    except BaseException:
+        await recorder.close("review aborted before this pass finished")
+        raise
+    close_detail = "did not run in this review"
+    if isinstance(result, dict):
+        close_detail = _stage_close_detail(result)
+        await recorder.close(close_detail)
+        result["pipeline"] = recorder.snapshot()
+    else:  # pragma: no cover - the orchestrator always returns a dict
+        await recorder.close(close_detail)
+    return result
+
+
+def _stage_close_detail(result: dict[str, Any]) -> str:
+    """Reason left on stages that never ran, from how the review ended."""
+    status = str(result.get("status") or "").strip().lower()
+    if status == "skipped":
+        return "review skipped by this repository's auto-review rules"
+    if status == "failed":
+        return "review failed before this pass ran"
+    if result.get("stale_head"):
+        return "PR head moved on before this pass ran"
+    return "did not run in this review"
+
+
+async def _run_structured_review(
+    agent_config: dict[str, Any],
+    pr_context: dict[str, Any],
+    *,
+    memories: dict[str, Any] | None = None,
+    memories_provider: Any = None,
+    force_full: bool = False,
+    github_client: Any = None,
+    llm_client: Any = None,
+    llm_call: LLMCallable | None = None,
+    stage_recorder: StageRecorder | None = None,
+) -> dict[str, Any]:
+    """Orchestrates the review passes; see :func:`run_structured_review`.
+
     1. Validates repo/PR/auth/LLM credentials.
     2. Loads `.pragent.yaml` from the PR's base branch only & merges with AgentConfig v2.
     3. Fetches incremental diff (`compare/{last}...{head}`) or full diff (with 406 fallback).
@@ -1594,6 +1665,8 @@ async def run_structured_review(
        ONE sticky summary comment, and updates `last_reviewed_sha`.
     """
     logs: list[str] = []
+    rec = stage_recorder if stage_recorder is not None else StageRecorder()
+    rec.plan(BASE_STAGES)
     agent_name = str(agent_config.get("name") or agent_config.get("id") or "pr-agent")
     agent_key = str(agent_config.get("id") or agent_name)
     raw_repo = pr_context.get("repo", "")
@@ -1711,6 +1784,7 @@ async def run_structured_review(
         # Finding anchors still belong to the last published head. A partial
         # review cannot seed the next incremental diff.
         prev_sha = None if force_full or prior_partial or base_changed else prior_reviewed_sha
+        rec.begin("diff", detail="incremental" if prev_sha else "full PR diff")
         try:
             fetched = await fetch_incremental_diff(
                 gh,
@@ -1724,9 +1798,11 @@ async def run_structured_review(
             )
         except DiffFetchError as exc:
             logs.append(f"review_only: {exc}.")
+            rec.fail("diff", str(exc))
             return _review_result(status="failed", logs=logs, last_reviewed_sha=prior_reviewed_sha)
         except Exception as exc:
             logs.append(f"review_only: diff fetch error: {type(exc).__name__}.")
+            rec.fail("diff", f"diff fetch error ({type(exc).__name__})")
             return _review_result(status="failed", logs=logs, last_reviewed_sha=prior_reviewed_sha)
 
         logs.append(
@@ -1892,6 +1968,24 @@ async def run_structured_review(
         for note in budget_notes[:10]:
             logs.append(f"review_only: {note}.")
 
+        rec.end(
+            "diff",
+            DONE,
+            detail=(
+                "incremental diff" if fetched.is_incremental else "full PR diff"
+            ) + (", partial coverage" if partial else ""),
+            counts={
+                "files": len(parsed_diff.files),
+                "lines": len(budgeted_raw.splitlines()),
+                "batches": len(batches),
+                "incremental": int(bool(fetched.is_incremental)),
+            },
+        )
+        # Every pass this run could take is planned up front, so a run that stops
+        # early reports which passes never got their turn instead of nothing.
+        rec.plan([stage_id("findings", i) for i in range(1, len(batches) + 1)])
+        rec.plan(["walkthrough", "static_scan", "pre_merge_checks", "linked_issues", "verify", "publish"])
+
         if not parsed_diff.files or not budgeted_raw.strip():
             logs.append("review_only: no reviewable diff lines after filtering.")
             await publication.enter_async_context(
@@ -1986,10 +2080,21 @@ async def run_structured_review(
         # 5. Deterministic static/security pre-scan. Secret rules always run
         #    (mandatory, even for agents with tools=[]); the full rule set is
         #    gated on agent/repo `tools`. + Pass A & Pass B.
-        tool_findings = _deterministic_tool_findings(
-            parsed_diff,
-            path_filters=path_filters,
-            configured_tools=merged_cfg.get("tools") or [],
+        rec.begin("static_scan")
+        try:
+            tool_findings = _deterministic_tool_findings(
+                parsed_diff,
+                path_filters=path_filters,
+                configured_tools=merged_cfg.get("tools") or [],
+            )
+        except Exception as exc:
+            rec.fail("static_scan", f"scanner error ({type(exc).__name__})")
+            raise
+        rec.end(
+            "static_scan",
+            DONE,
+            detail="full rule set" if _full_scan_enabled(merged_cfg.get("tools")) else "secret rules only",
+            counts={"findings": len(tool_findings)},
         )
         if tool_findings:
             logs.append(f"review_only: built-in static scanner detected {len(tool_findings)} issue(s).")
@@ -2036,9 +2141,14 @@ async def run_structured_review(
 
         pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])
         linked_issue_nums = extract_linked_issue_numbers(title, description)
-        linked_issues_raw: list[dict[str, Any]] = []
-        if linked_issue_nums:
-            linked_issues_raw = await _fetch_linked_issues(gh, repo, linked_issue_nums, github_token)
+        linked_issues_raw, unavailable_issue_nums = await _fetch_linked_issues(
+            gh, repo, linked_issue_nums, github_token
+        )
+        issue_fetch_note = ""
+        if unavailable_issue_nums:
+            scope = "partial" if linked_issues_raw else "unavailable"
+            missing_refs = ", ".join(f"#{num}" for num in unavailable_issue_nums)
+            issue_fetch_note = f"Linked issue assessment {scope}: could not fetch {missing_refs}."
 
         evaluated_pre_merge: list[dict[str, Any]] = []
         evaluated_linked_issues: list[dict[str, Any]] = []
@@ -2077,6 +2187,17 @@ async def run_structured_review(
                 + ", ".join(specialist_roles)
                 + f" (risk={spec_plan.get('risk_band')})."
             )
+        # One stage per role the diff called for, so "guidance only" and "over the
+        # pass budget" are visible as skipped passes rather than silently absent.
+        for role in general_focus:
+            sid = stage_id("specialists", role)
+            rec.plan([sid])
+            if role in specialist_roles:
+                continue
+            if not spec_plan.get("enabled"):
+                rec.skip(sid, "guidance only — specialist passes are off for this repository")
+            else:
+                rec.skip(sid, "not selected for this diff (pass budget or path rules)")
 
         async def _checkpoint_get(key: str) -> Any:
             try:
@@ -2092,6 +2213,7 @@ async def run_structured_review(
 
         async def _pass_a() -> dict[str, Any]:
             """Walkthrough. Best effort: a failed summary must never block the findings."""
+            rec.begin("walkthrough")
             wt_budget = _walkthrough_budget(budget)
             wt_notes: list[str] = []
             wt_diff = budgeted_raw
@@ -2102,8 +2224,13 @@ async def run_structured_review(
             key = stage_cache_key("walkthrough", repo, pr_number, agent_key, head_sha, base_ref, base_sha,
                                   provider, model, merged_cfg, title, description, run_id, wt_diff)
             saved = await _checkpoint_get(key)
-            if isinstance(saved, dict) and saved.get("summary"):
+            if isinstance(saved, dict) and saved.get("summary") and "fallback_reason" in saved:
                 logs.append("review_only: Pass A walkthrough reused from this run's checkpoint.")
+                detail = "reused from this run's checkpoint"
+                if saved["fallback_reason"]:
+                    rec.degrade("walkthrough", f"{saved['fallback_reason']}; {detail}")
+                else:
+                    rec.end("walkthrough", DONE, detail=detail)
                 return saved
             try:
                 async with gate:
@@ -2119,13 +2246,19 @@ async def run_structured_review(
                     )
             except Exception as exc:
                 logs.append(f"review_only: Pass A walkthrough unavailable ({type(exc).__name__}); using a deterministic summary.")
-                return fallback_walkthrough(parsed_diff, "model error")
+                wt = fallback_walkthrough(parsed_diff, f"model error ({type(exc).__name__})")
             await _checkpoint_set(key, wt)
-            logs.append(f"review_only: Pass A walkthrough generated (effort={wt.get('effort')}/5).")
+            if wt.get("fallback_reason"):
+                rec.degrade("walkthrough", wt["fallback_reason"])
+            else:
+                logs.append(f"review_only: Pass A walkthrough generated (effort={wt.get('effort')}/5).")
+                rec.end("walkthrough", DONE, counts={"effort": wt.get("effort")})
             return wt
 
-        async def _pass_b_batch(batch: str) -> list[dm.Finding]:
+        async def _pass_b_batch(index: int, batch: str) -> list[dm.Finding]:
             nonlocal reused_batches
+            sid = stage_id("findings", index)
+            rec.begin(sid)
             if sampled:
                 # Partial coverage: batches are shared across runs so a retry resumes where the last one stopped.
                 key = batch_cache_key(repo, pr_number, agent_key, head_sha, base_ref, base_sha,
@@ -2141,38 +2274,108 @@ async def run_structured_review(
                     reused = None
                 if reused is not None:
                     reused_batches += 1
+                    rec.end(sid, DONE, detail="reused from this run's checkpoint",
+                            counts={"candidates": len(reused)})
                     return reused
-            async with gate:
-                findings = await generate_findings(
-                    parsed_diff, pr_meta, budgeted_diff=batch,
-                    cut_notes=[] if sampled else cut_notes,
-                    config=merged_cfg, memories=effective_memories,
-                    focus=general_focus,
-                    client=llm_client, llm_call=llm_call, logs=logs,
-                )
-            saved_ok = await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
-            if sampled and not saved_ok:
-                raise LLMCallError("could not save review batch progress")
+            try:
+                async with gate:
+                    findings = await generate_findings(
+                        parsed_diff, pr_meta, budgeted_diff=batch,
+                        cut_notes=[] if sampled else cut_notes,
+                        config=merged_cfg, memories=effective_memories,
+                        focus=general_focus,
+                        client=llm_client, llm_call=llm_call, logs=logs,
+                    )
+                saved_ok = await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
+                if sampled and not saved_ok:
+                    raise LLMCallError("could not save review batch progress")
+            except Exception as exc:
+                rec.fail(sid, f"pass failed ({type(exc).__name__})")
+                raise
+            rec.end(sid, DONE, counts={"candidates": len(findings)})
             return findings
+
+        def _no_linked_issue_results() -> None:
+            if issue_fetch_note:
+                rec.degrade("linked_issues", issue_fetch_note)
+            else:
+                rec.skip("linked_issues", "no linked issues in the PR title or description")
 
         async def _pass_checks() -> dict[str, Any]:
             if not (pre_merge_checks_cfg or linked_issues_raw):
+                rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
+                _no_linked_issue_results()
                 return {}
-            async with gate:
-                return await evaluate_pre_merge_checks(
-                    parsed_diff,
-                    pr_meta,
-                    checks=pre_merge_checks_cfg,
-                    linked_issues=linked_issues_raw,
-                    budgeted_diff=budgeted_raw,
-                    client=llm_client,
-                    llm_call=llm_call,
-                    logs=logs,
-                )
+            rec.begin("pre_merge_checks")
+            rec.begin("linked_issues")
+            try:
+                async with gate:
+                    out = await evaluate_pre_merge_checks(
+                        parsed_diff,
+                        pr_meta,
+                        checks=pre_merge_checks_cfg,
+                        linked_issues=linked_issues_raw,
+                        budgeted_diff=budgeted_raw,
+                        client=llm_client,
+                        llm_call=llm_call,
+                        logs=logs,
+                    )
+            except Exception as exc:
+                reason = f"evaluation error ({type(exc).__name__})"
+                if pre_merge_checks_cfg:
+                    rec.fail("pre_merge_checks", reason)
+                else:
+                    rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
+                if linked_issues_raw:
+                    rec.fail("linked_issues", reason)
+                else:
+                    _no_linked_issue_results()
+                raise
+            # A failed evaluation used to look exactly like "nothing failed": no
+            # checks recorded, no blockers. Say so on the stage and in the PR comment.
+            eval_status = str(out.get("status") or "done")
+            eval_reason = str(out.get("reason") or "").strip()
+            checks_evaluated = list(out.get("checks") or [])
+            issues_evaluated = list(out.get("linked_issues") or [])
+            if eval_status == "failed":
+                reason = f"could not be evaluated — {eval_reason or 'model error'}; treat as unknown"
+                if pre_merge_checks_cfg:
+                    rec.fail("pre_merge_checks", reason)
+                else:
+                    rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
+                if linked_issues_raw:
+                    rec.fail("linked_issues", reason)
+                else:
+                    _no_linked_issue_results()
+            else:
+                if pre_merge_checks_cfg:
+                    failed_n = sum(1 for c in checks_evaluated if not c.get("passed", True))
+                    rec.end("pre_merge_checks", DONE, counts={
+                        "checks": len(checks_evaluated),
+                        "failed": failed_n,
+                        "configured": len(pre_merge_checks_cfg),
+                    })
+                else:
+                    rec.skip("pre_merge_checks", "no custom pre-merge checks configured")
+                if linked_issues_raw:
+                    rec.end(
+                        "linked_issues", DEGRADED if issue_fetch_note else DONE,
+                        detail=issue_fetch_note or None,
+                        counts={
+                            "issues": len(issues_evaluated),
+                            "addressed": sum(1 for i in issues_evaluated if i.get("addressed") == "yes"),
+                        },
+                    )
+                else:
+                    _no_linked_issue_results()
+            return out
+
+        spec_diff, spec_notes = specialist_budget(batches) if specialist_roles else ("", [])
 
         async def _specialist_pass(role: str) -> tuple[str, list[dm.Finding]]:
             """One focused pass, checkpointed so a retry or replay reuses it."""
-            spec_diff, spec_notes = specialist_budget(batches)
+            sid = stage_id("specialists", role)
+            rec.begin(sid)
             key = specialist_cache_key(
                 role=role,
                 repo=repo,
@@ -2192,9 +2395,13 @@ async def run_structured_review(
             saved = await _checkpoint_get(key)
             if isinstance(saved, list):
                 try:
-                    return role, [dm.Finding.model_validate(item) for item in saved]
+                    reused = [dm.Finding.model_validate(item) for item in saved]
                 except Exception:
-                    pass
+                    reused = None
+                if reused is not None:
+                    rec.end(sid, DONE, detail="reused from this run's checkpoint",
+                            counts={"candidates": len(reused)})
+                    return role, reused
             async with gate:
                 findings = await run_specialist_pass(
                     role,
@@ -2209,6 +2416,7 @@ async def run_structured_review(
                     logs=logs,
                 )
             await _checkpoint_set(key, [item.model_dump(mode="json") for item in findings])
+            rec.end(sid, DONE, counts={"candidates": len(findings)})
             return role, findings
 
         async def _specialist_group() -> tuple[list[dm.Finding], dict[str, Any]]:
@@ -2223,6 +2431,10 @@ async def run_structured_review(
             for role, result in zip(specialist_roles, results):
                 if isinstance(result, BaseException):
                     specialist_report["roles_failed"].append(role)
+                    # A focused pass that never produced a review is a failed
+                    # pass, not a silent gap: the run stays completed, the stage
+                    # does not claim to have run.
+                    rec.fail(stage_id("specialists", role), f"pass failed ({type(result).__name__})")
                     logs.append(
                         f"review_only: specialist pass {role} unavailable "
                         f"({type(result).__name__}); continuing without it."
@@ -2248,7 +2460,7 @@ async def run_structured_review(
             # so it is dispatched first; a failure is raised once the other calls have finished and checkpointed.
             walkthrough, batch_results, pm_out, spec_out = await _gather_all(
                 _pass_a(),
-                _gather_all(*[_pass_b_batch(batch) for batch in batches]),
+                _gather_all(*[_pass_b_batch(i, batch) for i, batch in enumerate(batches, 1)]),
                 _pass_checks(),
                 _specialist_group(),
             )
@@ -2269,6 +2481,8 @@ async def run_structured_review(
             )
             logs.append(f"review_only: Pass B emitted {len(raw_findings)} candidate finding(s).")
 
+            # Keep assessment gaps within the published scope note limit.
+            cut_notes[:0] = [note for note in [issue_fetch_note, *spec_notes] if note]
             evaluated_pre_merge = list(pm_out.get("checks") or [])
             evaluated_linked_issues = list(pm_out.get("linked_issues") or [])
             if evaluated_pre_merge:
@@ -2278,6 +2492,14 @@ async def run_structured_review(
                 )
             if evaluated_linked_issues:
                 logs.append(f"review_only: assessed {len(evaluated_linked_issues)} linked issue(s).")
+            if str(pm_out.get("status") or "") == "failed":
+                # Surface it in the sticky comment's scope notes: an unevaluated
+                # check must never read as a passing one.
+                reason = str(pm_out.get("reason") or "model error").strip()
+                cut_notes.insert(
+                    0, f"pre-merge evaluation incomplete ({reason}); treat missing results as unknown"
+                )
+                logs.append(f"review_only: pre-merge evaluation unavailable ({reason}).")
         except LLMCallError as exc:
             logs.append(f"review_only: {exc}.")
             return _review_result(
@@ -2334,6 +2556,7 @@ async def run_structured_review(
 
         # 6. Pass C (Deterministic Verifier). Keep scanner candidates for Pass D.
         verify_stats: dict[str, int] = {}
+        rec.begin("verify")
         new_findings = verify_and_filter_findings(
             combined_raw_findings,
             parsed_diff,
@@ -2345,6 +2568,15 @@ async def run_structured_review(
             require_evidence=True,
             defer_batch_selection=True,
         )
+        rec.end("verify", DONE, counts={
+            "candidates": verify_stats.get("input", len(combined_raw_findings)),
+            "kept": len(new_findings),
+            "duplicates": verify_stats.get("dropped_duplicate", 0),
+            "out_of_diff": verify_stats.get("dropped_out_of_diff", 0),
+            "low_confidence": verify_stats.get("dropped_low_confidence", 0),
+            "dismissed": verify_stats.get("dropped_dismissed", 0),
+            "nit_cap": verify_stats.get("dropped_nit_cap", 0),
+        })
         logs.append(
             f"review_only: Pass C kept {len(new_findings)}/{verify_stats.get('input', 0)} finding(s) "
             f"(ungrounded={verify_stats.get('dropped_ungrounded', 0)}, "
@@ -2443,6 +2675,7 @@ async def run_structured_review(
         all_open_preview = staged_open_preview + [dict(f) for f in new_findings]
         applied_learnings = _collect_applied_learnings(effective_memories, new_findings)
 
+        rec.begin("publish")
         pub = await publish_review(
             repo,
             pr_number,
@@ -2475,6 +2708,18 @@ async def run_structured_review(
             "review_only: sticky summary comment "
             + ("posted/updated." if pub["pr_comment_posted"] else "failed.")
         )
+        publish_counts = {
+            "inline": pub["inline_count"],
+            "fell_back": pub["fallback_count"],
+        }
+        if not pub["pr_comment_posted"] and not pub["review_posted"]:
+            rec.fail("publish", "GitHub rejected both the review and the summary comment")
+        elif not pub["pr_comment_posted"]:
+            rec.degrade("publish", "inline review posted but the summary comment failed")
+        elif pub["inline_fallback"]:
+            rec.degrade("publish", f"{pub['fallback_count']} finding(s) fell back into the summary comment")
+        else:
+            rec.end("publish", DONE, counts=publish_counts)
 
         delivered = bool(pub["pr_comment_posted"] or pub["review_posted"])
         final_sha = prior_reviewed_sha

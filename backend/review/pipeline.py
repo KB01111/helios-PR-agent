@@ -652,6 +652,7 @@ def fallback_walkthrough(parsed_diff: ParsedDiff, reason: str = "") -> dict[str,
         "effort": _heuristic_effort(parsed_diff),
         "file_table": _default_file_table(parsed_diff),
         "sequence_diagram": None,
+        "fallback_reason": f"deterministic summary — {reason}" if reason else "deterministic summary",
     }
 
 
@@ -721,7 +722,7 @@ async def generate_walkthrough(
         if isinstance(extracted, dict):
             normalized = _normalize_walkthrough(extracted, parsed_diff)
             if normalized is not None:
-                return normalized
+                return {**normalized, "fallback_reason": None}
         if attempt == 0:
             if logs is not None:
                 logs.append("review: Pass A returned non-JSON walkthrough; retrying once with schema repair.")
@@ -746,6 +747,7 @@ async def generate_walkthrough(
     )
     return {
         "summary": fallback_summary,
+        "fallback_reason": "structured walkthrough was unavailable",
         "effort": _heuristic_effort(parsed_diff),
         "file_table": _default_file_table(parsed_diff),
         "sequence_diagram": None,
@@ -1573,7 +1575,7 @@ async def evaluate_pre_merge_checks(
 ) -> dict[str, Any]:
     """Evaluate `.pragent.yaml` custom `pre_merge_checks` and linked GitHub issues against the diff.
 
-    Returns `{"checks": [...], "linked_issues": [...]}`.
+    Returns `{"checks": [...], "linked_issues": [...], "status": "done"|"skipped"|"failed", "reason": str}`.
 
     Fails *closed* for blocking checks: when the evaluator errors, returns
     non-JSON, omits a configured check, or returns an unparseable ``passed``
@@ -1610,7 +1612,7 @@ async def evaluate_pre_merge_checks(
         })
 
     if not norm_checks and not norm_issues:
-        return {"checks": [], "linked_issues": []}
+        return {"checks": [], "linked_issues": [], "status": "skipped", "reason": "nothing configured"}
 
     repo = str(pr_meta.get("repo") or "owner/repo")
     pr_number = int(pr_meta.get("pr_number") or 0)
@@ -1673,6 +1675,8 @@ async def evaluate_pre_merge_checks(
         return {
             "checks": [_unevaluated_check(c, f"evaluator unavailable ({type(exc).__name__})") for c in norm_checks],
             "linked_issues": [],
+            "status": "failed",
+            "reason": f"{type(exc).__name__} from the model call",
         }
 
     extracted = extract_json(raw)
@@ -1685,55 +1689,59 @@ async def evaluate_pre_merge_checks(
         return {
             "checks": [_unevaluated_check(c, "evaluator returned invalid JSON") for c in norm_checks],
             "linked_issues": [],
+            "status": "failed",
+            "reason": "the model returned non-JSON output",
         }
 
     check_meta = {c["name"].lower(): c for c in norm_checks}
     eval_checks: list[dict[str, Any]] = []
     seen_checks: set[str] = set()
-    for row in extracted.get("checks") or []:
+    reported_checks: set[str] = set()
+    check_rows = extracted.get("checks")
+    for row in check_rows if isinstance(check_rows, list) else []:
         if not isinstance(row, dict):
+            continue
+        raw_detail = row.get("detail")
+        if raw_detail is not None and not isinstance(raw_detail, str):
             continue
         rname = str(row.get("name") or "").strip()
         meta = check_meta.get(rname.lower())
         if meta is None:
             continue
         key = meta["name"].lower()
-        if key in seen_checks:
+        if key in reported_checks:
             continue
         passed = _coerce_passed(row.get("passed"))
         if passed is None:
             eval_checks.append(_unevaluated_check(meta, "evaluator returned no usable pass/fail verdict"))
-            seen_checks.add(key)
+            reported_checks.add(key)
             continue
+        reported_checks.add(key)
         seen_checks.add(key)
         eval_checks.append({
             "name": meta["name"],
             "mode": meta["mode"],
             "passed": passed,
             "evaluated": True,
-            "detail": str(row.get("detail") or "").strip()[:240],
+            "detail": str(raw_detail or "").strip()[:240],
         })
     for meta in norm_checks:
-        if meta["name"].lower() not in seen_checks:
+        if meta["name"].lower() not in reported_checks:
             eval_checks.append(_unevaluated_check(meta, "evaluator did not report on this check"))
 
     issue_meta = {i["number"]: i for i in norm_issues}
     eval_issues: list[dict[str, Any]] = []
     seen_issues: set[int] = set()
-    for row in extracted.get("linked_issues") or []:
-        if not isinstance(row, dict):
+    issue_rows = extracted.get("linked_issues")
+    for row in issue_rows if isinstance(issue_rows, list) else []:
+        if not isinstance(row, dict) or type(row.get("number")) is not int or not isinstance(row.get("evidence"), str):
             continue
-        try:
-            num = int(row.get("number") or 0)
-        except (TypeError, ValueError):
-            continue
+        num = row["number"]
         meta = issue_meta.get(num)
-        if meta is None or num in seen_issues:
+        addressed = str(row.get("addressed") or "").strip().lower()
+        if meta is None or num in seen_issues or addressed not in ("yes", "partial", "no"):
             continue
         seen_issues.add(num)
-        addressed = str(row.get("addressed") or "partial").strip().lower()
-        if addressed not in ("yes", "partial", "no"):
-            addressed = "partial"
         eval_issues.append({
             "number": num,
             "title": meta["title"],
@@ -1742,4 +1750,16 @@ async def evaluate_pre_merge_checks(
             "evidence": str(row.get("evidence") or "").strip()[:240],
         })
 
-    return {"checks": eval_checks, "linked_issues": eval_issues}
+    missing_checks = len(check_meta.keys() - seen_checks)
+    missing_issues = len(issue_meta.keys() - seen_issues)
+    missing = []
+    if missing_checks:
+        missing.append(f"{missing_checks} configured check result(s)")
+    if missing_issues:
+        missing.append(f"{missing_issues} linked issue assessment(s)")
+    return {
+        "checks": eval_checks,
+        "linked_issues": eval_issues,
+        "status": "failed" if missing else "done",
+        "reason": "missing valid results for " + " and ".join(missing) if missing else "",
+    }

@@ -15,6 +15,7 @@ import {
 } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
+import { PipelineStages } from "@/components/pipeline-stages";
 import {
   Badge,
   Button,
@@ -35,6 +36,7 @@ import {
   useAction,
 } from "@/components/ui";
 import { useApi, useQuery, type Run } from "@/lib/api";
+import { summarizePipeline, useLiveRun, useReviewSettled } from "@/lib/review-tracker";
 
 const STATUS_TONE: Record<string, "success" | "warning" | "danger" | "info" | "neutral"> = {
   succeeded: "success",
@@ -153,8 +155,10 @@ export default function RunsPage() {
   const [search, setSearch] = useState("");
   const [detail, setDetail] = useState<Run | null>(null);
   const [detailTab, setDetailTab] = useState<"logs" | "json">("logs");
-
+  // Keep the open run's stage checklist current while it is still working.
+  useReviewSettled(q.reload);
   const runs = q.data?.runs ?? [];
+  const liveRun = useLiveRun(api, detail?.run_id, runs.find((item) => item.run_id === detail?.run_id) ?? detail);
   const agentNames = q.data?.agentNames ?? new Map<string, string>();
   const approver = user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? "dashboard";
 
@@ -206,8 +210,10 @@ export default function RunsPage() {
 
   if (q.loading && !q.data) return <PageSkeleton cards={4} />;
 
-  const detailError = detail ? firstErrorDiagnostic(detail) : null;
-  const detailDuration = detail ? formatDuration(detail) : null;
+  // The dialog shows the freshest record of an open run, stage checklist included.
+  const shown = liveRun.run ?? detail;
+  const detailError = shown ? firstErrorDiagnostic(shown) : null;
+  const detailDuration = shown ? formatDuration(shown) : null;
 
   return (
     <div className="grid gap-5">
@@ -349,6 +355,7 @@ export default function RunsPage() {
                   <th className="px-2.5 py-2.5 font-medium">Commit</th>
                   <th className="px-2.5 py-2.5 font-medium">Agent</th>
                   <th className="px-2.5 py-2.5 font-medium">Status</th>
+                  <th className="px-2.5 py-2.5 font-medium">Passes</th>
                   <th className="px-2.5 py-2.5 font-medium">Findings</th>
                   <th className="px-2.5 py-2.5 font-medium">Created</th>
                   <th className="px-4 py-2.5 text-right font-medium">Actions</th>
@@ -412,6 +419,24 @@ export default function RunsPage() {
                           {r.status}
                         </StatusPill>
                       </td>
+                      <td className="px-2.5 py-3">
+                        {(() => {
+                          const passes = summarizePipeline(r.pipeline);
+                          if (!passes.total) return <span className="font-mono text-xs text-muted-foreground">—</span>;
+                          return (
+                            <span
+                              className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums"
+                              title={`${passes.done} done, ${passes.running} running, ${passes.failed} failed, ${passes.degraded} fallback, ${passes.skipped} skipped`}
+                            >
+                              <span className={passes.failed > 0 ? "font-medium text-destructive" : "text-foreground"}>
+                                {passes.done}/{passes.total}
+                              </span>
+                              {passes.failed > 0 && <Warning className="size-3 text-destructive" aria-hidden="true" />}
+                              {passes.running > 0 && <span className="text-info">live</span>}
+                            </span>
+                          );
+                        })()}
+                      </td>
                       <td className="px-2.5 py-3 font-mono text-xs tabular-nums text-muted-foreground">
                         {findingsCount !== null ? (
                           <span className={findingsCount > 0 ? "font-medium text-foreground" : undefined}>{findingsCount} found</span>
@@ -454,29 +479,29 @@ export default function RunsPage() {
       <Dialog
         open={!!detail}
         onClose={() => setDetail(null)}
-        title={detail ? `${detail.repo}#${detail.pr_number}` : "Run details"}
-        description={detail ? `Run ${detail.run_id} (${agentNames.get(detail.agent_id) ?? detail.agent_id})` : undefined}
+        title={shown ? `${shown.repo}#${shown.pr_number}` : "Run details"}
+        description={shown ? `Run ${shown.run_id} (${agentNames.get(shown.agent_id) ?? shown.agent_id})` : undefined}
         wide
       >
-        {detail && (
+        {shown && (
           <div className="grid gap-4">
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
                 <p className="text-[11px] text-muted-foreground">Status</p>
                 <div className="mt-1.5">
                   <StatusPill
-                    tone={STATUS_TONE[detail.status] ?? "neutral"}
-                    pulse={bucketStatus(detail.status) === "running" || bucketStatus(detail.status) === "queued"}
+                    tone={STATUS_TONE[shown.status] ?? "neutral"}
+                    pulse={bucketStatus(shown.status) === "running" || bucketStatus(shown.status) === "queued"}
                   >
-                    {detail.status}
+                    {shown.status}
                   </StatusPill>
                 </div>
               </div>
               <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
                 <p className="text-[11px] text-muted-foreground">Commit</p>
                 <div className="mt-1.5">
-                  {detail.sha ? (
-                    <CodeChip copyText={String(detail.sha)}>{String(detail.sha).slice(0, 10)}</CodeChip>
+                  {shown.sha ? (
+                    <CodeChip copyText={String(shown.sha)}>{String(shown.sha).slice(0, 10)}</CodeChip>
                   ) : (
                     <span className="font-mono text-xs font-medium text-muted-foreground">—</span>
                   )}
@@ -484,20 +509,22 @@ export default function RunsPage() {
               </div>
               <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
                 <p className="text-[11px] text-muted-foreground">Action</p>
-                <p className="mt-1.5 truncate font-mono text-xs font-medium text-foreground">{detail.action || "—"}</p>
+                <p className="mt-1.5 truncate font-mono text-xs font-medium text-foreground">{shown.action || "—"}</p>
               </div>
               <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
                 <p className="text-[11px] text-muted-foreground">Created</p>
-                <p className="mt-1.5 font-mono text-xs font-medium tabular-nums text-foreground" title={detail.created_at}>
-                  {relTime(detail.created_at)}
+                <p className="mt-1.5 font-mono text-xs font-medium tabular-nums text-foreground" title={shown.created_at}>
+                  {relTime(shown.created_at)}
                   {detailDuration ? ` (${detailDuration})` : ""}
                 </p>
               </div>
             </div>
 
-            {(detail.design_review || detail.design_coverage) && <DesignRunDetails run={detail} />}
+            {(shown.design_review || shown.design_coverage) && <DesignRunDetails run={shown} />}
 
-            {detailError && bucketStatus(detail.status) === "failed" && (
+            {shown.pipeline && <PipelineStages pipeline={shown.pipeline} live={liveRun.live} embedded />}
+
+            {detailError && bucketStatus(shown.status) === "failed" && (
               <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
                 <Warning className="mt-0.5 size-4 shrink-0" />
                 <div className="min-w-0">
@@ -512,23 +539,23 @@ export default function RunsPage() {
                 value={detailTab}
                 onChange={setDetailTab}
                 items={[
-                  { value: "logs", label: "Execution logs", count: detail.logs?.length ?? 0 },
+                  { value: "logs", label: "Execution logs", count: shown.logs?.length ?? 0 },
                   { value: "json", label: "Raw JSON" },
                 ]}
               />
               <div className="flex flex-wrap items-center gap-1.5">
-                {detail.status === "queued" && (
-                  <Button size="xs" busy={busy === detail.run_id} onClick={() => void approveSingle(detail)}>
+                {shown.status === "queued" && (
+                  <Button size="xs" busy={busy === shown.run_id} onClick={() => void approveSingle(shown)}>
                     Approve run
                   </Button>
                 )}
-                <a href={`https://github.com/${detail.repo}/pull/${detail.pr_number}`} target="_blank" rel="noreferrer">
+                <a href={`https://github.com/${shown.repo}/pull/${shown.pr_number}`} target="_blank" rel="noreferrer">
                   <Button size="xs" variant="outline">
                     GitHub PR <ArrowSquareOut />
                   </Button>
                 </a>
                 <CopyButton
-                  text={detailTab === "logs" ? (detail.logs ?? []).join("\n") : JSON.stringify(detail, null, 2)}
+                  text={detailTab === "logs" ? (shown.logs ?? []).join("\n") : JSON.stringify(shown, null, 2)}
                   label={detailTab === "logs" ? "Copy logs" : "Copy JSON"}
                   size="xs"
                 />
@@ -536,9 +563,9 @@ export default function RunsPage() {
             </div>
 
             {detailTab === "logs" ? (
-              detail.logs?.length ? (
+              shown.logs?.length ? (
                 <div className="max-h-[50vh] overflow-auto rounded-lg border border-border bg-surface-subtle py-2 font-mono text-xs">
-                  {detail.logs.map((line, idx) => {
+                  {shown.logs.map((line, idx) => {
                     const isErr = /error|failed|aborting|exception|traceback/i.test(line);
                     const isWarn = !isErr && /warn|skip|retry|fallback/i.test(line);
                     return (
@@ -563,7 +590,7 @@ export default function RunsPage() {
               )
             ) : (
               <pre className="max-h-[50vh] overflow-auto rounded-lg border border-border bg-surface-subtle p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground/90">
-                {JSON.stringify(detail, null, 2)}
+                {JSON.stringify(shown, null, 2)}
               </pre>
             )}
           </div>

@@ -126,6 +126,10 @@ def test_classify_paths_scores_security_workflow_and_db():
 def test_classify_paths_docs_only_never_raises_risk():
     # A docs/test-only PR is not a security surface no matter how many files it touches.
     assert specialists.classify_paths(["docs/a.md", "README.md", "tests/test_a.py"])[0] == "low"  # nosec B101
+    for paths in (["docs/security.md"], ["docs/security.md", "tests/test_workflow.py"]):
+        band, flags = specialists.classify_paths(paths)
+        assert band == "low"  # nosec B101
+        assert {"docs", "security_sensitive"} <= flags  # nosec B101
 
 
 def test_focus_roles_reflect_diff_even_without_budget():

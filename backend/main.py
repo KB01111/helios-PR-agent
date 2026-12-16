@@ -1305,10 +1305,13 @@ async def _run_manual_review_for_pr(
         result = await ReviewOnlyProvider().run(cfg, pr_ctx)
     except Exception as exc:
         log.exception("manual review failed for %s#%d: %s", repo, pr_number, exc)
+        current = await store.arget_json(f"run:{run_id}")
+        if isinstance(current, dict):
+            record.update(current)
         record.update({
             "status": "failed",
             "finished_at": _now_iso(),
-            "logs": [f"ERROR: {type(exc).__name__}: {exc}"],
+            "logs": [*(record.get("logs") or []), f"ERROR: {type(exc).__name__}: {exc}"],
         })
         await store.arset_json(f"run:{run_id}", record)
         return {
@@ -1330,6 +1333,9 @@ async def _run_manual_review_for_pr(
     walkthrough = result.get("walkthrough") if isinstance(result.get("walkthrough"), dict) else None
     readiness = result.get("readiness") if isinstance(result.get("readiness"), dict) else None
     specialists = result.get("specialists") if isinstance(result.get("specialists"), dict) else None
+    current = await store.arget_json(f"run:{run_id}")
+    if isinstance(current, dict):
+        record.update(current)
     record.update({
         "status": result.get("status", "completed"),
         "provider": result.get("provider", "review_only"),
@@ -1342,10 +1348,12 @@ async def _run_manual_review_for_pr(
         "walkthrough": walkthrough,
         "readiness": readiness,
         "finished_at": _now_iso(),
-        "logs": [str(item) for item in result_logs],
+        "logs": [str(item) for item in [*(record.get("logs") or []), *result_logs]],
     })
     if specialists is not None:
         record["specialists"] = specialists
+    if isinstance(result.get("pipeline"), dict):
+        record["pipeline"] = result["pipeline"]
     await store.arset_json(f"run:{run_id}", record)
     return {
         "status": record["status"],
@@ -1755,6 +1763,10 @@ def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> 
             patch["design_review"] = result["design_review"]
         if isinstance(result.get("specialists"), dict):
             patch["specialists"] = result["specialists"]
+        if isinstance(result.get("pipeline"), dict):
+            # Per-stage status for the review passes (the live record is written
+            # as they run; this guarantees the terminal state survives).
+            patch["pipeline"] = result["pipeline"]
         if isinstance(result.get("impeccable_review"), dict):
             patch["impeccable_review"] = result["impeccable_review"]
         if isinstance(result.get("screenshots"), list):
@@ -6012,6 +6024,7 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
     # Latest runs for this PR: walkthrough (code review) + design add-on.
     walkthrough: dict[str, Any] | None = None
     latest_design_run: dict[str, Any] | None = None
+    latest_code_review_run: dict[str, Any] | None = None
     try:
         keys = await store.arkeys("run:*")
         records = [r for r in await store.arget_json_many(keys) if isinstance(r, dict)]
@@ -6029,14 +6042,18 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
         pr_runs = [r for r in pr_runs if _run_visible(_detail_ctx, r, _visible)]
     pr_runs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
     for rec in pr_runs:
-        if walkthrough is None and isinstance(rec.get("walkthrough"), dict):
-            walkthrough = rec["walkthrough"]
-        if latest_design_run is None and (
+        if (
             str(rec.get("agent_kind") or "").lower() == "design"
             or isinstance(rec.get("design_review"), dict)
             or rec.get("screenshots")
         ):
-            latest_design_run = rec
+            if latest_design_run is None:
+                latest_design_run = rec
+        elif not dm.is_addon_kind(rec.get("agent_kind")):
+            if latest_code_review_run is None:
+                latest_code_review_run = rec
+            if walkthrough is None and isinstance(rec.get("walkthrough"), dict):
+                walkthrough = rec["walkthrough"]
         if walkthrough is not None and latest_design_run is not None:
             break
     try:
@@ -6054,6 +6071,7 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
         "readiness": readiness,
         "walkthrough": walkthrough,
         "latest_design_run": latest_design_run,
+        "latest_code_review_run": latest_code_review_run,
         "latest_run": pr_runs[0] if pr_runs else None,
         "fixes": fixes,
         "activity": activity,

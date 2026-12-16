@@ -144,7 +144,7 @@ def specialist_budget(batches: Sequence[str]) -> tuple[str, list[str]]:
     if len(batches) == 1:
         return batches[0], []
     return batches[0], [
-        f"specialist passes reviewed 1 of {len(batches)} diff batches (highest risk first)"
+        f"specialist passes were scoped to 1 of {len(batches)} diff batches (highest risk first)"
     ]
 
 
