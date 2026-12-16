@@ -36,6 +36,16 @@ export function extractValidDiffLines(patch: string | undefined): Set<number> {
   return valid;
 }
 
+function formatVerificationStatus(finding: ReviewFinding): string | null {
+  if (finding.verified === true && finding.verification) {
+    return `**Verified against the code:** ${finding.verification}`;
+  }
+  if (finding.verified === false) {
+    return "_Not verified: the verifier did not confirm this finding, so it cannot block merge._";
+  }
+  return null;
+}
+
 function formatFindingBody(finding: ReviewFinding): string {
   const parts: string[] = [];
   const meta: string[] = [SEVERITY_BADGE[finding.severity]];
@@ -49,10 +59,9 @@ function formatFindingBody(finding: ReviewFinding): string {
   if (finding.evidence) {
     parts.push("", `**Evidence:** ${finding.evidence}`);
   }
-  if (finding.verified === true && finding.verification) {
-    parts.push("", `**Verified against the code:** ${finding.verification}`);
-  } else if (finding.verified === false) {
-    parts.push("", "_Not verified: the verifier was unavailable, so this finding cannot block merge._");
+  const verificationStatus = formatVerificationStatus(finding);
+  if (verificationStatus) {
+    parts.push("", verificationStatus);
   }
   if (finding.recommendation) {
     parts.push("", `**Recommendation:** ${finding.recommendation}`);
@@ -142,6 +151,8 @@ export async function publishPullRequestReview(
       const loc = f.file ? `\`${f.file}${f.line ? `:${f.line}` : ""}\` — ` : "";
       bodyLines.push(`- ${SEVERITY_BADGE[f.severity]} ${loc}${f.description}`);
       if (f.evidence) bodyLines.push(`  - *Evidence:* ${f.evidence}`);
+      const verificationStatus = formatVerificationStatus(f);
+      if (verificationStatus) bodyLines.push(`  - ${verificationStatus}`);
       if (f.recommendation) bodyLines.push(`  - *Recommendation:* ${f.recommendation}`);
     }
   }

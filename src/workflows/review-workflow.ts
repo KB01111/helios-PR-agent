@@ -11,9 +11,9 @@ import { evaluateMergeGate } from "../review/merge-gate";
 import { verifyFindingsAdversarially } from "../review/verifier";
 import { runAgentReview } from "../robin/agent-review";
 import { annotateDiffWithLineNumbers } from "../robin/diff-annotate";
-import { filterDiff } from "../robin/diff-filter";
+import { DEFAULT_SKIP_PATH_PATTERNS, filterDiff, shouldSkipPath } from "../robin/diff-filter";
 import { isToolsUnsupportedError } from "../robin/llm-retry";
-import { ReviewParser, type StructuredReview } from "../robin/review-parser";
+import { ReviewParser, type ReviewFinding, type StructuredReview } from "../robin/review-parser";
 import { ReviewToolbox } from "../robin/review-tools";
 import { getReviewPrompt } from "../robin/prompts/review-prompts";
 import * as core from "../robin/logger";
@@ -365,15 +365,38 @@ export class PrReviewWorkflow extends WorkflowEntrypoint<Env, ReviewWorkflowPara
             const notes: string[] = [];
 
             if (candidateCount > 0 && !verifierEnabled) {
+              const markUnverified = (items: ReviewFinding[]) => items.map((f) => ({ ...f, verified: false }));
+              review = {
+                ...analysis.parsed,
+                high: markUnverified(analysis.parsed.high),
+                medium: markUnverified(analysis.parsed.medium),
+                low: markUnverified(analysis.parsed.low),
+                suggestions: markUnverified(analysis.parsed.suggestions),
+              };
               notes.push("Evidence verifier is disabled: findings are unverified and cannot block merge.");
             } else if (candidateCount > 0) {
-              const token = await resolveGitHubToken(this.env, owner, repo, installationId);
-              const github = new GitHubClient(token);
+              let loadFile: ((path: string) => Promise<string | null>) | undefined;
+              try {
+                const token = await resolveGitHubToken(this.env, owner, repo, installationId);
+                const github = new GitHubClient(token);
+                const skipPatterns = [...DEFAULT_SKIP_PATH_PATTERNS, ...profile.ignorePatterns];
+                const allowedPaths = new Set(
+                  contextPack.changedPaths.filter((p) => !shouldSkipPath(p, skipPatterns)),
+                );
+                loadFile = (path) =>
+                  allowedPaths.has(path)
+                    ? github.getFileContent(owner, repo, path, pr.headSha)
+                    : Promise.resolve(null);
+              } catch (err) {
+                core.warning(
+                  `Evidence Verifier could not acquire GitHub token (${err instanceof Error ? err.message : String(err)}); verifying against diff only.`,
+                );
+              }
               const chain = buildProviderChain(this.env, profile.llm);
               const llm = new FallbackLlmClient(chain);
               const verified = await verifyFindingsAdversarially(llm, analysis.parsed, annotatedDiff, {
                 pr: { title: pr.title, body: pr.body },
-                loadFile: (path) => github.getFileContent(owner, repo, path, pr.headSha),
+                loadFile,
               });
               review = verified.review;
               prunedCount = verified.prunedCount;
