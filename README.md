@@ -16,8 +16,8 @@ Cloudflare Workers multi-repo AI PR review agent forked from [`antongulin/robin`
   - Virtual RepoFS tools (`read_file`, `grep`, `list_files`, `search_project_knowledge`, `search_microsoft_learn`) — investigates the codebase without executing untrusted PR code.
 - **Helios Guardian Verification Pipeline:**
   - Path-based **Specialist Routing** (activates Win32, Xbox Manifest, GPU, Concurrency/SQLite, UWP, PowerShell, Security, or Rust lenses only when relevant files change).
-  - **Adversarial Evidence Verifier** pass that challenges high/medium findings before posting.
-  - Deterministic **`PASS` / `REVIEW` / `BLOCK` Merge Gate** emitted as a GitHub Check Run alongside inline comments.
+  - **Adversarial Evidence Verifier** that fact-checks *every* finding (high, medium, low, suggestion) against the real files at the PR head, not just the diff, with the PR description as scope. Only findings it CONFIRMS are posted as verified; REFUTED and UNVERIFIABLE ones are dropped. Findings whose suggested fix is already the code in the file are dropped without a model call. See [Review accuracy](docs/REVIEW-ACCURACY.md).
+  - Deterministic **`PASS` / `REVIEW` / `BLOCK` Merge Gate** emitted as a GitHub Check Run alongside inline comments. Only *verified* findings can `BLOCK`; output from the free fallback router is advisory and never blocks.
 - **One-Click GitHub App & Auto-Updates:** Visit `/setup/github-app` on your live Worker to create your private GitHub App (`Helios PR Guardian`). Installing the App on any repo automatically registers it in D1 and indexes it into Vectorize; renaming a repo (`repository.renamed`) or pushing to its default branch updates the index automatically.
 - **Multi-Repo Ready:** Pre-loaded with `KB01111/helios`; register future repos automatically by installing the GitHub App, via `POST /admin/repos`, `src/config/repos.ts`, or in-repo `.github/pr-agent.yml`.
 

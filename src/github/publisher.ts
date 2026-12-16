@@ -49,6 +49,11 @@ function formatFindingBody(finding: ReviewFinding): string {
   if (finding.evidence) {
     parts.push("", `**Evidence:** ${finding.evidence}`);
   }
+  if (finding.verified === true && finding.verification) {
+    parts.push("", `**Verified against the code:** ${finding.verification}`);
+  } else if (finding.verified === false) {
+    parts.push("", "_Not verified: the verifier was unavailable, so this finding cannot block merge._");
+  }
   if (finding.recommendation) {
     parts.push("", `**Recommendation:** ${finding.recommendation}`);
   }
@@ -73,6 +78,8 @@ export interface PublishReviewParams {
   specialists: string[];
   prunedCount: number;
   agentStats?: { turns: number; toolCalls: number };
+  /** Plain-text lines shown under the summary table (verifier outage, advisory provider, ...). */
+  notes?: string[];
 }
 
 export async function publishPullRequestReview(
@@ -124,6 +131,10 @@ export async function publishPullRequestReview(
     `| ---: | ---: | ---: | ---: | ---: |`,
     `| ${params.review.high.length} | ${params.review.medium.length} | ${params.review.low.length} | ${params.review.suggestions.length} | ${params.prunedCount} |`,
   ];
+
+  if (params.notes && params.notes.length > 0) {
+    bodyLines.push("", ...params.notes.map((note) => `> ${note}`));
+  }
 
   if (unanchoredFindings.length > 0) {
     bodyLines.push("", "### General / File-Level Findings", "");

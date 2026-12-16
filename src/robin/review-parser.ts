@@ -22,6 +22,14 @@ export interface ReviewFinding {
   codeSnippet?: string;
   /** Exact replacement text for new-file lines startLine..line, posted as a GitHub suggested change. */
   suggestion?: string;
+  /**
+   * Set only by the evidence verifier, never read from model output: `true` when an independent
+   * pass confirmed the claim against the code at the PR head, `false` when verification was not
+   * possible (outage), undefined when no verification ran. Only verified findings can block a merge.
+   */
+  verified?: boolean;
+  /** The verifier's one-sentence justification, citing the lines it checked. */
+  verification?: string;
 }
 
 export interface StructuredReview {
