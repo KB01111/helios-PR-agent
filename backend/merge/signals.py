@@ -510,6 +510,7 @@ def _analyze_diff_files(
 
     has_source = False
     has_test = False
+    tests_unknown = False
     for item in files:
         if not isinstance(item, dict):
             continue
@@ -517,13 +518,106 @@ def _analyze_diff_files(
         if not path:
             continue
         kind = decider._kind(path)
+        ext = decider._ext(path)
         if kind == "test":
             has_test = True
-        elif kind in ("source", "ui") or (
-            kind == "sensitive" and decider._ext(path) in _CODE_EXTS
+        elif kind in ("source", "ui") or (kind == "other" and ext in _INLINE_TEST_EXTS) or (
+            kind == "sensitive" and ext in _CODE_EXTS | _INLINE_TEST_EXTS
         ):
             has_source = True
-    return safety_flagged, (has_source and not has_test)
+            # Many languages keep tests in the same file as the code (Rust
+            # `#[cfg(test)] mod tests`, Zig `test "..."`, D `unittest`, Python
+            # doctests). A path check alone calls those PRs "untested".
+            patch = item.get("patch")
+            if isinstance(patch, str) and patch:
+                if _patch_touches_inline_tests(patch):
+                    has_test = True
+            elif ext in _INLINE_TEST_EXTS:
+                # GitHub omits ``patch`` for large diffs; we cannot tell, so do
+                # not assert that tests are missing.
+                tests_unknown = True
+    return safety_flagged, (has_source and not has_test and not tests_unknown)
+
+
+# Languages whose tests conventionally live inline in the source file.
+_INLINE_TEST_EXTS = frozenset({".rs", ".zig", ".d"})
+_RUST_TEST_ATTR_RE = re.compile(
+    r"^\s*#\[\s*(?:test|tokio::test|async_std::test|rstest|test_case|proptest|quickcheck)\b"
+)
+_RUST_FN_RE = re.compile(r"^\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe|const)\s+)*fn\s")
+_DOCTEST_RE = re.compile(r"^(\s*)>>>\s")
+# Markers of test code inside a source file, matched against changed lines and
+# hunk headers (git puts the enclosing scope, e.g. ``mod tests {``, after ``@@``).
+_TEST_BLOCK_RE = re.compile(
+    r"\bmod\s+tests?\b"
+    r"|\bproptest!\s*\{"
+    r"|^\s*test\s+\"[^\"]*\"\s*\{"  # Zig
+    r"|^\s*unittest\s*\{"  # D
+)
+_CFG_TEST_RE = re.compile(r"#\[\s*cfg\(\s*test\s*\)\s*\]")
+# Ignore braces in ordinary string/character literals and line comments.
+_NON_BRACE_CODE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|//.*''')
+
+
+def _diff_side_touches_inline_tests(lines: list[str], change: str) -> bool:
+    in_hunk = False
+    depth = 0
+    pending_attr = pending_body = False
+    doctest_indent = None
+    for line in lines:
+        if line.startswith("@@"):
+            scope = line.split("@@", 2)[-1].strip()
+            in_hunk = True
+            depth = int(bool(_TEST_BLOCK_RE.search(scope) and "{" in scope and "}" not in scope))
+            pending_attr = pending_body = False
+            doctest_indent = None
+            continue
+        if not in_hunk or line[:1] not in (" ", change):
+            continue
+        code = line[1:]
+        stripped = code.strip()
+        prompt = _DOCTEST_RE.match(code)
+        attr = _RUST_TEST_ATTR_RE.match(code)
+        block = _TEST_BLOCK_RE.search(code)
+        if prompt:
+            doctest_indent = len(prompt[1])
+        elif doctest_indent is not None and (
+            not stripped or len(code) - len(code.lstrip()) < doctest_indent
+            or stripped.startswith(('"""', "'''"))
+        ):
+            doctest_indent = None
+        if line[0] == change and (
+            depth or doctest_indent is not None or attr or block or _CFG_TEST_RE.search(code)
+        ):
+            return True
+        if doctest_indent is not None and stripped.endswith(('"""', "'''")):
+            doctest_indent = None
+
+        if attr:
+            pending_attr = True
+        elif pending_attr and stripped and not stripped.startswith(("#[", "//")):
+            pending_body = bool(_RUST_FN_RE.match(code))
+            pending_attr = False
+            if pending_body and line[0] == change:
+                return True
+        if block:
+            pending_body = True
+        if depth or pending_body:
+            braces = _NON_BRACE_CODE_RE.sub("", code)
+            if pending_body and "{" in braces:
+                pending_body = False
+                if line[0] == change:
+                    return True
+            elif pending_body and braces.rstrip().endswith(";"):
+                pending_body = False
+            depth = max(0, depth + braces.count("{") - braces.count("}"))
+    return False
+
+
+def _patch_touches_inline_tests(patch: str) -> bool:
+    """Check old and new hunk lines independently so scopes cannot cross sides."""
+    lines = patch.splitlines()
+    return any(_diff_side_touches_inline_tests(lines, change) for change in ("+", "-"))
 
 
 def _has_next_link(resp: Any) -> bool | None:

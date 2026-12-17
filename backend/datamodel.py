@@ -397,6 +397,9 @@ class Finding(BaseModel):
     learning_ids: list[str] = Field(default_factory=list)
     # Verbatim diff code the claim rests on; checked against the diff in Pass C.
     evidence: str | None = Field(default=None, max_length=2000)
+    # Concrete input/state -> wrong outcome. An LLM finding that cannot name one
+    # is an observation, not a defect, and is not posted.
+    failure_scenario: str | None = Field(default=None, max_length=1000)
 
 
 def _normalize_code(span: str) -> str:

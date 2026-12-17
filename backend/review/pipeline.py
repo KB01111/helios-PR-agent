@@ -66,6 +66,46 @@ PROFILE_THRESHOLDS: dict[str, dict[str, Any]] = {
     "assertive": {"min_confidence": 0.50, "max_nits": 6, "drop_style_nits": False},
 }
 
+# Chill reviews are for defects. Low-severity LLM comments in these categories
+# ("hard-coded threshold", "consider extracting a helper", "add a test") are
+# the noise authors learn to ignore, so chill drops them outright.
+_CHILL_LOW_VALUE_CATEGORIES = frozenset({"style", "maintainability", "docs", "test"})
+_LOW_SEVERITIES = frozenset({"nit", "minor"})
+# Categories where a finding must name a concrete trigger to be a defect.
+_SCENARIO_CATEGORIES = frozenset({"bug", "security", "perf"})
+_NO_SCENARIO_MIN_CONFIDENCE = 0.85
+
+# Standalone conclusions that leave no claim for Pass D to verify.
+_NON_ACTIONABLE_RE = re.compile(
+    r"(?:no\s+(?:actual\s+|real\s+)?(?:bug|issue|problem|defect)s?(?:\s+(?:here|exists?|found|present))?"
+    r"|not\s+(?:actually\s+)?a\s+(?:bug|defect|real\s+issue)"
+    r"|no\s+(?:code\s+)?(?:change|action|fix)(?:s)?\s+(?:is\s+)?(?:needed|required|necessary)"
+    r"|(?:this\s+)?(?:is|looks|appears|seems)\s+(?:to\s+be\s+)?(?:correct|fine|safe|ok(?:ay)?)\s+as\s+(?:written|is|implemented)"
+    r"|(?:this\s+)?works\s+as\s+intended)[.!]?",
+    re.IGNORECASE,
+)
+
+
+def is_low_value_finding(finding: dict[str, Any] | dm.Finding, profile: str) -> bool:
+    """True for LLM findings the chill profile never posts (low-severity polish)."""
+    get = finding.get if isinstance(finding, dict) else (lambda k, d=None: getattr(finding, k, d))
+    if str(get("source") or "llm") != "llm":
+        return False
+    if (profile or "chill").strip().lower() != "chill":
+        return False
+    return str(get("severity") or "") in _LOW_SEVERITIES and str(get("category") or "") in _CHILL_LOW_VALUE_CATEGORIES
+
+
+def is_non_actionable_finding(finding: dict[str, Any] | dm.Finding) -> bool:
+    """True when an LLM finding says, in its own words, that nothing needs fixing."""
+    get = finding.get if isinstance(finding, dict) else (lambda k, d=None: getattr(finding, k, d))
+    if str(get("source") or "llm") != "llm":
+        return False
+    if any(str(get(k) or "").strip() for k in ("failure_scenario", "suggestion_patch")):
+        return False
+    fields = [text for k in ("title", "body") if (text := str(get(k) or "").strip())]
+    return bool(fields) and all(_NON_ACTIONABLE_RE.fullmatch(text) for text in fields)
+
 # Role-specific review guidance. The roles mirror ``workflow.specialists``
 # (``REVIEW_PASS_ROLES``): the same paragraphs are injected into the single
 # general Pass B prompt for every relevant role, and a specialist pass is the
@@ -908,6 +948,13 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         raw_evidence = "\n".join(str(x) for x in raw_evidence)
     evidence = str(raw_evidence)[:2000] if isinstance(raw_evidence, str) and raw_evidence.strip() else None
 
+    raw_scenario = raw.get("failure_scenario")
+    failure_scenario = (
+        str(raw_scenario).strip()[:1000]
+        if isinstance(raw_scenario, str) and raw_scenario.strip()
+        else None
+    )
+
     raw_lids = raw.get("learning_ids") or []
     learning_ids: list[str] = []
     if isinstance(raw_lids, (str, int)):
@@ -934,6 +981,7 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
             state="open",
             learning_ids=learning_ids,
             evidence=evidence,
+            failure_scenario=failure_scenario,
         )
     except Exception:
         return None
@@ -1011,6 +1059,7 @@ async def generate_findings(
             '"category": "bug|security|perf|maintainability|style|test|docs", '
             '"title": "Short specific title", "body": "Concrete impact & explanation", '
             '"evidence": "the exact diff line(s) the claim rests on, copied verbatim without [R..] prefixes", '
+            '"failure_scenario": "concrete input/state -> observable wrong result, e.g. \'empty `items` -> index panic at L42\'", '
             '"suggestion_patch": "exact replacement code for start_line..end_line or null (NO markdown fences)", '
             '"confidence": 0.85, "learning_ids": []}]}\n'
             "Strict accuracy rules:\n"
@@ -1029,7 +1078,17 @@ async def generate_findings(
             "event handling), search the diff for it. If it is present anywhere in the shown code, do not report it. "
             "Do not claim how a library, OS API or framework behaves unless the diff itself shows it.\n"
             "8. Do not report intentional behaviour, style preferences, refactors, or requests for more tests as bugs.\n"
-            "9. If no real issues exist, return `{\"findings\": []}`."
+            "9. Every finding must be an actionable defect the author should change. Never emit a finding whose "
+            "conclusion is that the code is correct, safe, or needs no change (e.g. \"race analysis: no bug\", "
+            "\"this is fine but…\"), and never emit walkthroughs, observations, or FYIs as findings.\n"
+            "10. `failure_scenario` is REQUIRED for bug/security/perf findings: the concrete input or state that "
+            "triggers the problem and the observable wrong result. Before writing it, check that the triggering "
+            "state is actually reachable given the code shown (e.g. a filtered list can never be longer than the list "
+            "it was filtered from; a value checked a few lines earlier cannot be null). If you cannot name a "
+            "reachable trigger, do not report the finding.\n"
+            "11. Severity must match the real impact you can demonstrate, not the worst case you can imagine. "
+            "Wasted work or redundant I/O with no wrong output is `perf`/`minor`, not a correctness bug.\n"
+            "12. If no real issues exist, return `{\"findings\": []}`. An empty review is a good review."
         ),
     ]
 
@@ -1289,6 +1348,9 @@ def verify_and_filter_findings(
         "dropped_nit_cap",
         "dropped_style_nit",
         "dropped_ungrounded",
+        "dropped_low_value",
+        "dropped_non_actionable",
+        "dropped_no_scenario",
         "kept",
     ):
         counters.setdefault(k, 0)
@@ -1399,6 +1461,26 @@ def verify_and_filter_findings(
         if drop_style_nits and coerced.severity == "nit" and coerced.category == "style":
             counters["dropped_style_nit"] += 1
             continue
+        if is_low_value_finding(coerced, prof):
+            counters["dropped_low_value"] += 1
+            continue
+        if is_non_actionable_finding(coerced):
+            counters["dropped_non_actionable"] += 1
+            continue
+        # The real publish path (require_evidence) also wants a concrete
+        # trigger for defect categories: "analysis" with no reachable failure
+        # is not a review comment. Only very confident findings may omit it
+        # (Pass D then has to establish the trigger itself).
+        if (
+            require_evidence
+            and coerced.source == "llm"
+            and coerced.category in _SCENARIO_CATEGORIES
+            and coerced.severity != "nit"
+            and not (coerced.failure_scenario or "").strip()
+            and conf_value < _NO_SCENARIO_MIN_CONFIDENCE
+        ):
+            counters["dropped_no_scenario"] += 1
+            continue
         # A quote that is not in the diff proves the model described code it
         # imagined. A missing quote is tolerated here; Pass D fact-checks it.
         if (
@@ -1428,6 +1510,7 @@ def verify_and_filter_findings(
             "state": "open",
             "learning_ids": list(coerced.learning_ids),
             "evidence": coerced.evidence,
+            "failure_scenario": coerced.failure_scenario,
             "code_span": str(code_span or "")[:8000],
             "fingerprint": fp,
         }
@@ -1482,7 +1565,14 @@ def select_finding_batch(
     tool_slots: set[tuple[str, int, str]] = set()
     nit_count = 0
 
+    stats.setdefault("dropped_low_value", 0)
+    stats.setdefault("dropped_duplicate", 0)
+    stats.setdefault("dropped_nit_cap", 0)
     for item in candidates:
+        # Pass D can downgrade an overstated severity; re-check the profile bar.
+        if is_low_value_finding(item, prof):
+            stats["dropped_low_value"] += 1
+            continue
         fp = item["fingerprint"]
         if fp in seen_batch_fps:
             stats["dropped_duplicate"] += 1
