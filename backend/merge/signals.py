@@ -510,6 +510,7 @@ def _analyze_diff_files(
 
     has_source = False
     has_test = False
+    tests_unknown = False
     for item in files:
         if not isinstance(item, dict):
             continue
@@ -523,7 +524,49 @@ def _analyze_diff_files(
             kind == "sensitive" and decider._ext(path) in _CODE_EXTS
         ):
             has_source = True
-    return safety_flagged, (has_source and not has_test)
+            # Many languages keep tests in the same file as the code (Rust
+            # `#[cfg(test)] mod tests`, Zig `test "..."`, D `unittest`, Python
+            # doctests). A path check alone calls those PRs "untested".
+            patch = item.get("patch")
+            if isinstance(patch, str) and patch:
+                if _patch_touches_inline_tests(patch):
+                    has_test = True
+            elif decider._ext(path) in _INLINE_TEST_EXTS:
+                # GitHub omits ``patch`` for large diffs; we cannot tell, so do
+                # not assert that tests are missing.
+                tests_unknown = True
+    return safety_flagged, (has_source and not has_test and not tests_unknown)
+
+
+# Languages whose tests conventionally live inline in the source file.
+_INLINE_TEST_EXTS = frozenset({".rs", ".zig", ".d"})
+# Markers of test code inside a source file, matched against changed lines and
+# hunk headers (git puts the enclosing scope, e.g. ``mod tests {``, after ``@@``).
+_INLINE_TEST_RE = re.compile(
+    r"#\[\s*(?:cfg\(\s*test\s*\)|test|tokio::test|async_std::test|rstest|test_case|proptest|quickcheck)\b"
+    r"|\bmod\s+tests?\b"
+    r"|\bproptest!\s*\{"
+    r"|^\s*test\s+\"[^\"]*\"\s*\{"  # Zig
+    r"|^\s*unittest\s*\{"  # D
+    r"|^\s*>>>\s"  # Python doctest
+)
+
+
+def _patch_touches_inline_tests(patch: str) -> bool:
+    """True when a unified-diff ``patch`` adds/removes test code or edits inside a test scope."""
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            # "@@ -a,b +c,d @@ <enclosing scope>"
+            _, _, scope = line.partition("@@")
+            _, _, scope = scope.partition("@@")
+            if scope and _INLINE_TEST_RE.search(scope.strip()):
+                return True
+            continue
+        if line.startswith(("+++", "---")):
+            continue
+        if line[:1] in ("+", "-") and _INLINE_TEST_RE.search(line[1:]):
+            return True
+    return False
 
 
 def _has_next_link(resp: Any) -> bool | None:

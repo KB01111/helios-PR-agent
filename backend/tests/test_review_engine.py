@@ -1104,15 +1104,18 @@ def test_pass_c_verifier_hallucinations_fences_profiles_dismissals_and_fingerpri
         existing_findings=existing_findings,
         stats=chill_stats,
     )
-    assert [f["title"] for f in chill_kept] == ["SQL injection", "Nit one", "Nit two"]
+    # Chill never posts low-severity maintainability comments.
+    assert [f["title"] for f in chill_kept] == ["SQL injection"]
     # Fence stripped cleanly while preserving 4-space indentation
     assert chill_kept[0]["suggestion_patch"] == "    db.execute('SELECT * FROM tokens WHERE val = %s', (token,))"
     assert chill_kept[0]["fingerprint"]
     assert chill_stats["dropped_out_of_diff"] == 3
     assert chill_stats["dropped_low_confidence"] == 1
-    assert chill_stats["dropped_dismissed"] == 1
-    assert chill_stats["dropped_duplicate"] == 1
-    assert chill_stats["dropped_nit_cap"] == 1
+    # The dismissed docstring finding and the duplicate are also low-value
+    # maintainability comments, so chill drops them before those checks run.
+    assert chill_stats["dropped_low_value"] == 5
+    assert chill_stats["dropped_dismissed"] == 0 and chill_stats["dropped_duplicate"] == 0
+    assert chill_stats["dropped_nit_cap"] == 0
 
     # Assertive keeps the 0.60-confidence major AND all 3 nits (cap 6)
     assertive_kept = verify_and_filter_findings(

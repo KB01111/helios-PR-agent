@@ -608,6 +608,9 @@ def format_inline_comment(finding: dict[str, Any]) -> str:
     parts: list[str] = [f"{badge} · `{category}` — **{title}**"]
     if body:
         parts.append(body)
+    scenario = str(finding.get("failure_scenario") or "").strip()
+    if scenario and scenario.lower() not in body.lower():
+        parts.append(f"**When it breaks:** {' '.join(scenario.split())}")
     if isinstance(patch, str) and patch.strip():
         parts.append(_suggestion_fence(patch))
     if learning_ids:

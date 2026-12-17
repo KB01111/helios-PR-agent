@@ -33,6 +33,7 @@ def _finding(**kw):
         "file": "src/live.rs", "start_line": 95, "end_line": 95, "side": "RIGHT",
         "severity": "major", "category": "bug", "title": "Texture upscales small images",
         "body": "scale is not clamped so small wallpapers are upscaled", "confidence": 0.9,
+        "failure_scenario": "a 100x100 image -> scale > 1 -> texture is upscaled",
     }
     base.update(kw)
     return base
@@ -135,6 +136,28 @@ def test_fact_check_missing_verdict_is_not_confirmation():
 def test_fact_check_fails_open_when_verifier_is_down():
     out, stats, _ = _run_fc([_finding()], [], raise_exc=True)
     assert len(out) == 1 and stats["fact_check_errors"] == 1
+
+
+def test_fact_check_outage_only_keeps_serious_findings():
+    out, stats, _ = _run_fc(
+        [_finding(title="Crash", severity="critical"), _finding(title="Nit", severity="minor")],
+        [], raise_exc=True,
+    )
+    assert [f["title"] for f in out] == ["Crash"]
+    assert stats["dropped_unverified_on_error"] == 1
+
+
+def test_fact_check_downgrades_overstated_severity_but_never_upgrades():
+    out, stats, seen = _run_fc(
+        [_finding(title="Stale UI after refresh", severity="major", category="perf"),
+         _finding(title="Truncation", severity="minor")],
+        [{"id": 0, "verdict": "CONFIRMED", "severity": "minor", "reason": "only wasted I/O, UI uses latest"},
+         {"id": 1, "verdict": "CONFIRMED", "severity": "critical", "reason": "real"}],
+    )
+    assert [f["severity"] for f in out] == ["minor", "minor"]
+    assert stats["downgraded"] == 1
+    # The verifier sees the claimed trigger, so it can test reachability.
+    assert "claimed trigger: a 100x100 image" in seen[0]
 
 
 def test_qlty_usage_status_is_not_pending_ci():
