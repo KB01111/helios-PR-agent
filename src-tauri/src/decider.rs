@@ -149,25 +149,37 @@ fn hard_sensitive(lower: &str) -> bool {
         || [".pem", ".key", ".p12", ".pfx"].iter().any(|e| lower.ends_with(e))
 }
 
-fn is_test(lower: &str) -> bool {
-    if lower.split('/').any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec")) {
+fn is_test(path: &str, lower: &str) -> bool {
+    if lower.split('/').any(|seg| {
+        matches!(seg, "test" | "tests" | "__tests__" | "__snapshots__" | "spec" | "specs" | "e2e")
+    }) {
         return true;
     }
-    if basename(lower).starts_with("test_") {
+    let base = basename(lower);
+    if base.starts_with("test_") || matches!(base, "test.rs" | "tests.rs" | "conftest.py") {
         return true;
     }
-    // `[._-](test|spec)\.[a-z]+$`
-    if let Some(dot) = lower.rfind('.') {
-        let (stem, ext) = (&lower[..dot], &lower[dot + 1..]);
+    // `[._-](tests?|spec)\.[a-z]+$`
+    if let Some((stem, ext)) = base.rsplit_once('.') {
         if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_lowercase()) {
-            return ["test", "spec"].iter().any(|word| {
+            if ["test", "tests", "spec"].iter().any(|word| {
                 stem.strip_suffix(word)
                     .and_then(|rest| rest.chars().last())
                     .is_some_and(|c| matches!(c, '.' | '_' | '-'))
-            });
+            }) {
+                return true;
+            }
         }
     }
-    false
+    // Camel case conventions use the original spelling, including the extension.
+    basename(path).rsplit_once('.').is_some_and(|(stem, ext)| {
+        matches!(ext, "java" | "kt" | "kts" | "scala" | "groovy" | "cs" | "fs" | "vb" | "swift" | "m" | "mm" | "dart" | "php")
+            && ["Test", "Tests", "Spec", "IT"].iter().any(|suffix| {
+                stem.strip_suffix(suffix)
+                    .and_then(|rest| rest.bytes().last())
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    })
 }
 
 /// `auth` counts unless it is the start of "author…" (but "authoriz…" still counts).
@@ -198,7 +210,7 @@ fn kind_of(path: &str) -> Kind {
     if is_lockfile(lower) {
         return Kind::Lock;
     }
-    if is_test(lower) {
+    if is_test(path, lower) {
         return Kind::Test;
     }
     if soft_sensitive(lower) {
@@ -340,6 +352,7 @@ mod tests {
     #[derive(Deserialize)]
     struct Cases {
         policy_version: String,
+        test_paths: Vec<(String, bool)>,
         cases: Vec<Case>,
     }
 
@@ -349,6 +362,13 @@ mod tests {
 
     fn file(path: &str, additions: u64) -> FactFile {
         FactFile { path: path.into(), additions, ..Default::default() }
+    }
+
+    #[test]
+    fn matches_the_python_policy_on_shared_test_paths() {
+        for (path, is_test) in cases().test_paths {
+            assert_eq!(kind_of(&path) == Kind::Test, is_test, "{path}");
+        }
     }
 
     #[test]

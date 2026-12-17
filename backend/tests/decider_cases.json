@@ -1,5 +1,22 @@
 {
  "policy_version": "v1",
+ "test_paths": [
+  ["src/AuthTests.cs", true],
+  ["src/AuthTest.java", true],
+  ["src/AuthSpec.kt", true],
+  ["src/AuthIT.java", true],
+  ["src/AuthTests.CS", false],
+  ["src/authtests.cs", false],
+  ["src/Test.java", false],
+  ["src/SPECS/auth.ts", true],
+  ["project/e2e/auth.ts", true],
+  ["project/__snapshots__/auth.js", true],
+  ["src/auth_tests.rs", true],
+  ["src/auth/tests.rs", true],
+  ["src/auth/test.rs", true],
+  ["src/auth/conftest.py", true],
+  [".github/workflows/tests/test_auth.yml", false]
+ ],
  "cases": [
   {
    "name": "docs_only",

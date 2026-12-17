@@ -233,7 +233,7 @@ def _finding_block(idx: int, finding: dict[str, Any], context: str) -> str:
         f"severity: {finding.get('severity')} category: {finding.get('category')}\n"
         f"title: {finding.get('title')}\n"
         f"claim: {str(finding.get('body') or '')[:2500]}\n"
-        f"claimed trigger: {str(finding.get('failure_scenario') or '(none given)')[:600]}\n"
+        f"claimed trigger: {str(finding.get('failure_scenario') or '(none given)')}\n"
         f"quoted evidence: {str(finding.get('evidence') or '')[:800]}\n\n"
         f"{context}\n"
     )

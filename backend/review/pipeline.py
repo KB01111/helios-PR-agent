@@ -75,16 +75,13 @@ _LOW_SEVERITIES = frozenset({"nit", "minor"})
 _SCENARIO_CATEGORIES = frozenset({"bug", "security", "perf"})
 _NO_SCENARIO_MIN_CONFIDENCE = 0.85
 
-# Wording that means the model concluded there is nothing to fix.
+# Standalone conclusions that leave no claim for Pass D to verify.
 _NON_ACTIONABLE_RE = re.compile(
-    r"\b(?:no\s+(?:actual\s+|real\s+)?(?:bug|issue|problem|defect)s?\s+(?:here|exists?|found|present)"
+    r"(?:no\s+(?:actual\s+|real\s+)?(?:bug|issue|problem|defect)s?(?:\s+(?:here|exists?|found|present))?"
     r"|not\s+(?:actually\s+)?a\s+(?:bug|defect|real\s+issue)"
     r"|no\s+(?:code\s+)?(?:change|action|fix)(?:s)?\s+(?:is\s+)?(?:needed|required|necessary)"
-    r"|(?:is|looks|appears|seems)\s+(?:to\s+be\s+)?(?:correct|fine|safe|ok(?:ay)?)\s+as\s+(?:written|is|implemented)"
-    r"|works\s+as\s+intended"
-    r"|(?:just|merely)\s+(?:an?\s+)?(?:observation|note|fyi)"
-    r"|for\s+(?:your\s+)?awareness"
-    r"|\bfyi\b)",
+    r"|(?:this\s+)?(?:is|looks|appears|seems)\s+(?:to\s+be\s+)?(?:correct|fine|safe|ok(?:ay)?)\s+as\s+(?:written|is|implemented)"
+    r"|(?:this\s+)?works\s+as\s+intended)[.!]?",
     re.IGNORECASE,
 )
 
@@ -104,8 +101,10 @@ def is_non_actionable_finding(finding: dict[str, Any] | dm.Finding) -> bool:
     get = finding.get if isinstance(finding, dict) else (lambda k, d=None: getattr(finding, k, d))
     if str(get("source") or "llm") != "llm":
         return False
-    text = " ".join(str(get(k) or "") for k in ("title", "body", "failure_scenario"))
-    return bool(_NON_ACTIONABLE_RE.search(text))
+    if any(str(get(k) or "").strip() for k in ("failure_scenario", "suggestion_patch")):
+        return False
+    fields = [text for k in ("title", "body") if (text := str(get(k) or "").strip())]
+    return bool(fields) and all(_NON_ACTIONABLE_RE.fullmatch(text) for text in fields)
 
 # Role-specific review guidance. The roles mirror ``workflow.specialists``
 # (``REVIEW_PASS_ROLES``): the same paragraphs are injected into the single

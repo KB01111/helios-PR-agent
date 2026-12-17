@@ -10,7 +10,9 @@ Each one was posted even though a reviewer judged it useless:
 
 from __future__ import annotations
 
-from merge import signals
+import pytest
+
+from merge import compute_readiness, signals
 from review.diff import parse_unified_diff
 from review.pipeline import (
     is_low_value_finding,
@@ -70,10 +72,8 @@ def test_chill_drops_minor_maintainability_nits_like_hard_coded_thresholds():
 
 def test_findings_concluding_no_bug_are_dropped():
     titles, stats = _run([
-        _finding(title="Acquire/Release race analysis",
-                 body="The Acquire load pairs with the Release store, so this is correct as written; "
-                      "no change needed."),
-        _finding(title="Ordering note", body="Not a bug, just an observation about ordering."),
+        _finding(title="No bug", body="This is correct as written.", failure_scenario=None),
+        _finding(title="No change needed", body="Not a bug.", failure_scenario=None),
         _finding(title="Real bug"),
     ], profile="assertive")
     assert titles == ["Real bug"]
@@ -93,7 +93,22 @@ def test_defect_findings_without_a_trigger_are_dropped():
 def test_non_actionable_regex_does_not_hit_real_defects():
     assert not is_non_actionable_finding(_finding(body="Returns None when the list is empty, which crashes."))
     assert not is_non_actionable_finding(_finding(source="tool", body="no change needed"))
-    assert is_non_actionable_finding(_finding(body="This looks fine as implemented."))
+    assert is_non_actionable_finding(
+        _finding(title="No issue here", body="This looks fine as implemented.", failure_scenario=None)
+    )
+
+
+@pytest.mark.parametrize("overrides", [
+    {"body": "This works as intended at 640px, but overlaps at 370px.", "failure_scenario": None},
+    {"body": "This works as intended.", "failure_scenario": None},
+    {"title": "Works as intended", "body": "The buttons overlap the title at 370px."},
+    {"title": "Works as intended", "body": "No change needed."},
+])
+def test_pass_c_keeps_mixed_claims_for_fact_check(overrides):
+    finding = _finding(**overrides)
+    titles, stats = _run([finding])
+    assert titles == [finding["title"]]
+    assert stats["dropped_non_actionable"] == 0
 
 
 def test_batch_selection_rechecks_profile_after_fact_check_downgrade():
@@ -146,6 +161,40 @@ def test_rust_change_without_tests_is_still_flagged():
     patch = "@@ -10,2 +10,2 @@ fn refresh(&mut self) {\n-    self.load();\n+    self.load_async();\n"
     _, untested = signals._analyze_diff_files("x", _files(("src/files.rs", patch)))
     assert untested is True
+
+
+@pytest.mark.parametrize(("path", "test_patch"), [
+    ("src/calc.zig", '@@ -1,0 +1,2 @@\n+test "sum" {\n+}\n'),
+    ("src/calc.d", "@@ -1,0 +1,2 @@\n+unittest {\n+}\n"),
+])
+def test_zig_and_d_inline_tests_prevent_readiness_deduction(path, test_patch):
+    def report(patch):
+        _, untested = signals._analyze_diff_files("feat", _files((path, patch)))
+        return compute_readiness(
+            "acme/widget", 42, "abc123", signals.MergeSignals(source_changed_without_tests=untested)
+        )
+
+    with_tests = report(test_patch)
+    without_tests = report("@@ -1 +1 @@\n-const x = 1;\n+const x = 2;\n")
+    assert with_tests.score - without_tests.score == 8
+    assert "untested_source" not in {item.code for item in with_tests.items}
+    assert "untested_source" in {item.code for item in without_tests.items}
+
+
+@pytest.mark.parametrize(("path", "patch", "untested"), [
+    ("src/calc.rs", "@@ -1,6 +1,6 @@\n #[test]\n fn sum() {\n"
+     "     let brace = \"}\";\n-    assert_eq!(sum(), 1);\n+    assert_eq!(sum(), 2);\n }\n", False),
+    ("src/calc.rs", "@@ -1,5 +1,5 @@\n #[test]\n fn sum() {}\n fn calc() {\n"
+     "-    work(1);\n+    work(2);\n }\n", True),
+    ("src/calc.rs", "@@ -1,6 +1,6 @@\n #[test]\n fn sum() {\n     check();\n }\n"
+     " fn calc() {\n-    work(1);\n+    work(2);\n", True),
+    ("src/calc.py", '@@ -1,5 +1,5 @@\n     """Add numbers.\n     >>> add(1, 2)\n'
+     '-    2\n+    3\n     """\n     return 3\n', False),
+    ("src/calc.py", '@@ -1,5 +1,5 @@\n     """Add numbers.\n     >>> add(1, 2)\n'
+     '     3\n     """\n-    return 2\n+    return 3\n', True),
+])
+def test_inline_context_stays_within_the_test(path, patch, untested):
+    assert signals._analyze_diff_files("feat", _files((path, patch)))[1] is untested
 
 
 def test_rust_without_patch_is_unknown_not_untested():

@@ -9,6 +9,11 @@ from sandboxes import decider
 CASES = json.loads((Path(__file__).parent / "decider_cases.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize(("path", "is_test"), CASES["test_paths"])
+def test_shared_test_paths(path, is_test):
+    assert (decider._kind(path) == "test") is is_test
+
+
 @pytest.mark.parametrize("case", CASES["cases"], ids=lambda c: c["name"])
 def test_shared_fixture_cases(case):
     got = decider.decide(case["facts"], case["conf_floor"])

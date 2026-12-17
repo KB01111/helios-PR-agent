@@ -107,6 +107,16 @@ def _run_fc(findings, verdicts, contents=None, raise_exc=False):
     return out, stats, seen
 
 
+def test_fact_check_receives_the_full_accepted_failure_scenario():
+    scenario = "Given " + "the previous retry failed and " * 30 + "the final lookup returns None."
+    kept = verify_and_filter_findings(
+        [_finding(failure_scenario=scenario)], parse_unified_diff(DIFF), profile="assertive",
+    )
+    assert 600 < len(kept[0]["failure_scenario"]) <= 1000
+    _, _, seen = _run_fc(kept, [{"id": 0, "verdict": "REFUTED"}])
+    assert f"claimed trigger: {scenario}\n" in seen[0]
+
+
 def test_fact_check_keeps_only_confirmed_llm_findings():
     findings = [
         _finding(title="Unclamped scale"),
