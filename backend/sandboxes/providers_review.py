@@ -146,6 +146,11 @@ def _split_files(diff: str) -> list[tuple[str, str]]:
     return parts
 
 
+_BINARY_CHUNK_RE = re.compile(
+    r"(?m)^(?:Binary files .* differ|GIT binary patch|Binary files or large patch omitted )"
+)
+
+
 def prepare_diff(diff: str, budget: int | None = None) -> tuple[str, list[str]]:
     """Fit a diff into ``budget`` characters without letting one huge or
     generated file starve the rest. Returns (text, notes about what was cut)."""
@@ -158,7 +163,7 @@ def prepare_diff(diff: str, budget: int | None = None) -> tuple[str, list[str]]:
     # leave nothing (a lockfile-only PR) review the original instead.
     kept: list[tuple[str, str]] = []
     for path, chunk in files:
-        if path.endswith(_NOISY_SUFFIXES) or "Binary files" in chunk:
+        if path.endswith(_NOISY_SUFFIXES) or _BINARY_CHUNK_RE.search(chunk):
             notes.append(f"omitted generated/binary file {path}")
         else:
             kept.append((path, chunk))
@@ -256,11 +261,24 @@ def _glob_matches(path: str, pattern: str) -> bool:
             parts.append("[^/]")
             i += 1
         elif pat[i] == "[":
-            end = pat.find("]", i + 1)
+            search_start = i + 1
+            if search_start < len(pat) and pat[search_start] in ("!", "^"):
+                search_start += 1
+            if search_start < len(pat) and pat[search_start] == "]":
+                search_start += 1
+            end = pat.find("]", search_start)
             if end != -1:
                 inner = pat[i + 1:end]
+                negated = False
                 if inner.startswith("!"):
-                    inner = "^" + inner[1:]
+                    negated = True
+                    inner = inner[1:]
+                # Escape backslashes and literal `[` inside the character class
+                # so patterns like `[[]` (escaped `[` in Next.js `[id]` paths)
+                # compile cleanly without Python 3.14 FutureWarning.
+                inner = inner.replace("\\", r"\\").replace("[", r"\[")
+                if negated:
+                    inner = "^" + inner
                 elif inner.startswith("^"):
                     inner = "\\" + inner
                 parts.append(f"[{inner}]")
@@ -460,8 +478,9 @@ def _extract_choice_content(data: Any) -> str:
         return ""
     if "choices" not in data and ("output" in data or "output_text" in data):
         return _extract_responses_content(data)
-    choices = data.get("choices") or [{}]
-    first = choices[0] if choices and isinstance(choices[0], dict) else {}
+    raw_choices = data.get("choices")
+    choices = raw_choices if isinstance(raw_choices, list) and raw_choices else [{}]
+    first = choices[0] if isinstance(choices[0], dict) else {}
     msg = first.get("message") if isinstance(first.get("message"), dict) else {}
     return str(msg.get("content") or "").strip()
 
@@ -656,12 +675,19 @@ class ReviewOnlyProvider:
         # 2. LLM review
         review = ""
         try:
+            try:
+                import llm_router as _llm_router
+            except ImportError:  # pragma: no cover
+                from backend import llm_router as _llm_router  # type: ignore[no-redef]
             guidance = _build_guidance(agent_config, truncated)
+            safe_title = _llm_router.untrusted_block("pr-title", str(title or ""))
+            safe_diff = _llm_router.untrusted_block("pr-diff", truncated)
             user_prompt = (
-                f"Review pull request '{title}' in {repo} #{pr_number}.\n"
+                f"Review pull request in {repo} #{pr_number}.\n"
+                f"Title:\n{safe_title}\n"
                 f"sha={pr_context.get('sha', '')} action={pr_context.get('action', '')}\n\n"
                 + (f"{guidance}\n\n" if guidance else "")
-                + f"Diff:\n{truncated}\n\n"
+                + f"Diff:\n{safe_diff}\n\n"
                 + (
                     "Note: parts of the diff were left out or truncated ("
                     + "; ".join(cut_notes[:10])
@@ -678,7 +704,7 @@ class ReviewOnlyProvider:
                 **extra_headers,
             }
             messages = [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": _llm_router.with_untrusted_policy(system_prompt)},
                 {"role": "user", "content": user_prompt},
             ]
             async with gh_http.client(timeout=120.0) as client:
@@ -688,7 +714,10 @@ class ReviewOnlyProvider:
                     json=adapt_llm_payload(llm_url, {"model": send_model, "messages": messages, **({"stream": False} if llm_provider == "omniroute" else {})}),
                 )
                 if resp.status_code == 200:
-                    review = _extract_choice_content(resp.json())
+                    try:
+                        review = _extract_choice_content(resp.json())
+                    except ValueError:
+                        review = ""
                 if (
                     llm_provider == "openrouter"
                     and send_model != OPENROUTER_FALLBACK_MODEL
@@ -702,7 +731,10 @@ class ReviewOnlyProvider:
                         json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
                     )
                     if resp.status_code == 200:
-                        review = _extract_choice_content(resp.json())
+                        try:
+                            review = _extract_choice_content(resp.json())
+                        except ValueError:
+                            review = ""
                 if resp.status_code != 200:
                     snippet = _sanitize_error_snippet(resp, llm_key)
                     logs.append(f"review_only: LLM call failed HTTP {resp.status_code}" + (f" ({snippet})" if snippet else "") + ".")
@@ -736,7 +768,11 @@ class ReviewOnlyProvider:
                         f"{GITHUB_API}/repos/{repo}/issues/comments/{existing_id}",
                         headers=headers, json={"body": body},
                     )
-                    verb = "updated"
+                    if resp.status_code == 404:
+                        resp = await client.post(comments_url, headers=headers, json={"body": body})
+                        verb = "posted"
+                    else:
+                        verb = "updated"
                 else:
                     resp = await client.post(comments_url, headers=headers, json={"body": body})
                     verb = "posted"

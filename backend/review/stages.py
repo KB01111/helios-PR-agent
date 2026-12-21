@@ -89,6 +89,7 @@ ROLE_LABELS: dict[str, str] = {
     "performance_reviewer": "Performance pass",
     "test_and_regression_agent": "Regression pass",
     "architecture_reviewer": "Architecture pass",
+    "dependency_agent": "Dependency pass",
 }
 
 #: Stages every structured review plans up front, so a run that fails early

@@ -33,6 +33,7 @@ completed. It never raises and never logs the token.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from typing import Any
@@ -185,7 +186,8 @@ class CodeSandboxProvider:
             output_text = ""
             if test_command:
                 try:
-                    timeout_s = float(pr_context.get("test_timeout_s") or 120.0)
+                    raw_timeout = float(pr_context.get("test_timeout_s") or 120.0)
+                    timeout_s = min(600.0, max(0.01, raw_timeout)) if math.isfinite(raw_timeout) else 120.0
                 except (TypeError, ValueError):
                     timeout_s = 120.0
                 result = await backend.run_command(test_command, timeout_s=timeout_s)

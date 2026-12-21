@@ -775,6 +775,19 @@ def validate_repair_patch(
         removed: list[str] = sec["removed"]
         label = path or old_path or "<patch>"
 
+        # 0. Unsafe path traversal / .git / control characters (always forbidden)
+        for candidate_path in dict.fromkeys(p for p in (path, old_path) if p):
+            parts = candidate_path.replace("\\", "/").split("/")
+            if (
+                "\x00" in candidate_path
+                or ".." in parts
+                or candidate_path.startswith("/")
+                or any(seg.lower() == ".git" for seg in parts)
+            ):
+                violations.append(
+                    f"unsafe_path: modifying unsafe or traversal path '{candidate_path}' is forbidden"
+                )
+
         # 4. Protected workflows / secrets / deployment / infrastructure paths (check both source & destination)
         if not allow_workflow_edits:
             for candidate_path in dict.fromkeys(p for p in (path, old_path) if p):

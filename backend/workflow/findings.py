@@ -104,6 +104,15 @@ def _severity_index(severity: Any) -> int:
     return SEVERITY_ORDER.get(str(severity or "").strip().lower(), 9)
 
 
+def _safe_line(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Confidence
 # ---------------------------------------------------------------------------
@@ -344,7 +353,7 @@ def unify(
                 _severity_index(d.get("severity")),
                 1 if d.get("source") == "tool" else 0,
                 d.get("file") or d.get("path") or "",
-                int(d.get("start_line") or d.get("line") or 0),
+                _safe_line(d.get("start_line") if d.get("start_line") is not None else d.get("line")) or 0,
             ),
         )
         file = str(rep.get("file") or rep.get("path") or "")
@@ -466,7 +475,7 @@ def unify(
                     RemediationState.OPEN,
                 )
 
-        start_line = rep.get("start_line") or rep.get("line")
+        start_line = _safe_line(rep.get("start_line") if rep.get("start_line") is not None else rep.get("line"))
         unified.append(UnifiedFinding(
             root_cause_key=key,
             fingerprint=str(rep.get("fingerprint") or key),
@@ -481,7 +490,7 @@ def unify(
             remediation_state=remediation,
             conflict=conflict,
             finding=dict(rep),
-            start_line=int(start_line) if start_line is not None else None,
+            start_line=start_line,
             stale_evidence_ids=[ev.evidence_id for ev in stale],
         ))
 

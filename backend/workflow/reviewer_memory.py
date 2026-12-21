@@ -15,13 +15,17 @@ required at import time (optional persistence via ``save_to_store`` /
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 import statistics
 import time
 from contextlib import nullcontext
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
+
+log = logging.getLogger("pr-agent.reviewer_memory")
 
 __all__ = [
     "DIMENSIONS",
@@ -35,6 +39,11 @@ __all__ = [
 Outcome = Literal["confirmed", "false_positive", "duplicate", "unresolved"]
 
 _OUTCOMES = frozenset({"confirmed", "false_positive", "duplicate", "unresolved"})
+_TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_MAX_KEY_LEN = 200
+_MAX_LATENCY_SAMPLES = 256
+_MAX_KEYS_PER_DIMENSION = 500
 
 #: Tracked reputation dimensions.
 DIMENSIONS: tuple[str, ...] = (
@@ -65,16 +74,28 @@ _DEFAULT_PRIOR_BETA = 2.0
 
 class ReviewerStats(BaseModel):
     provider: str
-    confirmed_unique: int = 0
-    false_positives: int = 0
-    duplicates: int = 0
-    total: int = 0
+    confirmed_unique: int = Field(default=0, ge=0)
+    false_positives: int = Field(default=0, ge=0)
+    duplicates: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
     median_latency_s: float | None = None
     last_seen_at: float | None = None
-    repair_useful_count: int = 0
-    repair_total_count: int = 0
-    known_cost_usd: float = 0.0
-    unknown_cost_count: int = 0
+    repair_useful_count: int = Field(default=0, ge=0)
+    repair_total_count: int = Field(default=0, ge=0)
+    known_cost_usd: float = Field(default=0.0, ge=0.0)
+    unknown_cost_count: int = Field(default=0, ge=0)
+
+
+def _clean_dim_key(value: Any) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub("", str(value or "")).strip()
+    return cleaned[:_MAX_KEY_LEN]
+
+
+def _validate_timestamp(at: float | None) -> float:
+    ts = float(at) if at is not None else time.time()
+    if not math.isfinite(ts) or ts < 0:
+        raise ValueError("at must be finite and >= 0")
+    return ts
 
 
 def _validate_dimension(dimension: str) -> str:
@@ -147,8 +168,11 @@ class ReviewerMemory:
         # "unresolved" counts toward total only.
 
         if latency_s is not None:
-            lat_map[key].append(float(latency_s))
-            stats.median_latency_s = float(statistics.median(lat_map[key]))
+            samples = lat_map[key]
+            samples.append(float(latency_s))
+            if len(samples) > _MAX_LATENCY_SAMPLES:
+                del samples[:-_MAX_LATENCY_SAMPLES]
+            stats.median_latency_s = float(statistics.median(samples))
 
         if repair_useful is not None:
             stats.repair_total_count += 1
@@ -161,7 +185,27 @@ class ReviewerMemory:
             stats.unknown_cost_count += 1
 
         stats.last_seen_at = at
+        if len(buckets) > _MAX_KEYS_PER_DIMENSION:
+            self._evict_oldest_key(dimension, protect_key=key)
         return stats.model_copy(deep=True)
+
+    def _evict_oldest_key(self, dimension: str, *, protect_key: str) -> None:
+        buckets = self._dimensions[dimension]
+        lat_map = self._dim_latencies[dimension]
+        excess = len(buckets) - _MAX_KEYS_PER_DIMENSION
+        if excess <= 0:
+            return
+        candidates = sorted(
+            (k for k in buckets if k != protect_key),
+            key=lambda k: (
+                buckets[k].last_seen_at if buckets[k].last_seen_at is not None else -1.0,
+                buckets[k].total,
+                k,
+            ),
+        )
+        for victim in candidates[:excess]:
+            buckets.pop(victim, None)
+            lat_map.pop(victim, None)
 
     # -- recording ----------------------------------------------------------
     def record(
@@ -173,7 +217,7 @@ class ReviewerMemory:
         at: float | None = None,
     ) -> ReviewerStats:
         """Record one measured outcome for ``provider``; returns updated stats."""
-        name = str(provider or "").strip()
+        name = _clean_dim_key(provider)
         if not name:
             raise ValueError("provider must be a non-empty string")
         if outcome not in _OUTCOMES:
@@ -184,7 +228,7 @@ class ReviewerMemory:
             lat_val = float(latency_s)
             if not math.isfinite(lat_val) or lat_val < 0:
                 raise ValueError("latency_s must be finite and >= 0")
-        ts = float(at) if at is not None else time.time()
+        ts = _validate_timestamp(at)
         return self._update_bucket(
             "provider",
             name,
@@ -241,14 +285,14 @@ class ReviewerMemory:
             "risk_class": risk_class,
         }
         for dim, val in raw_dims.items():
-            cleaned = str(val or "").strip()
+            cleaned = _clean_dim_key(val)
             if cleaned:
                 dim_values[dim] = cleaned
 
         if not dim_values:
             raise ValueError("at least one dimension value must be provided")
 
-        ts = float(at) if at is not None else time.time()
+        ts = _validate_timestamp(at)
         updated: dict[str, ReviewerStats] = {}
         for dim, key in dim_values.items():
             updated[dim] = self._update_bucket(
@@ -361,7 +405,11 @@ class ReviewerMemory:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> ReviewerMemory:
-        """Reconstruct a ``ReviewerMemory`` instance from ``to_dict()`` output."""
+        """Reconstruct a ``ReviewerMemory`` instance from ``to_dict()`` output.
+
+        Tolerates corrupt or partially malformed entries by skipping invalid
+        records and sanitizing non-finite numeric fields instead of crashing.
+        """
         mem = cls()
         if not isinstance(payload, dict):
             return mem
@@ -373,16 +421,51 @@ class ReviewerMemory:
                 if not isinstance(raw_bucket, dict):
                     continue
                 raw_lats = lats_data.get(dim) if isinstance(lats_data.get(dim), dict) else {}
-                for name, raw_stats in raw_bucket.items():
-                    if not isinstance(raw_stats, dict):
+                for raw_name, raw_stats in raw_bucket.items():
+                    name = _clean_dim_key(raw_name)
+                    if not name or not isinstance(raw_stats, dict):
                         continue
-                    stats = ReviewerStats.model_validate(raw_stats)
-                    mem._dimensions[dim][name] = stats
-                    lat_list = raw_lats.get(name)
+                    try:
+                        stats = ReviewerStats.model_validate(raw_stats)
+                    except (ValidationError, ValueError, TypeError) as exc:
+                        log.warning(
+                            "reviewer_memory: skipping malformed %s/%s (%s)",
+                            dim,
+                            name,
+                            type(exc).__name__,
+                        )
+                        continue
+                    # Repair non-finite floats or inconsistent totals from corrupt snapshots.
+                    if stats.median_latency_s is not None and (
+                        not math.isfinite(stats.median_latency_s) or stats.median_latency_s < 0
+                    ):
+                        stats.median_latency_s = None
+                    if stats.last_seen_at is not None and (
+                        not math.isfinite(stats.last_seen_at) or stats.last_seen_at < 0
+                    ):
+                        stats.last_seen_at = None
+                    if not math.isfinite(stats.known_cost_usd) or stats.known_cost_usd < 0:
+                        stats.known_cost_usd = 0.0
+                    min_total = stats.confirmed_unique + stats.false_positives + stats.duplicates
+                    if stats.total < min_total:
+                        stats.total = min_total
+                    if stats.repair_total_count < stats.repair_useful_count:
+                        stats.repair_total_count = stats.repair_useful_count
+
+                    lat_list = raw_lats.get(raw_name)
+                    clean_lats: list[float] = []
                     if isinstance(lat_list, list):
-                        mem._dim_latencies[dim][name] = [float(x) for x in lat_list]
-                    else:
-                        mem._dim_latencies[dim][name] = []
+                        for x in lat_list[-_MAX_LATENCY_SAMPLES:]:
+                            try:
+                                val = float(x)
+                            except (TypeError, ValueError):
+                                continue
+                            if math.isfinite(val) and val >= 0:
+                                clean_lats.append(val)
+                    mem._dimensions[dim][name] = stats
+                    mem._dim_latencies[dim][name] = clean_lats
+                    if len(mem._dimensions[dim]) > _MAX_KEYS_PER_DIMENSION:
+                        mem._evict_oldest_key(dim, protect_key=name)
         return mem
 
     def save_to_store(
@@ -564,9 +647,11 @@ class ReviewerMemory:
 def store_key_for_tenant(tenant_id: str | None = None) -> str:
     """Return the persisted reputation snapshot key matching ``GET /workflow/reputation``."""
     tid = str(tenant_id or "").strip()
-    if tid and tid.lower() != "default":
-        return f"wfrepmem:tenant:{tid}"
-    return STORE_KEY
+    if not tid or tid.lower() == "default":
+        return STORE_KEY
+    if not _TENANT_RE.fullmatch(tid) or tid in (".", ".."):
+        raise ValueError(f"invalid tenant_id: {tenant_id!r}")
+    return f"wfrepmem:tenant:{tid.lower()}"
 
 
 def record_outcome_to_store(

@@ -92,10 +92,14 @@ def normalize_findings(raw: Any, *, roots: Iterable[str] = (), prefix: str = "",
         file = _match_known(relativize(path, roots), known_paths)
         if prefix and file and file in known_paths:
             file = prefix + file
-        try:
-            line = max(0, int(item.get("line") or 0))
-        except (TypeError, ValueError):
+        raw_line = item.get("line")
+        if isinstance(raw_line, bool):
             line = 0
+        else:
+            try:
+                line = max(0, int(raw_line or 0))
+            except (TypeError, ValueError):
+                line = 0
         severity = str(item.get("severity") or "warning").lower()
         out.append({
             "rule": rule,
@@ -159,11 +163,13 @@ def build_review(findings: list[dict[str, Any]], files: list[dict[str, Any]], *,
 
 
 def _loc(repo: str, sha: str, f: dict[str, Any]) -> str:
-    label = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
-    if not f["file"]:
+    file_path = str(f.get("file") or "").replace("\\", "/").lstrip("/")
+    if not file_path or ".." in file_path.split("/"):
         return "(unknown file)"
+    safe_label_path = file_path.replace("`", "'").replace("]", "")
+    label = f"{safe_label_path}:{f['line']}" if f["line"] else safe_label_path
     anchor = f"#L{f['line']}" if f["line"] else ""
-    return f"[`{label}`](https://github.com/{repo}/blob/{sha}/{quote(f['file'], safe='/')}{anchor})"
+    return f"[`{label}`](https://github.com/{repo}/blob/{sha}/{quote(file_path, safe='/')}{anchor})"
 
 
 def _table(repo: str, sha: str, items: list[dict[str, Any]]) -> list[str]:

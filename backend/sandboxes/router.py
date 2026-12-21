@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import importlib.util
 import logging
+import math
 import os
 import platform
 import shutil
@@ -223,7 +224,11 @@ def select_execution_provider(
     """
     runtime_norm = str(runtime or "python").strip().lower()
     isolation_norm = str(isolation or "standard").strip().lower()
-    est_s = max(0.0, float(estimated_duration_s or 0.0))
+    try:
+        raw_est = float(estimated_duration_s if estimated_duration_s is not None else 60.0)
+        est_s = max(0.0, raw_est) if math.isfinite(raw_est) else 60.0
+    except (TypeError, ValueError):
+        est_s = 60.0
     reliabilities = reliability_scores or {}
 
     bwrap_active = (
@@ -296,13 +301,21 @@ def select_execution_provider(
         else:
             if quota_remaining is not None and name in quota_remaining:
                 raw_rem = quota_remaining[name]
-                if raw_rem is None:
+                if raw_rem is None or isinstance(raw_rem, bool):
                     eligible = False
                     reasons.append("quota_unreadable")
                     quota_score = 0.0
                     rem = None
                 else:
-                    rem = float(raw_rem)
+                    try:
+                        rem = float(raw_rem)
+                    except (TypeError, ValueError):
+                        rem = float("nan")
+                    if not math.isfinite(rem):
+                        eligible = False
+                        reasons.append("quota_unreadable")
+                        quota_score = 0.0
+                        rem = None
             else:
                 rem = float(LIMIT)
             if rem is not None:
@@ -319,11 +332,17 @@ def select_execution_provider(
 
         # 4. Historical reliability.
         if name in reliabilities:
-            rel_val = float(reliabilities[name])
-            if rel_val <= 0.0:
+            raw_rel = reliabilities[name]
+            try:
+                rel_val = float(raw_rel) if not isinstance(raw_rel, bool) else float("nan")
+            except (TypeError, ValueError):
+                rel_val = float("nan")
+            if not math.isfinite(rel_val) or rel_val <= 0.0:
                 eligible = False
                 reasons.append("reliability_zero")
-            reliability_score = min(1.0, max(0.0, rel_val))
+                reliability_score = 0.0
+            else:
+                reliability_score = min(1.0, max(0.0, rel_val))
         else:
             reliability_score = _DEFAULT_RELIABILITY.get(name, 0.8)
 
@@ -420,6 +439,7 @@ class SandboxRouter:
         reliability_scores: dict[str, float] | None = None,
         estimated_duration_s: float = 60,
         allow_local: bool = False,
+        requires_browser: bool = False,
     ) -> dict[str, Any]:
         """Score execution-capable providers using this router's live quota counters."""
         if quota_remaining is None:
@@ -435,21 +455,24 @@ class SandboxRouter:
             reliability_scores=reliability_scores,
             estimated_duration_s=estimated_duration_s,
             allow_local=allow_local,
+            requires_browser=requires_browser,
         )
 
     # -- quota helpers -------------------------------------------------
     def _try_get_usage(self, provider: str) -> tuple[float, bool]:
         """Return ``(usage, ok)``; ``ok=False`` when the backing store read fails."""
         if self.store is None:
-            return self._mem.get(_month_key(provider), 0.0), True
+            val = self._mem.get(_month_key(provider), 0.0)
+            return (val, True) if (math.isfinite(val) and val >= 0.0) else (0.0, False)
         if hasattr(self.store, "get_quota"):
             try:
-                return float(self.store.get_quota(provider) or 0), True
+                val = float(self.store.get_quota(provider) or 0)
+                return (val, True) if (math.isfinite(val) and val >= 0.0) else (0.0, False)
             except Exception:
                 return 0.0, False
         try:  # raw Redis-like
-            val = self.store.get(_month_key(provider))
-            return float(val or 0), True
+            val = float(self.store.get(_month_key(provider)) or 0)
+            return (val, True) if (math.isfinite(val) and val >= 0.0) else (0.0, False)
         except Exception:
             return 0.0, False
 
@@ -458,22 +481,28 @@ class SandboxRouter:
         return usage
 
     def _add_usage(self, provider: str, seconds: float) -> None:
+        try:
+            secs = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(secs) or secs <= 0.0:
+            return
         if self.store is None:
             key = _month_key(provider)
-            self._mem[key] = self._mem.get(key, 0.0) + seconds
+            self._mem[key] = self._mem.get(key, 0.0) + secs
             return
         if hasattr(self.store, "incr_quota"):
             try:
-                self.store.incr_quota(provider, seconds)
+                self.store.incr_quota(provider, secs)
                 return
             except Exception as exc:
                 log.warning("quota incr_quota failed: %s", exc)
                 return
         try:  # raw Redis-like
             if hasattr(self.store, "incrbyfloat"):
-                self.store.incrbyfloat(_month_key(provider), seconds)
+                self.store.incrbyfloat(_month_key(provider), secs)
             elif hasattr(self.store, "incrby"):
-                self.store.incrby(_month_key(provider), int(seconds))
+                self.store.incrby(_month_key(provider), int(secs))
         except Exception as exc:
             log.warning("quota redis incr failed: %s", exc)
 

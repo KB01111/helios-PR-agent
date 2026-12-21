@@ -26,6 +26,7 @@ State is per process. Each worker learns the limit from its own responses.
 """
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
 import logging
@@ -142,13 +143,35 @@ def _is_secondary_message(body: bytes) -> bool:
     return b"secondary rate limit" in low or b"abuse detection" in low
 
 
+def _retry_after_seconds(headers: httpx.Headers, now: float) -> float | None:
+    """Parse ``Retry-After`` as delta-seconds or an RFC 7231 HTTP-date."""
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = int(text)
+        return float(max(1, secs)) if secs >= 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt is None:
+            return None
+        return max(1.0, dt.timestamp() - now)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _cooldown_seconds(resp: httpx.Response, body: bytes, now: float) -> tuple[float, str] | None:
     """How long to stop calling GitHub after this response, or ``None``."""
     if resp.status_code not in (403, 429):
         return None
-    retry_after = _int_header(resp.headers, "retry-after")
-    if retry_after is not None and retry_after >= 0:
-        return float(max(1, retry_after)), "retry-after"
+    retry_after = _retry_after_seconds(resp.headers, now)
+    if retry_after is not None:
+        return retry_after, "retry-after"
     remaining = _int_header(resp.headers, "x-ratelimit-remaining")
     reset = _int_header(resp.headers, "x-ratelimit-reset")
     if remaining == 0 and reset is not None:

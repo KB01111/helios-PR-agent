@@ -20,7 +20,9 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -193,9 +195,11 @@ class CodeSandboxCloudBackend:
 
     def _scrub(self, text: Any, limit: int | None = 500) -> str:
         out = str(text or "")
-        token = self._token()
-        if token:
-            out = out.replace(token, "[redacted]")
+        for secret in (self._token(), self._git_access_token):
+            if secret:
+                out = out.replace(secret, "[redacted]")
+        out = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", out, flags=re.IGNORECASE)
+        out = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:[redacted]@", out, flags=re.IGNORECASE)
         return out[:limit] if limit is not None else out
 
     # -- helper subprocess ---------------------------------------------------
@@ -452,7 +456,7 @@ class CodeSandboxCloudBackend:
             self._run_counter += 1
             stdout_ref, stderr_ref = self._write_artifacts(output)
             exit_raw = reply.get("exit_code")
-            exit_code = int(exit_raw) if isinstance(exit_raw, int) else None
+            exit_code = int(exit_raw) if (isinstance(exit_raw, int) and not isinstance(exit_raw, bool)) else None
             return self._result(
                 command=command,
                 working_directory=str(cwd or self._remote_workspace_path or ""),
@@ -468,7 +472,7 @@ class CodeSandboxCloudBackend:
                 },
             )
         exit_raw = reply.get("exit_code")
-        if not isinstance(exit_raw, int):
+        if isinstance(exit_raw, bool) or not isinstance(exit_raw, int):
             self._run_counter += 1
             stdout_ref, stderr_ref = self._write_artifacts(output)
             return self._result(
@@ -595,7 +599,8 @@ class CodeSandboxCloudBackend:
             reply = await self._call(payload, timeout_s=self.checkout_timeout_s)
         except _HelperTimeout as exc:
             raise RuntimeError("git clone/checkout timed out") from exc
-        if not reply.get("ok") or reply.get("exit_code") != 0:
+        exit_raw = reply.get("exit_code")
+        if not reply.get("ok") or isinstance(exit_raw, bool) or exit_raw != 0:
             detail = self._scrub(reply.get("error") or reply.get("output") or "checkout_failed")
             raise RuntimeError(f"git clone/checkout failed: {detail[:300]}")
         self._repo = safe
@@ -637,7 +642,13 @@ class CodeSandboxCloudBackend:
         payload: dict[str, Any] = {"action": "run", "command": shell_command}
         if cwd:
             payload["cwd"] = str(cwd)
-        rpc_timeout = max(0.001, float(timeout_s)) + 2.0
+        try:
+            clean_timeout = float(timeout_s)
+            if not math.isfinite(clean_timeout) or clean_timeout <= 0.0:
+                clean_timeout = self.run_timeout_s
+        except (TypeError, ValueError):
+            clean_timeout = self.run_timeout_s
+        rpc_timeout = min(600.0, max(0.001, clean_timeout)) + 2.0
         try:
             reply = await self._call(payload, timeout_s=rpc_timeout)
         except _HelperTimeout:
@@ -673,7 +684,13 @@ class CodeSandboxCloudBackend:
         """Read a workspace-relative file as text via base64 in the VM."""
         raw = str(path or "")
         parts = [p for p in raw.replace("\\", "/").split("/") if p not in ("", ".")]
-        if not raw or raw.startswith(("/", "\\")) or ".." in parts:
+        if (
+            not raw
+            or "\x00" in raw
+            or raw.startswith(("/", "\\"))
+            or re.match(r"^[A-Za-z]:", raw)
+            or ".." in parts
+        ):
             raise PathTraversalError(f"path {raw!r} escapes the workspace")
         if not self._workspace_id:
             reason = self._unavailable_reason or "no_workspace"

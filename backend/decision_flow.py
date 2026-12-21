@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -91,10 +92,15 @@ def get_autonomy() -> dict[str, Any]:
         if raw.get("level") in decider.AUTONOMY_LEVELS:
             cfg["level"] = raw["level"]
         for key in ("conf_auto", "conf_floor"):
+            raw_val = raw.get(key)
+            if isinstance(raw_val, bool):
+                continue
             try:
-                cfg[key] = min(1.0, max(0.0, float(raw[key])))
-            except (KeyError, TypeError, ValueError):
-                pass
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(num):
+                cfg[key] = min(1.0, max(0.0, num))
     cfg["conf_floor"] = min(cfg["conf_floor"], cfg["conf_auto"])
     return cfg
 
@@ -160,8 +166,10 @@ def _parse(stamp: Any) -> datetime | None:
 def desktop_status() -> dict[str, Any]:
     hb = store.rget_json(_HEARTBEAT_KEY)
     age = None
-    if isinstance(hb, dict) and isinstance(hb.get("ts"), (int, float)):
-        age = max(0.0, time.time() - float(hb["ts"]))
+    if isinstance(hb, dict):
+        raw_ts = hb.get("ts")
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(float(raw_ts)):
+            age = max(0.0, time.time() - float(raw_ts))
     online = age is not None and age <= HEARTBEAT_TTL_S
     return {
         "desktop_online": online,

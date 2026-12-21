@@ -493,7 +493,7 @@ def redact_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if "image" in part_type or "image_url" in content:
                 return dict(content)
             return {
-                k: (redaction.redact_text(v) if k == "text" and isinstance(v, str)
+                k: (redaction.redact_text(v) if k in ("text", "input_text") and isinstance(v, str)
                     else _redact(v) if isinstance(v, (list, dict)) else v)
                 for k, v in content.items()
             }
@@ -543,14 +543,20 @@ async def _try_route(
         async with asyncio.timeout(deadline_s):
             return await http.post(url, headers=headers, json=adapt_llm_payload(url, payload))
 
+    def _safe_json(response: Any) -> Any:
+        try:
+            return response.json()
+        except Exception:
+            return None
+
     started = time.monotonic()
     body: Any = None
     try:
         resp = await _post(send_model, json_mode)
         if json_mode and resp.status_code in (400, 422):
             resp = await _post(send_model, False)
-        body = resp.json() if resp.status_code == 200 else None
-        content = _extract_choice_content(body) if resp.status_code == 200 else ""
+        body = _safe_json(resp) if resp.status_code == 200 else None
+        content = _extract_choice_content(body) if resp.status_code == 200 and body is not None else ""
         used = send_model
         if (
             route.provider == "openrouter"
@@ -561,8 +567,8 @@ async def _try_route(
             resp = await _post(OPENROUTER_FALLBACK_MODEL, json_mode)
             if json_mode and resp.status_code in (400, 422):
                 resp = await _post(OPENROUTER_FALLBACK_MODEL, False)
-            body = resp.json() if resp.status_code == 200 else None
-            content = _extract_choice_content(body) if resp.status_code == 200 else ""
+            body = _safe_json(resp) if resp.status_code == 200 else None
+            content = _extract_choice_content(body) if resp.status_code == 200 and body is not None else ""
     except (TimeoutError, httpx.TimeoutException):
         cb.record_failure(route.provider, route.model, error="timeout")
         attempts.append({"route": route.label, "outcome": "timeout",
@@ -589,6 +595,15 @@ async def _try_route(
             attempt_entry["cost_usd"] = cost_usd
         attempts.append(attempt_entry)
         return content, used, usage, cost_usd
+    if resp.status_code == 200 and body is None:
+        cb.record_failure(route.provider, route.model, error="invalid_json")
+        attempts.append({
+            "route": route.label,
+            "outcome": "invalid_json",
+            "status_code": resp.status_code,
+            "latency_ms": latency,
+        })
+        return None
     if _is_transient_status(int(resp.status_code)):
         cb.record_failure(route.provider, route.model, error=f"http_{resp.status_code}")
     attempts.append({

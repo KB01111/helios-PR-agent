@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Sequence
 
@@ -33,7 +35,7 @@ try:  # cwd=backend / PYTHONPATH=backend
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
 
-from .diff import ParsedDiff
+from .diff import ParsedDiff, _is_noisy_file
 
 EXTERNAL_TOOLS: tuple[str, ...] = ("gitleaks", "semgrep")
 _DEFAULT_TIMEOUT_S = 90
@@ -102,7 +104,7 @@ def materialize_diff(
     for df in parsed_diff.files:
         if len(written) >= _MAX_FILES:
             break
-        if df.is_binary or df.status == "deleted" or not df.added_lines:
+        if df.is_binary or df.status == "deleted" or not df.added_lines or _is_noisy_file(df):
             continue
         if callable(path_filter) and not path_filter(df.path):
             continue
@@ -171,9 +173,17 @@ def findings_from_sarif(
                 continue
             uri = str(((phys.get("artifactLocation") or {}).get("uri")) or "").replace("\\", "/")
             if uri.startswith("file://"):
-                uri = uri[len("file://"):]
-            if root_norm and uri.startswith(root_norm):
-                uri = uri[len(root_norm):]
+                uri = urllib.parse.unquote(uri[len("file://"):])
+                # On Windows, file:///C:/path strips to /C:/path; remove the leading slash.
+                if re.match(r"^/[A-Za-z]:/", uri):
+                    uri = uri[1:]
+            else:
+                uri = urllib.parse.unquote(uri)
+            if root_norm:
+                if uri.startswith(root_norm):
+                    uri = uri[len(root_norm):]
+                elif uri.lower().startswith(root_norm.lower()):
+                    uri = uri[len(root_norm):]
             uri = uri.lstrip("/")
             if not uri:
                 continue
@@ -268,8 +278,16 @@ def run_external_scanners(
     if not requested:
         return [], status
     run = runner or subprocess.run
-    deadline = timeout_s or int(os.environ.get("HELIOS_SCANNER_TIMEOUT_S", _DEFAULT_TIMEOUT_S) or _DEFAULT_TIMEOUT_S)
+    if timeout_s is not None:
+        deadline = max(1, int(timeout_s))
+    else:
+        try:
+            deadline = max(5, int(os.environ.get("HELIOS_SCANNER_TIMEOUT_S", str(_DEFAULT_TIMEOUT_S)) or _DEFAULT_TIMEOUT_S))
+        except (TypeError, ValueError):
+            deadline = _DEFAULT_TIMEOUT_S
     findings: list[dm.Finding] = []
+    sev_rank = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
+    by_slot: dict[tuple[str, int, str], int] = {}
     with tempfile.TemporaryDirectory(prefix="helios-scan-") as tmp:
         src = Path(tmp) / "src"
         src.mkdir()
@@ -357,7 +375,15 @@ def run_external_scanners(
             status[tool] = "ran"
             if logs is not None:
                 logs.append(f"scanner: `{tool}` ran on {len(added)} file(s); {len(tool_hits)} finding(s) on added lines.")
-            findings.extend(tool_hits)
+            for hit in tool_hits:
+                slot = (hit.file, hit.start_line, hit.category)
+                prev_idx = by_slot.get(slot)
+                if prev_idx is not None:
+                    if sev_rank.get(str(hit.severity), 9) < sev_rank.get(str(findings[prev_idx].severity), 9):
+                        findings[prev_idx] = hit
+                    continue
+                by_slot[slot] = len(findings)
+                findings.append(hit)
     return findings[:_MAX_FINDINGS], status
 
 

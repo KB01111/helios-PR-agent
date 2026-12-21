@@ -7,8 +7,10 @@ import re
 from typing import Any
 
 try:  # cwd=backend
+    import llm_router
     from sandboxes.safety import safe_label
 except ImportError:  # pragma: no cover - repo-root layout
+    from backend import llm_router  # type: ignore[no-redef]
     from backend.sandboxes.safety import safe_label  # type: ignore[no-redef]
 
 try:
@@ -22,6 +24,10 @@ except ImportError:  # pragma: no cover - repo-root layout
     from backend.review.pipeline import extract_json  # type: ignore[no-redef]
 
 DESIGN_MARKER_PREFIX = "<!-- pr-agent-control:design:"
+_PROMPT_LEAK_RE = re.compile(
+    r"(?:</?\s*untrusted-[a-z0-9-]+|nonce\s*=\s*['\"][0-9a-f]{8,}|security policy:\s*text inside\s*<untrusted)",
+    re.IGNORECASE,
+)
 
 _SEVERITIES = ("high", "medium", "low")
 _AREAS = (
@@ -108,7 +114,7 @@ def build_design_prompt(
     """Return the user message and the exact file evidence it contains."""
     lines: list[str] = [
         f"Repository: {pr_context.get('repo', '')}",
-        f"PR: #{pr_context.get('pr_number', '')} — {_clip(pr_context.get('title', ''), 300)}",
+        f"PR: #{pr_context.get('pr_number', '')} — " + llm_router.untrusted_block("pr-title", _clip(pr_context.get("title", ""), 300)),
         f"Action: {pr_context.get('action', '')}",
         "",
         "Design settings:",
@@ -117,7 +123,7 @@ def build_design_prompt(
         f"- preview routes: {', '.join(settings.routes)}",
     ]
     if settings.focus:
-        lines.append(f"- repo-specific design focus: {_clip(settings.focus, 900)}")
+        lines.append("- repo-specific design focus:\n" + llm_router.untrusted_block("design-focus", _clip(settings.focus, 900)))
     if screenshots:
         lines.append("- rendered screenshots are attached to this request, in the order listed below:")
         for shot in screenshots:
@@ -128,7 +134,7 @@ def build_design_prompt(
 
     body = _clip(pr_context.get("body", ""), 1500)
     if body:
-        lines += ["", "PR description:", body]
+        lines += ["", "PR description:", llm_router.untrusted_block("pr-body", body)]
 
     lines += ["", f"Changed UI files ({len(ui_files)}):"]
     patches: dict[str, str] = {}
@@ -145,7 +151,7 @@ def build_design_prompt(
             share = min(budget, max(500, 22000 // min(20, len(ui_files))))
             chunk = patch[:share]
             budget -= len(chunk)
-            lines.append("```diff\n" + chunk + "\n```")
+            lines.append(llm_router.untrusted_block("pr-diff", "```diff\n" + chunk + "\n```"))
         else:
             lines.append("(No textual patch available.)")
         patches[filename] = chunk
@@ -162,15 +168,17 @@ def build_design_prompt(
 
 
 def build_review_messages(system: str, prompt: str, screenshots: list[dict]) -> list[dict]:
-    content = prompt
+    content: Any = prompt
     if screenshots:
         content = [{"type": "text", "text": prompt}]
         content.extend({"type": "image_url", "image_url": {"url": "data:image/png;base64," + shot["data"]}}
                        for shot in screenshots)
-    return [{"role": "system", "content": system}, {"role": "user", "content": content}]
+    return [{"role": "system", "content": llm_router.with_untrusted_policy(system)}, {"role": "user", "content": content}]
 
 
 def _clamp_score(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
     try:
         number = int(round(float(value)))
     except (TypeError, ValueError, OverflowError):
@@ -194,10 +202,14 @@ def normalize_review(data: Any) -> dict[str, Any]:
             area = "consistency"
         severity = _SEVERITY_ALIASES.get(str(item.get("severity") or "low").strip().lower(), "low")
         line_value = item.get("line")
-        try:
-            line = int(line_value) if line_value not in (None, "") else None
-        except (TypeError, ValueError, OverflowError):
+        if isinstance(line_value, bool):
             line = None
+        else:
+            try:
+                parsed_line = int(line_value) if line_value not in (None, "") else None
+                line = parsed_line if (parsed_line is not None and parsed_line > 0) else None
+            except (TypeError, ValueError, OverflowError):
+                line = None
         message = _clip(item.get("message") or item.get("body") or "", 1200).strip()
         suggestion = _clip(item.get("suggestion") or item.get("fix") or "", 1200).strip()
         if not message:
@@ -246,7 +258,13 @@ def parse_review(text: str, *, patches: dict[str, str] | None = None,
     if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
             or not data["summary"].strip() or str(data.get("verdict")).lower() not in _VERDICT_ALIASES):
         return None
+    if _PROMPT_LEAK_RE.search(data["summary"]):
+        return None
     review = normalize_review(data)
+    review["observations"] = [
+        o for o in review["observations"]
+        if not _PROMPT_LEAK_RE.search(o["message"]) and not _PROMPT_LEAK_RE.search(o["suggestion"])
+    ]
     if patches is None:
         return review
     shot_ids = {shot["name"] for shot in screenshots or []}

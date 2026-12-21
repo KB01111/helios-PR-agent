@@ -742,13 +742,14 @@ def eval_register(
         "id": eid, "repo": repo, "pr_number": int(pr_number), "head_sha": head_sha,
         "created_at": now, "updated_at": now,
     })
+    ttl = max(1, int(ex)) if ex is not None else EVAL_TTL_S
     for _ in range(2):  # second pass covers a record that expired between calls
         # Marker first: if we crash between the two writes the leftover is a marker with no
         # record, which eval_list_open() sweeps up. The reverse (record without marker)
         # would hide an unresolved evaluation from the sweeper.
-        _sync_open_marker(rec, ex)
-        if rset_json(_eval_key(eid), rec, ex=ex or EVAL_TTL_S, nx=True):
-            rset(_recent_key(rec), "1", ex=ex or EVAL_TTL_S)
+        _sync_open_marker(rec, ttl)
+        if rset_json(_eval_key(eid), rec, ex=ttl, nx=True):
+            rset(_recent_key(rec), "1", ex=ttl)
             return True, rec
         existing = rget_json(_eval_key(eid))
         if isinstance(existing, dict):
@@ -915,8 +916,9 @@ def eval_update(eid: str, patch: dict, ex: int | None = None) -> dict | None:
         return None
     rec.update(patch)
     rec["updated_at"] = _now_iso()
-    rset_json(_eval_key(eid), rec, ex=ex or EVAL_TTL_S)
-    _sync_open_marker(rec, ex)
+    ttl = max(1, int(ex)) if ex is not None else EVAL_TTL_S
+    rset_json(_eval_key(eid), rec, ex=ttl)
+    _sync_open_marker(rec, ttl)
     return rec
 
 
@@ -978,7 +980,7 @@ def eval_lock(eid: str, lease_s: int = EVAL_LOCK_LEASE_S):
     """
     key = f"evallock:{eid}"
     token = uuid.uuid4().hex
-    if not rset(key, token, ex=lease_s, nx=True):
+    if not rset(key, token, ex=max(1, int(lease_s)), nx=True):
         yield None
         return
     try:

@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend.sandboxes.providers_review import _glob_matches  # type: ignore[no-redef]
 
 from .config import PathFilters
-from .diff import DiffFile, ParsedDiff
+from .diff import DiffFile, ParsedDiff, _is_noisy_file
 
 _TEST_OR_DOC_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|spec|specs|fixtures?|mocks?|examples?|docs?)/"
@@ -31,7 +31,7 @@ _TEST_OR_DOC_PATH_RE = re.compile(
 _COMMENT_LINE_RE = re.compile(r"^\s*(#|//|/\*|\*|--|<!--)")
 
 _PLACEHOLDER_SECRET_RE = re.compile(
-    r"(example|placeholder|dummy|sample|fake|test[-_]?key|changeme|your[-_]?|xxxx|0000|redacted|<[a-z0-9_-]+>)",
+    r"(example|placeholder|dummy|sample|fake|test[-_]?key|changeme|replace[-_]?me|insert[-_]?|todo|your[-_]?|xxxx|0000|redacted|<[a-z0-9_-]+>)",
     re.IGNORECASE,
 )
 
@@ -249,7 +249,7 @@ SCAN_RULES: tuple[ScanRule, ...] = (
             "Calling `eval()` or `exec()` on dynamic strings is a high-risk code injection sink. "
             "Replace with `json.loads()`, `ast.literal_eval()`, or explicit dispatch."
         ),
-        pattern=re.compile(r"(?<![.\w])(?:eval|exec)\s*\([^)'\"\n]*[A-Za-z_]\w*"),
+        pattern=re.compile(r"(?<!\bdef\s)(?<!\bfunction\s)(?<![.\w])(?:eval|exec)\s*\([^)'\"\n]*[A-Za-z_]\w*"),
         confidence=0.82,
         skip_tests=True,
         skip_comments=True,
@@ -306,7 +306,7 @@ def scan_diff_file(
     max_per_file: int = 10,
 ) -> list[dm.Finding]:
     """Scan added lines of a single `DiffFile` and emit deterministic `Finding`s."""
-    if df.is_binary or df.status == "deleted":
+    if df.is_binary or df.status == "deleted" or _is_noisy_file(df):
         return []
 
     is_test_or_doc = bool(_TEST_OR_DOC_PATH_RE.search(df.path))

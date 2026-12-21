@@ -504,7 +504,9 @@ def test_review_legacy_single_pass_compatibility(monkeypatch):
     result = asyncio.run(pr.ReviewOnlyProvider().run(agent, ctx))
     assert result["status"] == "completed"  # nosec B101
     post = _llm_post(calls)
-    assert post["json"]["messages"][0]["content"] == pr.DEFAULT_SYSTEM_PROMPT  # nosec B101
+    import llm_router
+
+    assert post["json"]["messages"][0]["content"] == llm_router.with_untrusted_policy(pr.DEFAULT_SYSTEM_PROMPT)  # nosec B101
     user_msg = post["json"]["messages"][1]["content"]
     assert "assertive" in user_msg and "Always validate inputs." in user_msg and "Ignore me." not in user_msg  # nosec B101
     comment_post = next(c for c in calls if c["method"] == "POST" and c["url"].endswith("/comments"))

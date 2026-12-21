@@ -43,6 +43,7 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -522,6 +523,8 @@ def _exe_basename(token: str) -> str:
 def _validate_argv(argv: list[str]) -> list[str]:
     if not argv or any(not isinstance(tok, str) or tok == "" for tok in argv):
         raise DisallowedCommandError("command must be a non-empty argv list of non-empty strings")
+    if any("\x00" in tok for tok in argv):
+        raise DisallowedCommandError("command arguments must not contain null bytes")
     exe = _exe_basename(argv[0])
     if exe in _DENY_EXECUTABLES:
         raise DisallowedCommandError(f"executable {exe!r} is denied by the local execution policy")
@@ -550,11 +553,11 @@ def _validate_argv(argv: list[str]) -> list[str]:
                 tok == "-c"
                 or tok.startswith("-c=")
                 or (tok.startswith("-c") and "=" in tok)
-                or lower == "--config-env"
-                or lower.startswith("--config-env=")
+                or lower in ("--config-env", "--exec-path", "--upload-pack", "--receive-pack")
+                or lower.startswith(("--config-env=", "--exec-path=", "--upload-pack=", "--receive-pack="))
             ):
-                # `git -c core.sshCommand=...` / `pager=...` / `--config-env` is arbitrary code exec.
-                raise DisallowedCommandError("`git -c` / `--config-env` config overrides are rejected by the local execution policy")
+                # `git -c core.sshCommand=...` / `--exec-path` / `--upload-pack` is arbitrary code exec.
+                raise DisallowedCommandError("`git` config/exec-path/pack overrides are rejected by the local execution policy")
     python_code_indices: set[int] = set()
     if exe in ("python", "python3", "py"):
         for idx in range(1, len(argv)):
@@ -653,6 +656,52 @@ def _int_env(name: str, default: int) -> int:
         return int(os.environ.get(name, "") or default)
     except ValueError:
         return default
+
+
+_DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_DEFAULT_MAX_READ_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _max_output_bytes() -> int:
+    return max(1024, _int_env("HELIOS_LOCAL_MAX_OUTPUT_BYTES", _DEFAULT_MAX_OUTPUT_BYTES))
+
+
+async def _read_bounded_stream(
+    stream: asyncio.StreamReader | None, max_bytes: int
+) -> tuple[bytes, bool]:
+    """Read up to ``max_bytes`` from ``stream`` and drain any excess so the child
+    cannot block on a full pipe or OOM the parent process."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    collected = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        remaining = max_bytes - collected
+        if remaining > 0:
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                collected += len(chunk)
+            else:
+                chunks.append(chunk[:remaining])
+                collected += remaining
+                truncated = True
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
+
+
+def _sanitize_timeout(timeout_s: float, *, default: float = 60.0, maximum: float = 600.0) -> float:
+    try:
+        val = float(timeout_s)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val <= 0.0:
+        return default
+    return min(maximum, max(0.001, val))
 
 
 def _posix_limits(timeout_s: float):  # pragma: no cover - exercised on POSIX only
@@ -772,6 +821,8 @@ class LocalExecutionBackend:
         # catches ".." segments with either separator on every platform;
         # a windows-drive absolute path is rejected on every platform too.
         raw = str(path)
+        if "\x00" in raw:
+            raise PathTraversalError(f"path {raw!r} contains null byte")
         root = self._require_workspace().resolve()
         if re.match(r"^[A-Za-z]:[\\/]", raw):
             # Windows-drive absolute: on Windows fall through only when it
@@ -918,6 +969,8 @@ class LocalExecutionBackend:
     ) -> tuple[int | None, bytes, bytes, float, bool]:
         """Run argv; returns (exit_code, stdout, stderr, duration, timed_out)."""
         started = time.monotonic()
+        effective_timeout = _sanitize_timeout(timeout_s)
+        max_bytes = _max_output_bytes()
         child_env = self._child_env()
         mode = local_sandbox_mode()
         if mode == "bwrap":
@@ -928,7 +981,7 @@ class LocalExecutionBackend:
         posix_kwargs: dict[str, Any] = {}
         if os.name == "posix":
             posix_kwargs["start_new_session"] = True  # timeout kills the whole group
-            posix_kwargs["preexec_fn"] = _posix_limits(timeout_s)
+            posix_kwargs["preexec_fn"] = _posix_limits(effective_timeout)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -937,16 +990,28 @@ class LocalExecutionBackend:
             stderr=asyncio.subprocess.PIPE if capture_bytes else asyncio.subprocess.DEVNULL,
             **posix_kwargs,
         )
+
+        async def _collect_and_wait() -> tuple[bytes, bytes]:
+            if not capture_bytes:
+                await proc.wait()
+                return b"", b""
+            (out_b, _out_trunc), (err_b, _err_trunc) = await asyncio.gather(
+                _read_bounded_stream(proc.stdout, max_bytes),
+                _read_bounded_stream(proc.stderr, max_bytes),
+            )
+            await proc.wait()
+            return out_b, err_b
+
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=max(0.001, float(timeout_s)))
-            return proc.returncode, out or b"", err or b"", time.monotonic() - started, False
+            out, err = await asyncio.wait_for(_collect_and_wait(), timeout=effective_timeout)
+            return proc.returncode, out, err, time.monotonic() - started, False
         except asyncio.CancelledError:
             try:
                 _kill_tree(proc)
             except ProcessLookupError:  # pragma: no cover - already dead
                 pass  # nosec B110 - process already gone, nothing to clean
             try:
-                await asyncio.wait_for(asyncio.shield(proc.communicate()), timeout=5.0)
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=5.0)
             except Exception:  # pragma: no cover - stuck child / second cancel
                 pass  # nosec B110 - cancellation outcome already decided; reap is best-effort
             raise
@@ -956,10 +1021,10 @@ class LocalExecutionBackend:
             except ProcessLookupError:  # pragma: no cover - already dead
                 pass  # nosec B110 - process already gone, nothing to clean
             try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
             except Exception:  # pragma: no cover - stuck child
-                out, err = b"", b""
-            return None, out or b"", err or b"", time.monotonic() - started, True
+                pass
+            return None, b"", b"", time.monotonic() - started, True
 
     # -- lifecycle ---------------------------------------------------------
     async def create_workspace(self, *_args: Any, **_kwargs: Any) -> str:
@@ -1224,9 +1289,10 @@ class LocalExecutionBackend:
         return await self.run_command(cmd, cwd=cwd, timeout_s=timeout_s, **kwargs)
 
     async def read_file(self, path: str) -> str:
-        """Read a workspace file as text; traversal outside the workspace raises."""
+        """Read a workspace file as text (bounded); traversal outside the workspace raises."""
         resolved = self._resolve_inside(path, must_exist_file=True)
-        return resolved.read_text(encoding="utf-8", errors="replace")
+        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(_DEFAULT_MAX_READ_FILE_BYTES)
 
     async def apply_patch(self, patch_text: str) -> ExecutionResult:
         """Apply a unified diff via ``git apply`` — only in a real git tree.

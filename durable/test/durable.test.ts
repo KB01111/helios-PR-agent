@@ -328,3 +328,85 @@ test("http workflow endpoints support submission, deduplication, validation, and
     db.cleanup();
   }
 });
+
+test("http api rejects traversal run_ids, oversized bodies with 413, whitespace tokens, and hides internal errors", async () => {
+  const db = tmpDb();
+  const backend = fakeBackend(() => "done");
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  assert.throws(() => createApi(runner, "   "), /PI_DURABLE_TOKEN/);
+
+  const failingRunner = {
+    ...runner,
+    async stats() {
+      throw new Error("sqlite internal path /secret/db.sqlite failed");
+    },
+  };
+  const server = createApi(failingRunner, "s3cret");
+  await new Promise<void>((r) => server.listen(0, r));
+  const { port } = server.address() as { port: number };
+  const headers = { authorization: "Bearer s3cret", "content-type": "application/json" };
+  const call = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${port}${path}`, init);
+  try {
+    // Traversal in run_id (.. inside allowed charset) must be rejected.
+    const dotRun = await call("/v1/runs", { method: "POST", headers, body: JSON.stringify({ run_id: "a..b" }) });
+    assert.equal(dotRun.status, 400);
+    // Oversized body returns 413.
+    const huge = await call("/v1/runs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ run_id: "r1", pad: "x".repeat(5000) }),
+    });
+    assert.equal(huge.status, 413);
+    // Internal 500 error does not leak raw error message.
+    const errRes = await call("/v1/stats", { headers });
+    assert.equal(errRes.status, 500);
+    assert.deepEqual(await errRes.json(), { error: "internal error" });
+  } finally {
+    server.close();
+    await runner.close();
+    await runner.close(); // idempotent double close
+    await assert.rejects(runner.submit("after-close"), /closed/);
+    db.cleanup();
+  }
+});
+
+test("unknown backend states count as errors and eventually give up instead of polling forever", async () => {
+  const db = tmpDb();
+  const backend = fakeBackend(() => "bogus-state" as unknown as EnsureState);
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  try {
+    // NaN maxAgeMs falls back cleanly to default deadline rather than creating a never-expiring job.
+    await runner.submit("run-bogus", Number.NaN);
+    await until(async () => (await runner.stats()).live === 0);
+    assert.equal(backend.calls.get("run-bogus"), 3);
+    assert.deepEqual(backend.giveUps, ["run-bogus"]);
+  } finally {
+    await runner.close();
+    db.cleanup();
+  }
+});
+
+test("httpBackend rejects unsafe URLs, sets redirect: manual, and accepts empty 204 on giveUp", async () => {
+  const { httpBackend } = await import("../src/backend.ts");
+  assert.throws(() => httpBackend("https://user:pass@backend.example", "tok"), /invalid BACKEND_URL/);
+  assert.throws(() => httpBackend("ftp://backend.example", "tok"), /invalid BACKEND_URL/);
+
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/give-up")) {
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 403 });
+  };
+  try {
+    const client = httpBackend("https://backend.example", "tok");
+    await client.giveUp("r1", "deadline");
+    assert.equal(calls[0]?.init?.redirect, "manual");
+    assert.equal(await client.check(), "unauthorized");
+    assert.equal(calls[1]?.init?.redirect, "manual");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -1,4 +1,5 @@
 const fs = require("node:fs/promises");
+const path = require("node:path");
 const { chromium } = require("playwright");
 
 async function main() {
@@ -29,7 +30,15 @@ async function main() {
           return target.origin === origin ? request.continue() : request.abort();
         });
         const page = await context.newPage();
+        if (typeof name !== "string" || !name || path.basename(name) !== name || name.includes("..")) {
+          results.push({ name: String(name || ""), reason: "screenshot failed" });
+          continue;
+        }
         const target = new URL(route, origin);
+        if (target.origin !== origin) {
+          results.push({ name, reason: "preview redirected" });
+          continue;
+        }
         const response = await page.goto(target.href, { waitUntil: "load", timeout: 10_000 });
         if (!response?.ok()) {
           results.push({ name, reason: response ? "HTTP " + response.status() : reason });

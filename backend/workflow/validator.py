@@ -512,6 +512,18 @@ class FindingValidator:
                             f"Claimed line {start_line} is out of bounds for {file_path} ({line_count} lines)."
                         ),
                     )
+                if start_line is not None and end_line is not None and end_line < start_line:
+                    return ValidationVerdict(
+                        finding_id=fid,
+                        fingerprint=fp,
+                        state=ValidationState.FALSE_POSITIVE,
+                        reachable=False,
+                        applies_to_head=True,
+                        prompt_injection_detected=inj_detected,
+                        reasoning_summary=(
+                            f"Claimed line range {start_line}-{end_line} is invalid (end_line < start_line) for {file_path}."
+                        ),
+                    )
                 if end_line is not None and line_count > 0 and end_line > line_count:
                     return ValidationVerdict(
                         finding_id=fid,
@@ -879,6 +891,19 @@ class FindingValidator:
                 reasoning = (
                     (reasoning + " ") if reasoning else ""
                 ) + f"Downgraded from CONFIRMED: contradictory confirmation fields ({', '.join(contradictions)})."
+        elif (
+            is_high_risk
+            and not code_present
+            and not deterministic_proofs
+            and final_state in (ValidationState.FALSE_POSITIVE, ValidationState.REJECTED)
+        ):
+            final_state = ValidationState.NEEDS_EXECUTION
+            needs_exec_reason = needs_exec_reason or (
+                "Cannot dismiss high-risk finding without inspected file/diff code or deterministic proof."
+            )
+            reasoning = (
+                (reasoning + " ") if reasoning else ""
+            ) + "Escalated to NEEDS_EXECUTION: refusing to dismiss high-risk finding without code or deterministic proof."
         elif is_high_risk and final_state == ValidationState.UNVERIFIED:
             final_state = ValidationState.NEEDS_EXECUTION
             needs_exec_reason = needs_exec_reason or "High-risk finding remains unverified; execution required."

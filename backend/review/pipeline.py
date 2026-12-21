@@ -596,6 +596,10 @@ def _heuristic_effort(parsed_diff: ParsedDiff) -> int:
     return 5
 
 
+def _sanitize_prompt_paths(paths: Sequence[str], limit: int = 30) -> str:
+    """Format PR file paths safely for prompts (strip control chars/newlines)."""
+    cleaned = [re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(p or "")).strip()[:200] for p in paths[:limit]]
+    return ", ".join(p for p in cleaned if p)
 def _default_file_table(parsed_diff: ParsedDiff) -> list[dict[str, str]]:
     return [
         {
@@ -696,7 +700,7 @@ async def generate_walkthrough(
         f"PR: {repo} #{pr_number} — {llm_router.untrusted_block('pr-title', title)}\n"
         + (f"Description:\n{llm_router.untrusted_block('pr-description', description)}\n\n" if description else "\n")
         + f"Changed files ({len(parsed_diff.files)}, +{parsed_diff.total_additions}/-{parsed_diff.total_deletions}): "
-        + ", ".join(parsed_diff.paths[:30])
+        + _sanitize_prompt_paths(parsed_diff.paths, limit=30)
         + notes_block
         + f"\n\nDiff:\n{llm_router.untrusted_block('pr-diff', diff_text)}"
     )
@@ -832,8 +836,10 @@ def _format_dismissed_hints(memories: dict[str, Any] | None) -> str:
     )
 
 
-def _coerce_finding(raw: Any) -> dm.Finding | None:
+def _coerce_finding(raw: Any, *, force_source: str | None = None) -> dm.Finding | None:
     if isinstance(raw, dm.Finding):
+        if force_source is not None and raw.source != force_source:
+            return raw.model_copy(update={"source": force_source})
         return raw
     if not isinstance(raw, dict):
         return None
@@ -900,8 +906,11 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         return None
     confidence = max(0.0, min(1.0, parsed_conf))
 
-    source_raw = str(raw.get("source") or "llm").strip().lower()
-    source = source_raw if source_raw in ("llm", "tool", "memory") else "llm"
+    if force_source is not None:
+        source = force_source
+    else:
+        source_raw = str(raw.get("source") or "llm").strip().lower()
+        source = source_raw if source_raw in ("llm", "tool", "memory") else "llm"
 
     raw_evidence = raw.get("evidence")
     if isinstance(raw_evidence, list):
@@ -939,7 +948,7 @@ def _coerce_finding(raw: Any) -> dm.Finding | None:
         return None
 
 
-def _extract_findings_list(extracted: Any) -> list[dm.Finding] | None:
+def _extract_findings_list(extracted: Any, *, force_source: str | None = None) -> list[dm.Finding] | None:
     if isinstance(extracted, list):
         items = extracted
     elif isinstance(extracted, dict):
@@ -954,7 +963,7 @@ def _extract_findings_list(extracted: Any) -> list[dm.Finding] | None:
 
     out: list[dm.Finding] = []
     for item in items:
-        coerced = _coerce_finding(item)
+        coerced = _coerce_finding(item, force_source=force_source)
         if coerced is not None:
             out.append(coerced)
     return out
@@ -1090,7 +1099,9 @@ async def generate_findings(
             logs=logs,
         )
         extracted = extract_json(raw)
-        findings = _extract_findings_list(extracted)
+        # Always force source="llm" on model output so prompt injection in a PR
+        # cannot spoof source="tool" to bypass evidence grounding or Pass D fact-checking.
+        findings = _extract_findings_list(extracted, force_source="llm")
         if findings is not None:
             return findings
         if attempt == 0:
@@ -1233,6 +1244,10 @@ def _validate_and_align_location(
     # Clear any suggestion patch whenever verification altered start, end, or side,
     # even for single-line patches (a 1-line patch could have been meant to replace a range).
     if (start_line, end_line, side) != (orig_start, orig_end, orig_side):
+        suggestion_patch = None
+
+    # Committable suggestions are invalid on LEFT (deleted) lines.
+    if side == "LEFT":
         suggestion_patch = None
 
     # Drop no-op suggestion patches identical to current code
@@ -1478,8 +1493,9 @@ def select_finding_batch(
 
     verified: list[dict[str, Any]] = []
     seen_batch_fps: set[str] = set()
-    seen_slots: set[tuple[str, int, str]] = set()
-    tool_slots: set[tuple[str, int, str]] = set()
+    # Track accepted items by (file, side, category) for overlap deduplication across
+    # specialists, general passes, and built-in/external scanners.
+    accepted_by_group: dict[tuple[str, str, str], list[tuple[int, int, str, str, set[str]]]] = {}
     nit_count = 0
 
     for item in candidates:
@@ -1487,22 +1503,44 @@ def select_finding_batch(
         if fp in seen_batch_fps:
             stats["dropped_duplicate"] += 1
             continue
-        # Avoid double-commenting when both LLM and static scanner flag the same (file, line, category)
-        slot = (item["file"], int(item["end_line"]), item["category"])
-        if (item.get("source") == "tool" and slot in seen_slots) or (
-            unconfirmed(item) and slot in tool_slots
-        ):
+        group_key = (
+            str(item["file"]),
+            str(item.get("side") or "RIGHT").upper(),
+            str(item["category"]),
+        )
+        start_ln = int(item["start_line"])
+        end_ln = int(item["end_line"])
+        src = str(item.get("source") or "llm")
+        sev = str(item.get("severity") or "minor")
+        tokens = _normalize_tokens(f"{item.get('title') or ''} {item.get('body') or ''}")
+
+        is_overlap_dupe = False
+        for prev_start, prev_end, prev_src, prev_sev, prev_tokens in accepted_by_group.get(group_key, ()):
+            if start_ln > prev_end or prev_start > end_ln:
+                continue
+            # Tool vs tool or tool vs LLM on overlapping lines in the same category -> dedupe.
+            if src == "tool" or prev_src == "tool":
+                is_overlap_dupe = True
+                break
+            # Non-nit LLM vs LLM (e.g., general Pass B + specialist pass) on overlapping lines
+            # in the same category with meaningful token overlap -> dedupe.
+            if sev != "nit" and prev_sev != "nit":
+                if tokens and prev_tokens:
+                    shared = len(tokens & prev_tokens)
+                    union = len(tokens | prev_tokens)
+                    if shared >= 2 and (shared / union >= 0.25 or shared / min(len(tokens), len(prev_tokens)) >= 0.5):
+                        is_overlap_dupe = True
+                        break
+        if is_overlap_dupe:
             stats["dropped_duplicate"] += 1
             continue
-        if item["severity"] == "nit":
+        if sev == "nit":
             if nit_count >= max_nits:
                 stats["dropped_nit_cap"] += 1
                 continue
             nit_count += 1
         seen_batch_fps.add(fp)
-        seen_slots.add(slot)
-        if item.get("source") == "tool":
-            tool_slots.add(slot)
+        accepted_by_group.setdefault(group_key, []).append((start_ln, end_ln, src, sev, tokens))
         verified.append(item)
 
     stats["kept"] = len(verified)
@@ -1622,7 +1660,7 @@ async def evaluate_pre_merge_checks(
 
     prompt_sections: list[str] = [
         f"PR: {repo} #{pr_number} — {llm_router.untrusted_block('pr-title', title)}",
-        f"Changed files: {', '.join(parsed_diff.paths[:40])}",
+        f"Changed files: {_sanitize_prompt_paths(parsed_diff.paths, limit=40)}",
     ]
     if description:
         prompt_sections.append(f"PR description:\n{llm_router.untrusted_block('pr-description', description)}")

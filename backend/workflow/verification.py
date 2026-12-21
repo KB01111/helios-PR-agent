@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 
 class TestOutcomeClass(str, Enum):
+    __test__ = False
     PASSED = "PASSED"
     DETERMINISTIC_FAILURE = "DETERMINISTIC_FAILURE"
     LIKELY_FLAKY = "LIKELY_FLAKY"

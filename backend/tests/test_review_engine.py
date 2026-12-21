@@ -2320,10 +2320,11 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
             return _FakeResp(201, {"id": 100})
         raise AssertionError((method, url))
 
-    empty_replies = iter([
-        json.dumps({"summary": "ok", "effort": 1, "file_table": [], "sequence_diagram": None}),
-        json.dumps({"findings": []}),
-    ])
+    async def empty_llm(messages, json_mode):
+        if "PR walkthrough" in messages[0]["content"]:
+            return json.dumps({"summary": "ok", "effort": 1, "file_table": [], "sequence_diagram": None})
+        return json.dumps({"findings": []})
+
     res_unrec = asyncio.run(
         run_structured_review(
             {"id": "a", "name": "Bot"},
@@ -2336,7 +2337,7 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
                 "github_token": "tok",
             },
             github_client=_MockGitHubClient(unrec_gh),
-            llm_call=lambda m, j: asyncio.sleep(0, result=next(empty_replies)),
+            llm_call=empty_llm,
         )
     )
     assert res_unrec["status"] == "completed"

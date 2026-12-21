@@ -115,8 +115,12 @@ _TRUSTED_HOSTS = {
 # ---------------------------------------------------------------------------
 
 
+def _norm_path(path: str) -> str:
+    return str(path or "").replace("\\", "/")
+
+
 def _basename(path: str) -> str:
-    return path.rsplit("/", 1)[-1]
+    return _norm_path(path).rsplit("/", 1)[-1]
 
 
 def _ext(path: str) -> str:
@@ -166,6 +170,8 @@ def extract_facts(title: str, files: Iterable[dict[str, Any]], truncated: bool =
 
 
 def _as_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
     try:
         return max(0, int(value))
     except (TypeError, ValueError):
@@ -178,22 +184,23 @@ def _as_int(value: Any) -> int:
 
 
 def _kind(path: str) -> str:
-    if _HARD_SENSITIVE_RE.search(path):
+    norm = _norm_path(path)
+    if _HARD_SENSITIVE_RE.search(norm):
         return "sensitive"
-    base = _basename(path).lower()
-    if _ext(path) in _DOC_EXTS or path.lower().startswith("docs/") or base in _DOC_NAMES:
+    base = _basename(norm).lower()
+    if _ext(norm) in _DOC_EXTS or norm.lower().startswith("docs/") or base in _DOC_NAMES:
         return "docs"
-    if _is_lockfile(path):
+    if _is_lockfile(norm):
         return "lock"
-    if _TEST_RE.search(path):
+    if _TEST_RE.search(norm):
         return "test"
-    if _SOFT_SENSITIVE_RE.search(path):
+    if _SOFT_SENSITIVE_RE.search(norm):
         return "sensitive"
-    if _ext(path) in _UI_EXTS:
+    if _ext(norm) in _UI_EXTS:
         return "ui"
-    if base in _CONFIG_NAMES or base.startswith("requirements") or _ext(path) in _CONFIG_EXTS:
+    if base in _CONFIG_NAMES or base.startswith("requirements") or _ext(norm) in _CONFIG_EXTS:
         return "config"
-    if _ext(path) in _SRC_EXTS:
+    if _ext(norm) in _SRC_EXTS:
         return "source"
     return "other"
 
@@ -232,6 +239,16 @@ def decide(facts: dict[str, Any], conf_floor: float = DEFAULT_CONF_FLOOR) -> dic
 
 
 def _decide(facts: dict[str, Any], conf_floor: float) -> dict[str, Any]:
+    if not isinstance(facts, dict):
+        return _decision(ESCALATE_HUMAN, 0.3, "none", "LOW_CONFIDENCE_GRAY_ZONE")
+    try:
+        floor = float(conf_floor)
+        if not math.isfinite(floor):
+            floor = DEFAULT_CONF_FLOOR
+        else:
+            floor = min(1.0, max(0.0, floor))
+    except (TypeError, ValueError):
+        floor = DEFAULT_CONF_FLOOR
     files = [f for f in (facts.get("files") or []) if isinstance(f, dict) and f.get("path")]
     if not files:
         return _decision(ESCALATE_HUMAN, 0.3, "none", "LOW_CONFIDENCE_GRAY_ZONE")
@@ -265,7 +282,7 @@ def _decide(facts: dict[str, Any], conf_floor: float) -> dict[str, Any]:
     churn = sum(churn_of(f) for f, _ in code)
     count = lambda kind: sum(1 for _, k in code if k == kind)  # noqa: E731
     probs = class_probs(n_code, churn, count("ui"), count("test"), count("config"), count("source"))
-    return _decision_from_probs(probs, conf_floor)
+    return _decision_from_probs(probs, floor)
 
 
 def _decision_from_probs(probs: list[float], conf_floor: float) -> dict[str, Any]:
@@ -295,8 +312,18 @@ def disposition(decision: dict[str, Any], level: str, conf_auto: float, conf_flo
     ``observe`` is handled by callers (record only, legacy behaviour runs).
     Returns ``"auto"`` (act now) or ``"ask"`` (park in the escalation inbox).
     """
+    if not isinstance(decision, dict):
+        return ASK
     kind = decision.get("decision")
-    conf = float(decision.get("confidence") or 0.0)
+    raw_conf = decision.get("confidence")
+    if isinstance(raw_conf, bool):
+        return ASK
+    try:
+        conf = float(raw_conf or 0.0)
+    except (TypeError, ValueError):
+        return ASK
+    if not math.isfinite(conf):
+        return ASK
     if kind == ESCALATE_HUMAN:
         return ASK
     if level == "assist":

@@ -298,14 +298,18 @@ async def verify_fix(
     parts = [
         redact_text(f"Repository: {repo} (PR #{pr_number})"),
         redact_text(f"File: {file_path}"),
-        "Reported finding(s) this fix must resolve:\n" + _findings_block(findings),
-        "Code before the fix (numbered, windows around the findings):\n```\n"
-        + redact_text(excerpt)
-        + "\n```",
-        "Candidate diff produced by the fixer:\n```diff\n" + redact_text(diff_text) + "\n```",
+        "Reported finding(s) this fix must resolve:\n"
+        + llm_router.untrusted_block("findings", _findings_block(findings)),
+        "Code before the fix (numbered, windows around the findings):\n"
+        + llm_router.untrusted_block("file-excerpt", f"```\n{redact_text(excerpt)}\n```"),
+        "Candidate diff produced by the fixer:\n"
+        + llm_router.untrusted_block("candidate-diff", f"```diff\n{redact_text(diff_text)}\n```"),
     ]
     if instruction.strip():
-        parts.append("The author also asked for:\n" + redact_text(instruction.strip())[:600])
+        parts.append(
+            "The author also asked for:\n"
+            + llm_router.untrusted_block("instruction", redact_text(instruction.strip())[:600])
+        )
     if excerpt_truncated or diff_truncated:
         parts.append(
             "Note: the excerpt or diff above was truncated. If the decisive lines are missing, "
@@ -322,7 +326,7 @@ async def verify_fix(
         )
 
     messages = [
-        {"role": "system", "content": _VERIFY_SYSTEM_PROMPT},
+        {"role": "system", "content": llm_router.with_untrusted_policy(_VERIFY_SYSTEM_PROMPT)},
         {"role": "user", "content": "\n\n".join(parts)},
     ]
 
