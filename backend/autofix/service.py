@@ -97,13 +97,16 @@ def _gh_headers(token: str) -> dict[str, str]:
 
 
 def _is_safe_repo_path(path: str) -> bool:
-    norm = str(path or "").strip().replace("\\", "/").lstrip("/")
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+        return False
+    norm = raw.replace("\\", "/").lstrip("/")
     if not norm or norm.startswith("/") or ".." in norm.split("/"):
         return False
     low = norm.lower()
     if low == ".git" or low.startswith(".git/"):
         return False
-    if low.startswith(".github/workflows/"):
+    if low.startswith((".github/workflows/", ".github/actions/")):
         return False
     return True
 
@@ -323,6 +326,7 @@ async def _generate_llm_edits(
     *,
     objections: list[str] | None = None,
     client: httpx.AsyncClient | None = None,
+    route_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     chain = llm_router.route_chain()
     if not any(llm_key_for(r.provider)[0] for r in chain):
@@ -400,6 +404,8 @@ async def _generate_llm_edits(
         )
     except Exception as exc:
         return [], f"LLM fix generation failed ({type(exc).__name__})"
+    if route_out is not None and result.provider and result.model:
+        route_out.append(f"{result.provider}:{result.model}")
     raw = result.content
 
     parsed = extract_json(raw)
@@ -445,6 +451,7 @@ async def _llm_fix_with_verification(
     verifier_on = verification_enabled()
 
     for attempt in range(1, _MAX_FIX_ITERATIONS + 1):
+        gen_routes: list[str] = []
         edits, llm_summary = await _generate_llm_edits(
             repo,
             pr_num,
@@ -455,6 +462,7 @@ async def _llm_fix_with_verification(
             memories,
             objections=objections,
             client=client,
+            route_out=gen_routes,
         )
         if not edits:
             if llm_summary:
@@ -488,6 +496,7 @@ async def _llm_fix_with_verification(
             original=original,
             proposed=content,
             instruction=instruction,
+            generator_route=gen_routes[-1] if gen_routes else None,
             client=client,
         )
         verifications.append({
@@ -1019,6 +1028,42 @@ async def run_pr_fix(
                 iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
             )
             return _save_fix_run(run)
+
+        # 4b. Fail-closed verification gate for mutating modes (push / stacked):
+        # never commit or push LLM-authored patches that failed independent verification.
+        if verifications:
+            latest_by_file: dict[str, dict[str, Any]] = {}
+            for v in verifications:
+                v_file = str(v.get("file") or "")
+                if v_file:
+                    latest_by_file[v_file] = v
+            unverified_files = [
+                f"{fname} ({rec.get('verdict') or 'unverified'})"
+                for fname, rec in sorted(latest_by_file.items())
+                if not (rec.get("available") is True and rec.get("verdict") == "fixed")
+            ]
+            if unverified_files:
+                run = dm.FixRun(
+                    id=run_id,
+                    repo=repo,
+                    pr_number=pr_num,
+                    mode=mode,
+                    status="failed",
+                    target=scope,
+                    finding_fingerprints=fixed_fps or [fp for fp, _ in selected],
+                    files_changed=sorted(updated_files.keys()),
+                    summary=summary_text[:2000],
+                    diff=full_diff,
+                    error=(
+                        "Refusing to commit unverified or rejected AI fix in "
+                        f"{mode} mode: {', '.join(unverified_files)}. Inspect the diff in preview mode."
+                    )[:500],
+                    author=author,
+                    created_at=now_iso,
+                    verification=verifications,
+                    iterations=max((int(v.get("attempts") or 0) for v in verifications), default=0),
+                )
+                return _save_fix_run(run)
 
         # 5. Deliver via atomic commit (push or stacked PR)
         commit_msg = (

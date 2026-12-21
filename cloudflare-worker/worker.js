@@ -132,6 +132,19 @@ export async function verifyAnySignature(env, rawBody, header) {
   return Boolean(repoOk | appOk);
 }
 
+function parseTimeoutMs(raw, fallback, min = 1, max = 30_000) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+const DELIVERY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function sanitizeDeliveryId(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return DELIVERY_ID_RE.test(s) ? s : crypto.randomUUID();
+}
+
 function backendBase(env) {
   const raw = String(env.BACKEND_URL || "").trim().replace(/\/+$/, "");
   let url;
@@ -140,6 +153,8 @@ function backendBase(env) {
   } catch {
     return null;
   }
+  // Reject embedded credentials, query strings, or fragments that would corrupt or leak auth.
+  if (url.username || url.password || url.search || url.hash) return null;
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return null;
   return raw;
@@ -169,7 +184,8 @@ export async function forward(env, item) {
       method: "POST",
       headers,
       body: item.body,
-      signal: AbortSignal.timeout(Number(env.FORWARD_TIMEOUT_MS) || FORWARD_TIMEOUT_MS),
+      redirect: "manual",
+      signal: AbortSignal.timeout(parseTimeoutMs(env.FORWARD_TIMEOUT_MS, FORWARD_TIMEOUT_MS)),
     });
     if (resp.ok) return "ok";
     // 409 = another handler holds the claim right now; 5xx = cold/failing backend.
@@ -295,7 +311,7 @@ export async function handleWebhook(request, env, _ctx) {
   const skip = skipReason(event, payload, env);
   if (skip) return json({ skipped: skip }, 202);
 
-  const delivery = request.headers.get("x-github-delivery") || crypto.randomUUID();
+  const delivery = sanitizeDeliveryId(request.headers.get("x-github-delivery"));
   // External bot review/comment activity is forwarded for backend collection,
   // tagged so backend/logs can distinguish it. The worker executes nothing.
   const item = { body: bodyText, event, delivery, signature, externalReviewer: isExternalReviewerEvent(event, payload, env) };
@@ -327,8 +343,26 @@ export async function replayParked(env, slot = 0) {
   let replayed = 0;
   for (let i = 0; i < Math.min(KV_REPLAY_BATCH, names.length); i++) {
     const name = names[(start + i) % names.length];
-    const stored = await env.PENDING.get(name, "json");
+    let stored;
+    try {
+      stored = await env.PENDING.get(name, "json");
+    } catch (err) {
+      console.error(`corrupt parked delivery ${name}: ${err && err.name}`);
+      try { await env.PENDING.delete(name); } catch { /* best-effort */ }
+      continue;
+    }
     if (!stored) continue;
+    if (
+      typeof stored !== "object" ||
+      typeof stored.body !== "string" ||
+      typeof stored.event !== "string" ||
+      typeof stored.delivery !== "string" ||
+      typeof stored.signature !== "string"
+    ) {
+      console.error(`malformed parked delivery ${name}; dropping`);
+      try { await env.PENDING.delete(name); } catch { /* best-effort */ }
+      continue;
+    }
     const result = await forward(env, stored);
     if (result === "retry") continue; // stays parked until it succeeds or its 24h TTL ends
     await env.PENDING.delete(name);
@@ -342,12 +376,14 @@ export async function sweepBackend(env) {
   const base = backendBase(env);
   if (!base) return { swept: false };
   const headers = { "user-agent": "helios-edge-worker" };
-  if (env.BACKEND_API_TOKEN) headers.authorization = `Bearer ${env.BACKEND_API_TOKEN}`;
+  const apiToken = typeof env.BACKEND_API_TOKEN === "string" ? env.BACKEND_API_TOKEN.trim() : "";
+  if (apiToken) headers.authorization = `Bearer ${apiToken}`;
   try {
     const resp = await fetch(`${base}/decisions/sweep`, {
       method: "POST",
       headers,
-      signal: AbortSignal.timeout(Number(env.SWEEP_TIMEOUT_MS) || 15000),
+      redirect: "manual",
+      signal: AbortSignal.timeout(parseTimeoutMs(env.SWEEP_TIMEOUT_MS, 15000)),
     });
     if (!resp.ok) console.error(`sweep failed: HTTP ${resp.status}`);
     return { swept: resp.ok };
@@ -359,8 +395,14 @@ export async function sweepBackend(env) {
 
 export async function runCron(env, scheduledTime = Date.now()) {
   const minute = Math.floor(scheduledTime / 60000);
-  const parked =
-    minute % KV_REPLAY_EVERY_MIN === 0 ? await replayParked(env, minute / KV_REPLAY_EVERY_MIN) : { replayed: 0 };
+  let parked = { replayed: 0 };
+  if (minute % KV_REPLAY_EVERY_MIN === 0) {
+    try {
+      parked = await replayParked(env, minute / KV_REPLAY_EVERY_MIN);
+    } catch (err) {
+      console.error(`replayParked failed: ${err && err.name}`);
+    }
+  }
   const sweep = await sweepBackend(env);
   return { ...parked, ...sweep };
 }

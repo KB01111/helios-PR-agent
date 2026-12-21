@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 
@@ -60,7 +61,8 @@ class UpstashBoxProvider:
             return out
 
         try:
-            exec_timeout = max(0.01, float(pr_context.get("test_timeout_s") or 120.0))
+            raw_timeout = float(pr_context.get("test_timeout_s") or 120.0)
+            exec_timeout = min(600.0, max(0.01, raw_timeout)) if math.isfinite(raw_timeout) else 120.0
         except (TypeError, ValueError):
             exec_timeout = 120.0
 

@@ -30,6 +30,10 @@ export const DEFAULT_TUNING: DispatchTuning = {
 /** After the deadline, how long to keep retrying a failed give-up notification before the job ends anyway. */
 const GIVE_UP_GRACE_MS = 24 * 60 * 60 * 1000;
 
+function safeDelayMs(ms: number, fallback = 5_000): number {
+  return Number.isFinite(ms) && ms >= 0 ? ms : fallback;
+}
+
 export const DISPATCH_TASK_NAME = "pragent.dispatch-run";
 export const WORKFLOW_TICK_TASK_NAME = "pragent.workflow-tick";
 
@@ -75,24 +79,29 @@ export function createDispatchTask(backend: BackendClient, tuning: DispatchTunin
             // Do not end the task with the run still queued: keep retrying the notification, but not forever.
             if (runtime.now() >= deadline + GIVE_UP_GRACE_MS) return done({ status: "gave_up" });
             const next = errors + 1;
-            return runtime.sleepUntil(runtime.now() + tuning.backoffMs(next), { phase: "ensure", errors: next, giveUp: abandon }, context);
+            return runtime.sleepUntil(runtime.now() + safeDelayMs(tuning.backoffMs(next)), { phase: "ensure", errors: next, giveUp: abandon }, context);
           }
         }
+
+        const recordError = () => {
+          const next = errors + 1;
+          const delay = safeDelayMs(tuning.backoffMs(next));
+          if (next >= tuning.maxErrors) {
+            // Decide to abandon now; the next invocation delivers the notification (and retries it if that fails too).
+            return runtime.sleepUntil(
+              runtime.now() + delay,
+              { phase: "ensure", errors: next, giveUp: "backend unreachable from the durable worker" },
+              context,
+            );
+          }
+          return runtime.sleepUntil(runtime.now() + delay, { phase: "ensure", errors: next }, context);
+        };
 
         let state;
         try {
           state = await backend.ensure(runId);
         } catch {
-          const next = errors + 1;
-          if (next >= tuning.maxErrors) {
-            // Decide to abandon now; the next invocation delivers the notification (and retries it if that fails too).
-            return runtime.sleepUntil(
-              runtime.now() + tuning.backoffMs(next),
-              { phase: "ensure", errors: next, giveUp: "backend unreachable from the durable worker" },
-              context,
-            );
-          }
-          return runtime.sleepUntil(runtime.now() + tuning.backoffMs(next), { phase: "ensure", errors: next }, context);
+          return recordError();
         }
 
         switch (state) {
@@ -102,8 +111,13 @@ export function createDispatchTask(backend: BackendClient, tuning: DispatchTunin
             return done({ status: "failed" });
           case "missing":
             return done({ status: "missing" });
-          default: // started | running | busy: look again shortly
-            return runtime.sleepUntil(runtime.now() + tuning.pollMs, { phase: "ensure", errors: 0 }, context);
+          case "started":
+          case "running":
+          case "busy":
+            return runtime.sleepUntil(runtime.now() + safeDelayMs(tuning.pollMs), { phase: "ensure", errors: 0 }, context);
+          default:
+            // Unknown/malformed state must not reset errors or poll forever.
+            return recordError();
         }
       },
     },
@@ -143,12 +157,29 @@ export function createWorkflowTickTask(backend: BackendClient, tuning: DispatchT
             if (runtime.now() >= deadline + GIVE_UP_GRACE_MS) return done({ status: "gave_up" });
             const next = errors + 1;
             return runtime.sleepUntil(
-              runtime.now() + tuning.backoffMs(next),
+              runtime.now() + safeDelayMs(tuning.backoffMs(next)),
               { phase: "tick", errors: next, giveUp: abandon },
               context,
             );
           }
         }
+
+        const recordError = () => {
+          const next = errors + 1;
+          const delay = safeDelayMs(tuning.backoffMs(next));
+          if (next >= tuning.maxErrors) {
+            return runtime.sleepUntil(
+              runtime.now() + delay,
+              { phase: "tick", errors: next, giveUp: "backend unreachable from the durable worker" },
+              context,
+            );
+          }
+          return runtime.sleepUntil(
+            runtime.now() + delay,
+            { phase: "tick", errors: next },
+            context,
+          );
+        };
 
         let state;
         try {
@@ -157,19 +188,7 @@ export function createWorkflowTickTask(backend: BackendClient, tuning: DispatchT
           }
           state = await backend.tickWorkflow(taskId);
         } catch {
-          const next = errors + 1;
-          if (next >= tuning.maxErrors) {
-            return runtime.sleepUntil(
-              runtime.now() + tuning.backoffMs(next),
-              { phase: "tick", errors: next, giveUp: "backend unreachable from the durable worker" },
-              context,
-            );
-          }
-          return runtime.sleepUntil(
-            runtime.now() + tuning.backoffMs(next),
-            { phase: "tick", errors: next },
-            context,
-          );
+          return recordError();
         }
 
         switch (state) {
@@ -185,12 +204,18 @@ export function createWorkflowTickTask(backend: BackendClient, tuning: DispatchT
             return done({ status: "superseded" });
           case "cancelled":
             return done({ status: "cancelled" });
-          default: // started | running | busy | waiting: poll again shortly
+          case "started":
+          case "running":
+          case "busy":
+          case "waiting":
             return runtime.sleepUntil(
-              runtime.now() + tuning.pollMs,
+              runtime.now() + safeDelayMs(tuning.pollMs),
               { phase: "tick", errors: 0 },
               context,
             );
+          default:
+            // Unknown/malformed workflow state must not reset errors or poll forever.
+            return recordError();
         }
       },
     },

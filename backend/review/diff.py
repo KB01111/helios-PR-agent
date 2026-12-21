@@ -41,7 +41,7 @@ _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s?(.*))?$"
 )
 _DIFF_GIT_RE = re.compile(
-    r'^diff --git (?:"?a/(.+?)"?) (?:"?b/(.+?)"?)$'
+    r'^diff --git ("?a/.+?"?) ("?b/.+?"?)$'
 )
 _MIN_FILE_SLICE = 120
 
@@ -50,11 +50,47 @@ class DiffFetchError(RuntimeError):
     """Raised when the PR diff cannot be fetched from GitHub."""
 
 
-def _clean_repo_path(path: str) -> str:
-    """Normalize a repository-relative path WITHOUT stripping real `a/` or `b/` directories."""
+_GIT_OCTAL_RE = re.compile(r'\\([0-7]{3}|[abfnrtv\\"])')
+_GIT_SINGLE_ESCAPES: dict[str, bytes] = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _unescape_git_path(path: str) -> str:
+    """Decode git C-quoted path escapes (e.g. ``\"a/caf\\303\\251.py\"``)."""
     s = (path or "").strip()
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        s = s[1:-1]
+        inner = s[1:-1]
+        if "\\" not in inner:
+            return inner
+        buf = bytearray()
+        pos = 0
+        for m in _GIT_OCTAL_RE.finditer(inner):
+            if m.start() > pos:
+                buf.extend(inner[pos : m.start()].encode("utf-8", errors="surrogateescape"))
+            tok = m.group(1)
+            if len(tok) == 3 and tok.isdigit():
+                buf.append(int(tok, 8))
+            else:
+                buf.extend(_GIT_SINGLE_ESCAPES.get(tok, tok.encode("utf-8")))
+            pos = m.end()
+        if pos < len(inner):
+            buf.extend(inner[pos:].encode("utf-8", errors="surrogateescape"))
+        return buf.decode("utf-8", errors="replace")
+    return s
+
+
+def _clean_repo_path(path: str) -> str:
+    """Normalize a repository-relative path WITHOUT stripping real `a/` or `b/` directories."""
+    s = _unescape_git_path(path)
     while s.startswith("./"):
         s = s[2:]
     return s.lstrip("/")
@@ -62,9 +98,7 @@ def _clean_repo_path(path: str) -> str:
 
 def _normalize_path(path: str) -> str:
     """Strip at most one unified-diff `a/` or `b/` prefix plus surrounding quotes."""
-    s = (path or "").strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        s = s[1:-1]
+    s = _unescape_git_path(path)
     if s.startswith("a/") or s.startswith("b/"):
         s = s[2:]
     while s.startswith("./"):
@@ -379,10 +413,16 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
         if line.startswith("diff --git "):
             m = _DIFF_GIT_RE.match(line)
             if m:
-                # _DIFF_GIT_RE already stripped the single a/ and b/ diff prefixes;
-                # do not strip a real top-level directory named a/ or b/.
-                old_path = _clean_repo_path(m.group(1))
-                new_path = _clean_repo_path(m.group(2))
+                # Decode git C-quoted paths first, then strip only the single
+                # unified-diff a/ or b/ prefix (preserving real a/ or b/ dirs).
+                old_raw = _unescape_git_path(m.group(1))
+                new_raw = _unescape_git_path(m.group(2))
+                if old_raw.startswith("a/"):
+                    old_raw = old_raw[2:]
+                if new_raw.startswith("b/"):
+                    new_raw = new_raw[2:]
+                old_path = _clean_repo_path(old_raw)
+                new_path = _clean_repo_path(new_raw)
             else:
                 parts = line.rsplit(" b/", 1)
                 if len(parts) == 2:
@@ -409,7 +449,7 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
             raw_new = line[4:].split("\t", 1)[0].strip()
             if raw_new == "/dev/null":
                 status = "deleted"
-            else:
+            elif not new_path:
                 new_path = _normalize_path(raw_new)
         elif (
             line.startswith("Binary files ")
@@ -684,15 +724,43 @@ _KIND_PRIORITY: dict[str, int] = {
 }
 
 
+_VENDOR_OR_GENERATED_DIR_RE = re.compile(
+    r"(^|/)(?:vendor|node_modules|third_party|__generated__|dist|build|\.next)/",
+    re.IGNORECASE,
+)
+
+_GENERATED_OR_LOCK_SUFFIXES: tuple[str, ...] = (
+    ".pb.go",
+    "_pb2.py",
+    "_pb2_grpc.py",
+    ".generated.ts",
+    ".generated.tsx",
+    ".generated.js",
+    ".g.dart",
+    ".freezed.dart",
+    ".designer.cs",
+    "uv.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "gemfile.lock",
+    "flake.lock",
+    "mix.lock",
+    "pdm.lock",
+    "pipfile.lock",
+    "npm-shrinkwrap.json",
+)
+
+
 def _is_noisy_file(df: DiffFile) -> bool:
     if df.is_binary:
         return True
     if decider._is_lockfile(df.path):
         return True
     low = df.path.lower()
-    if low.endswith(_NOISY_SUFFIXES):
+    if low.endswith(_NOISY_SUFFIXES) or low.endswith(_GENERATED_OR_LOCK_SUFFIXES):
         return True
-    if "Binary files" in df.raw:
+    if _VENDOR_OR_GENERATED_DIR_RE.search(df.path):
         return True
     return False
 

@@ -7,6 +7,7 @@ from .service import (
     get_wiki_state,
     index_repo,
     is_wiki_enabled,
+    retrieve_wiki_context,
     update_wiki_settings,
 )
 
@@ -18,5 +19,6 @@ __all__ = [
     "get_wiki_state",
     "index_repo",
     "is_wiki_enabled",
+    "retrieve_wiki_context",
     "update_wiki_settings",
 ]

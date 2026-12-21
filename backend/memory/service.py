@@ -15,6 +15,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import posixpath
 import re
 import uuid
@@ -41,12 +42,14 @@ try:  # cwd=backend
     import redaction
     import store
     from sandboxes.providers_review import _glob_matches
+    from workflow.learning import strip_invisible_chars, unsafe_policy_reason
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import github_app  # type: ignore[no-redef]
     from backend import redaction  # type: ignore[no-redef]
     from backend import store  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import _glob_matches  # type: ignore[no-redef]
+    from backend.workflow.learning import strip_invisible_chars, unsafe_policy_reason  # type: ignore[no-redef]
 
 log = logging.getLogger("pr-agent.memory")
 
@@ -96,11 +99,75 @@ _REMEMBER_PREFIX_RE = re.compile(
 _NOISE_COMMENT_RE = re.compile(
     r"(?i)^(?:lgtm|looks\s+good|thanks?(?:\s+you)?|done|fixed|nice|ship\s+it|\+1|approved|merged)[\s!.?]*$"
 )
+_SPECULATIVE_COMMENT_RE = re.compile(
+    r"(?i)(?:\b(?:"
+    r"maybe|perhaps|not\s+sure|i\s+wonder|might\s+want\s+to|could\s+maybe|"
+    r"just\s+a\s+thought|probably|i\s+guess|might\s+be\s+worth|feel\s+free\s+to\s+ignore"
+    r")\b|^(?:nit|optional|fyi|imo)\s*[:\-])"
+)
 _MARKDOWN_LINK_ONLY_RE = re.compile(r"^\[[^\]]+\]\([^)]+\)$")
 
 _MAX_BOOTSTRAP_DOC_FACTS = 10
 _MAX_MERGED_PR_LEARNINGS = 5
 _DISMISS_COUNTER_TTL_S = 180 * 24 * 3600
+
+
+def _safe_float(
+    value: Any,
+    default: float,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(out):
+        return default
+    if lo is not None and out < lo:
+        out = lo
+    if hi is not None and out > hi:
+        out = hi
+    return out
+
+
+def _safe_int(value: Any, default: int = 0, *, lo: int | None = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        return default
+    if lo is not None and out < lo:
+        out = lo
+    return out
+
+
+def is_poisoned_memory_text(text: str | None) -> str | None:
+    """Return a reason code when ``text`` contains prompt injection or an unsafe
+    policy override (disabling security scans, bypassing verification/merge gates,
+    blanket finding suppression, or system-prompt spoofing), else ``None``."""
+    return unsafe_policy_reason(text)
+
+
+def _clean_memory_text(text: str, *, redact: bool = True) -> str:
+    cleaned = strip_invisible_chars(text)
+    if redact:
+        cleaned = redaction.redact_text(cleaned)
+    return cleaned.strip()
+
+
+def _is_near_duplicate_tokens(
+    toks_a: set[str],
+    toks_b: set[str],
+    *,
+    threshold: float = 0.85,
+) -> bool:
+    if not toks_a or not toks_b:
+        return False
+    union = toks_a | toks_b
+    return (len(toks_a & toks_b) / len(union)) >= threshold
 
 
 def _now_iso() -> str:
@@ -169,7 +236,12 @@ def _load_all_raw(repo: str) -> list[dict[str, Any]]:
         return []
     entries: list[dict[str, Any]] = []
     for item in store.rget_json_many(keys):
-        if isinstance(item, dict) and item.get("id") and item.get("text"):
+        if (
+            isinstance(item, dict)
+            and valid_memory_id(item.get("id"))
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+        ):
             entries.append(item)
     return entries
 
@@ -184,7 +256,7 @@ def _eviction_key(item: dict[str, Any], *, protected: bool = False) -> tuple[Any
     """
     is_blocking = 1 if (item.get("blocking") and item.get("status") != "archived") else 0
     status_rank = 0 if item.get("status") == "archived" else 1
-    hits = int(item.get("hits") or 0)
+    hits = _safe_int(item.get("hits"), 0)
     last_used = str(item.get("last_used") or "")
     used = 1 if (last_used or hits > 0) else 0
     is_protected = 1 if protected else 0
@@ -216,8 +288,9 @@ def _prune_entries_to_cap(
         if not vid:
             continue
         try:
-            if store.rdelete(dm.memory_key(repo, vid)) > 0:
-                removed += 1
+            with store.key_lock(f"memlock:{repo.lower()}:{vid}"):
+                if store.rdelete(dm.memory_key(repo, vid)) > 0:
+                    removed += 1
         except Exception as exc:
             if collect_errors is None:
                 raise
@@ -249,7 +322,18 @@ def _prepare_memory_entry(
         raise TypeError("entry must be a MemoryEntry or dict")
 
     if isinstance(data.get("text"), str):
-        data["text"] = redaction.redact_text(data["text"]).strip()
+        raw_text = strip_invisible_chars(data["text"]).strip()
+        poison_raw = is_poisoned_memory_text(raw_text)
+        if poison_raw:
+            raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+        cleaned_text = _clean_memory_text(raw_text, redact=True)
+        poison_clean = is_poisoned_memory_text(cleaned_text)
+        if poison_clean:
+            raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+        data["text"] = cleaned_text
+    if "expires_at" in data and data["expires_at"] is not None:
+        if _parse_iso(data["expires_at"]) is None:
+            raise ValueError(f"invalid expires_at timestamp: {data['expires_at']!r}")
     if "scope_globs" in data:
         data["scope_globs"] = _norm_globs(data["scope_globs"])
     else:
@@ -319,7 +403,24 @@ def add_memory(repo: str, entry: dm.MemoryEntry | dict[str, Any]) -> dict[str, A
         validated = _prepare_memory_entry(repo, entry)
         mem_id = validated["id"]
         store.rset_json(dm.memory_key(repo, mem_id), validated)
-        _prune_to_cap(repo, protect_id=mem_id)
+        entries = _load_all_raw(repo)
+        cap = max(1, int(dm.MEMORY_MAX_ENTRIES_PER_REPO))
+        excess = len(entries) - cap
+        if excess > 0:
+            victims = sorted(
+                entries,
+                key=lambda e: _eviction_key(e, protected=str(e.get("id") or "") == mem_id),
+            )[:excess]
+            victim_ids = {str(v.get("id") or "") for v in victims}
+            if mem_id in victim_ids:
+                store.rdelete(dm.memory_key(repo, mem_id))
+                raise ValueError(
+                    "Repository memory is at capacity; archive an existing rule before adding a new one."
+                )
+            for vid in victim_ids:
+                if vid:
+                    with store.key_lock(f"memlock:{repo.lower()}:{vid}"):
+                        store.rdelete(dm.memory_key(repo, vid))
         return validated
 
 
@@ -347,7 +448,15 @@ def _update_memory_record(
             if field_key not in _UPDATABLE_FIELDS:
                 continue
             if field_key == "text" and isinstance(value, str):
-                merged[field_key] = redaction.redact_text(value).strip()
+                raw_text = strip_invisible_chars(value).strip()
+                poison_raw = is_poisoned_memory_text(raw_text)
+                if poison_raw:
+                    raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+                cleaned_text = _clean_memory_text(raw_text, redact=True)
+                poison_clean = is_poisoned_memory_text(cleaned_text)
+                if poison_clean:
+                    raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+                merged[field_key] = cleaned_text
             elif field_key == "scope_globs":
                 merged[field_key] = _norm_globs(value)
             else:
@@ -484,7 +593,12 @@ def render_memory_markdown(repo: str) -> str:
     """Render active learnings, repo facts, dismissed patterns, and profile into
     ``.pr-agent/memory.md`` format for zero-host GitHub Actions-lite mode."""
     dm.memory_prefix(repo)
-    active = list_memories(repo, status="active")
+    now = datetime.now(timezone.utc)
+    active = [
+        m for m in list_memories(repo, status="active")
+        if not _is_entry_expired(m, now=now)
+        and not is_poisoned_memory_text(m.get("text"))
+    ]
     profile = get_repo_profile(repo)
 
     lines: list[str] = [
@@ -617,28 +731,50 @@ def retrieve_for_diff(
     if not norm_paths or max_chars <= 0:
         return {"rules": [], "dismissed": [], "used_ids": []}
 
-    active = list_memories(repo, status="active")
+    now = datetime.now(timezone.utc)
+    repo_active = [
+        e for e in list_memories(repo, status="active")
+        if not _is_entry_expired(e, now=now)
+        and not is_poisoned_memory_text(e.get("text"))
+    ]
+    active = list(repo_active)
     if include_org:
         org = repo.split("/", 1)[0]
         # Only a repository rule that actually applies to this diff overrides
         # the inherited organization rule; a same-text rule scoped elsewhere
         # must not suppress org coverage on the current paths.
+        matching_repo_entries = [
+            e for e in repo_active
+            if _entry_matches_paths(e, norm_paths)[0]
+        ]
         repo_texts = {
             _norm_dedupe_text(str(e.get("text") or ""))
-            for e in active
-            if _entry_matches_paths(e, norm_paths)[0]
+            for e in matching_repo_entries
         }
+        org_candidates: list[dict[str, Any]] = []
         for org_entry in list_org_memories(org, status="active"):
+            if _is_entry_expired(org_entry, now=now) or is_poisoned_memory_text(org_entry.get("text")):
+                continue
+            if not _entry_matches_paths(org_entry, norm_paths)[0]:
+                continue
             norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
             if norm_text and norm_text not in repo_texts:
                 tagged = dict(org_entry)
                 tagged["inherited_org"] = org
-                active.append(tagged)
+                org_candidates.append(tagged)
+        if org_candidates and matching_repo_entries:
+            org_conflicts = detect_cross_scope_conflicts(matching_repo_entries, org_candidates)
+            suppressed_org_ids = {
+                str(c["higher_scope_entry"].get("id") or "") for c in org_conflicts
+            }
+            org_candidates = [
+                e for e in org_candidates if str(e.get("id") or "") not in suppressed_org_ids
+            ]
+        active.extend(org_candidates)
     if not active:
         return {"rules": [], "dismissed": [], "used_ids": []}
 
     diff_tokens = _extract_tokens(diff_text) | _extract_tokens(" ".join(norm_paths))
-    now = datetime.now(timezone.utc)
 
     scored_rules: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
     scored_dismissed: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
@@ -652,7 +788,7 @@ def retrieve_for_diff(
             overlap = len(mem_tokens & diff_tokens) / len(mem_tokens)
         else:
             overlap = 0.0
-        confidence = float(entry.get("confidence", 0.7))
+        confidence = _safe_float(entry.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0)
         blocking_bonus = 3.0 if entry.get("blocking") else 0.0
         specificity_bonus = 0.5 if specific else 0.0
         ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
@@ -673,6 +809,7 @@ def retrieve_for_diff(
     scored_dismissed.sort(key=lambda item: item[0], reverse=True)
 
     selected_rules: list[dict[str, Any]] = []
+    selected_rule_sigs: list[tuple[str, str, set[str]]] = []
     reserved_dismissed: list[dict[str, Any]] = []
     overflow_dismissed: list[dict[str, Any]] = []
     skipped_dismissed: list[dict[str, Any]] = []
@@ -693,9 +830,23 @@ def retrieve_for_diff(
                 skipped_dismissed.append(entry)
 
     for _, entry in scored_rules:
+        # Suppress near-duplicate lower-ranked rules of the same kind and polarity
+        # to keep prompt token usage lean and non-repetitive.
+        e_text = str(entry.get("text") or "")
+        e_toks = _extract_tokens(e_text)
+        e_kind = str(entry.get("kind") or "learning")
+        e_pol = _rule_polarity(e_text)
+        if any(
+            skind == e_kind
+            and spol == e_pol
+            and _is_near_duplicate_tokens(e_toks, stoks, threshold=0.85)
+            for skind, spol, stoks in selected_rule_sigs
+        ):
+            continue
         cost = _entry_char_cost(entry)
         if used_chars + cost <= max_chars:
             selected_rules.append(entry)
+            selected_rule_sigs.append((e_kind, e_pol, e_toks))
             used_chars += cost
 
     # Fill any leftover budget with remaining dismissed patterns.
@@ -794,6 +945,8 @@ def _record_retrieval_hits(
             latest = store.rget_json(key)
             if not isinstance(latest, dict) or latest.get("status") != "active":
                 continue
+            if _is_entry_expired(latest) or is_poisoned_memory_text(latest.get("text")):
+                continue
             matched, _ = _entry_matches_paths(latest, norm_paths)
             if not matched:
                 continue
@@ -813,7 +966,7 @@ def _record_retrieval_hits(
                     deferred_dismissed.append(deferred_item)
                 continue
             updated = dict(latest)
-            updated["hits"] = int(updated.get("hits") or 0) + 1
+            updated["hits"] = _safe_int(updated.get("hits"), 0) + 1
             updated["last_used"] = now_iso
             store.rset_json(key, updated)
             returned = dict(updated)
@@ -961,8 +1114,19 @@ def record_finding_dismissal(
         raise ValueError("invalid pr_number")
 
     now_iso = _now_iso()
-    clean_reason = str(reason or "").strip()
-    clean_author = str(author or "").strip()
+    raw_reason = _clean_memory_text(str(reason or ""), redact=True)
+    poison_reason = is_poisoned_memory_text(raw_reason)
+    if poison_reason:
+        log.warning(
+            "memory.dismissal: ignoring poisoned dismissal reason for %s#%d (%s)",
+            repo,
+            pr_num,
+            poison_reason,
+        )
+        clean_reason = ""
+    else:
+        clean_reason = raw_reason
+    clean_author = strip_invisible_chars(author).strip()
     has_valid_fp = bool(fingerprint and dm._FINGERPRINT_RE.fullmatch(fingerprint))
 
     claim_cm = (
@@ -1058,10 +1222,10 @@ def record_finding_dismissal(
                     dismissal_id and isinstance(applied_ids, list) and dismissal_id in applied_ids
                 )
                 if (needs_pattern_step and not already_applied) or has_new_reason:
-                    new_conf = min(1.0, round(float(existing.get("confidence", 0.7)) + 0.1, 3))
+                    new_conf = min(1.0, round(_safe_float(existing.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0) + 0.1, 3))
                     if has_new_reason:
                         candidate = f"{new_text}; {clean_reason}"
-                        if len(candidate) <= dm.MEMORY_TEXT_MAX:
+                        if len(candidate) <= dm.MEMORY_TEXT_MAX and not is_poisoned_memory_text(candidate):
                             new_text = candidate
                     merged_globs = _norm_globs(
                         list(existing.get("scope_globs") or []) + _dismissal_scope_globs(file_path)
@@ -1085,23 +1249,24 @@ def record_finding_dismissal(
                     full_text = f"{base_text} — Reason: {clean_reason}"
                 else:
                     full_text = f"{base_text} (dismissed {count} times)"
-                full_text = full_text[:dm.MEMORY_TEXT_MAX]
-                conf = 0.8 if clean_reason else min(1.0, round(0.7 + 0.1 * max(0, count - 2), 3))
-                new_entry: dict[str, Any] = {
-                    "id": mem_id,
-                    "kind": "dismissed_pattern",
-                    "text": full_text,
-                    "scope_globs": _dismissal_scope_globs(file_path),
-                    "source": "dismissal",
-                    "author": clean_author[:80] or None,
-                    "confidence": conf,
-                    "blocking": False,
-                    "status": "active",
-                }
-                if dismissal_id:
-                    new_entry["_dismissal_ids"] = [dismissal_id]
-                memory_entry = add_memory(repo, new_entry)
-                pattern_created = True
+                full_text = _clean_memory_text(full_text, redact=True)[:dm.MEMORY_TEXT_MAX]
+                if full_text and not is_poisoned_memory_text(full_text):
+                    conf = 0.8 if clean_reason else min(1.0, round(0.7 + 0.1 * max(0, count - 2), 3))
+                    new_entry: dict[str, Any] = {
+                        "id": mem_id,
+                        "kind": "dismissed_pattern",
+                        "text": full_text,
+                        "scope_globs": _dismissal_scope_globs(file_path),
+                        "source": "dismissal",
+                        "author": clean_author[:80] or None,
+                        "confidence": conf,
+                        "blocking": False,
+                        "status": "active",
+                    }
+                    if dismissal_id:
+                        new_entry["_dismissal_ids"] = [dismissal_id]
+                    memory_entry = add_memory(repo, new_entry)
+                    pattern_created = True
 
         if has_valid_fp:
             store.rset(done_key, now_iso, ex=_DISMISS_COUNTER_TTL_S)
@@ -1502,8 +1667,11 @@ def _extract_doc_facts(filename: str, text: str) -> list[tuple[str, list[str]]]:
         # Only keep non-bullet lines if they explicitly state a rule/convention.
         if not is_bullet and not _GUIDANCE_RE.search(bullet):
             continue
-        cleaned = re.sub(r"\s+", " ", bullet)[:300]
+        cleaned = re.sub(r"\s+", " ", strip_invisible_chars(bullet))[:300].strip()
         if len(cleaned) < 18:
+            continue
+        if is_poisoned_memory_text(cleaned):
+            log.warning("memory.bootstrap: skipping poisoned doc rule from %s", filename)
             continue
         facts.append((f"[{filename}] {cleaned}", ["**"]))
         if len(facts) >= _MAX_BOOTSTRAP_DOC_FACTS:
@@ -1824,7 +1992,7 @@ def _clean_comment_guidance(raw_body: str) -> str:
     # Strip quoted reply lines and fenced code blocks before testing guidance patterns.
     lines: list[str] = []
     in_fence = False
-    for line in str(raw_body or "").splitlines():
+    for line in strip_invisible_chars(raw_body).splitlines():
         s = line.strip()
         if s.startswith("```"):
             in_fence = not in_fence
@@ -1835,11 +2003,18 @@ def _clean_comment_guidance(raw_body: str) -> str:
     joined = re.sub(r"\s+", " ", " ".join(lines)).strip()
     if not joined or _NOISE_COMMENT_RE.fullmatch(joined):
         return ""
+    if is_poisoned_memory_text(joined):
+        return ""
     # Strip explicit `@pr-agent remember/learn` prefix if present.
     stripped = _REMEMBER_PREFIX_RE.sub("", joined).strip()
     if stripped != joined and len(stripped) >= 10:
+        if is_poisoned_memory_text(stripped):
+            return ""
         return stripped[:400]
     if not _GUIDANCE_RE.search(joined):
+        return ""
+    # Reject speculative/hedged comments so low-confidence chatter does not pollute memory.
+    if _SPECULATIVE_COMMENT_RE.search(joined):
         return ""
     # Avoid capturing bare questions with no actionable rule.
     if joined.endswith("?") and "?" not in joined[:-1] and not re.search(r"(?i)\b(?:always|never|must|remember|do not|don'?t)\b", joined):
@@ -1863,7 +2038,21 @@ def extract_learnings_from_merged_pr(
     if int(pr_number) <= 0:
         raise ValueError("invalid pr_number")
 
-    existing_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in _load_all_raw(repo)}
+    existing_entries = _load_all_raw(repo)
+    existing_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in existing_entries}
+    existing_sigs: list[tuple[set[str], list[str], str]] = [
+        (
+            _extract_tokens(str(e.get("text") or "")),
+            _norm_globs(e.get("scope_globs")),
+            _rule_polarity(str(e.get("text") or "")),
+        )
+        for e in existing_entries
+        if e.get("status") != "archived"
+    ]
+    active_blocking = [
+        e for e in existing_entries
+        if e.get("status") == "active" and e.get("blocking") and e.get("kind") != "dismissed_pattern"
+    ]
     created: list[dict[str, Any]] = []
     status = "active" if auto_approve else "pending"
 
@@ -1881,12 +2070,31 @@ def extract_learnings_from_merged_pr(
         norm = _norm_dedupe_text(cleaned)
         if norm in existing_texts:
             continue
-        existing_texts.add(norm)
 
         user = item.get("user") if isinstance(item.get("user"), dict) else {}
-        author = (str(item.get("author") or user.get("login") or item.get("by") or "").strip()[:80]) or None
+        author = (strip_invisible_chars(item.get("author") or user.get("login") or item.get("by") or "").strip()[:80]) or None
         path = _norm_path(str(item.get("path") or item.get("file") or ""))
         scope_globs = [_escape_glob_literal(path)] if path else ["**"]
+
+        cand_tokens = _extract_tokens(cleaned)
+        cand_pol = _rule_polarity(cleaned)
+        # Skip near-duplicates on overlapping scopes.
+        if any(
+            pol == cand_pol
+            and _globs_can_overlap(globs, scope_globs)
+            and _is_near_duplicate_tokens(cand_tokens, toks, threshold=0.80)
+            for toks, globs, pol in existing_sigs
+        ):
+            continue
+        # Never extract a PR comment that contradicts an active blocking rule.
+        if active_blocking and detect_cross_scope_conflicts(
+            active_blocking,
+            [{"text": cleaned, "scope_globs": scope_globs, "kind": "learning", "status": status}],
+        ):
+            continue
+
+        existing_texts.add(norm)
+        existing_sigs.append((cand_tokens, scope_globs, cand_pol))
 
         mem = add_memory(
             repo,
@@ -1922,7 +2130,12 @@ def _load_all_org_raw(org: str) -> list[dict[str, Any]]:
         return []
     entries: list[dict[str, Any]] = []
     for item in store.rget_json_many(keys):
-        if isinstance(item, dict) and item.get("id") and item.get("text"):
+        if (
+            isinstance(item, dict)
+            and valid_memory_id(item.get("id"))
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+        ):
             entries.append(item)
     return entries
 
@@ -1965,7 +2178,18 @@ def add_org_memory(org: str, entry: dm.MemoryEntry | dict[str, Any]) -> dict[str
     with store.key_lock(_org_lock_key(org)):
         data = entry.model_dump() if isinstance(entry, dm.MemoryEntry) else dict(entry)
         if isinstance(data.get("text"), str):
-            data["text"] = redaction.redact_text(data["text"]).strip()
+            raw_text = strip_invisible_chars(data["text"]).strip()
+            poison_raw = is_poisoned_memory_text(raw_text)
+            if poison_raw:
+                raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+            cleaned_text = _clean_memory_text(raw_text, redact=True)
+            poison_clean = is_poisoned_memory_text(cleaned_text)
+            if poison_clean:
+                raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+            data["text"] = cleaned_text
+        if "expires_at" in data and data["expires_at"] is not None:
+            if _parse_iso(data["expires_at"]) is None:
+                raise ValueError(f"invalid expires_at timestamp: {data['expires_at']!r}")
         data["scope_globs"] = _norm_globs(data.get("scope_globs"))
         supplied_id = str(data.get("id") or "").strip()
         if supplied_id:
@@ -2021,7 +2245,15 @@ def update_org_memory(org: str, mem_id: str, patch: dict[str, Any]) -> dict[str,
                 if field_key not in _UPDATABLE_FIELDS:
                     continue
                 if field_key == "text" and isinstance(value, str):
-                    merged[field_key] = redaction.redact_text(value).strip()
+                    raw_text = strip_invisible_chars(value).strip()
+                    poison_raw = is_poisoned_memory_text(raw_text)
+                    if poison_raw:
+                        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+                    cleaned_text = _clean_memory_text(raw_text, redact=True)
+                    poison_clean = is_poisoned_memory_text(cleaned_text)
+                    if poison_clean:
+                        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+                    merged[field_key] = cleaned_text
                 elif field_key == "scope_globs":
                     merged[field_key] = _norm_globs(value)
                 else:
@@ -2071,26 +2303,49 @@ def simulate_retrieval(
             "candidate_count": 0,
         }
 
+    now = datetime.now(timezone.utc)
     statuses = {"active", "pending"} if include_pending else {"active"}
-    candidates = [e for e in _load_all_raw(repo) if e.get("status") in statuses]
+    repo_candidates = [
+        e for e in _load_all_raw(repo)
+        if e.get("status") in statuses
+        and not _is_entry_expired(e, now=now)
+        and not is_poisoned_memory_text(e.get("text"))
+    ]
+    candidates = list(repo_candidates)
     if include_org:
         org = repo.split("/", 1)[0]
         # Only active repository rules that apply to these paths override an
         # inherited org rule; pending or out-of-scope duplicates must not.
+        matching_active_repo = [
+            e for e in repo_candidates
+            if e.get("status") == "active" and _entry_matches_paths(e, norm_paths)[0]
+        ]
         repo_texts = {
             _norm_dedupe_text(str(e.get("text") or ""))
-            for e in candidates
-            if e.get("status") == "active" and _entry_matches_paths(e, norm_paths)[0]
+            for e in matching_active_repo
         }
+        org_candidates: list[dict[str, Any]] = []
         for org_entry in list_org_memories(org, status="active"):
+            if _is_entry_expired(org_entry, now=now) or is_poisoned_memory_text(org_entry.get("text")):
+                continue
+            if not _entry_matches_paths(org_entry, norm_paths)[0]:
+                continue
             norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
             if norm_text and norm_text not in repo_texts:
                 tagged = dict(org_entry)
                 tagged["inherited_org"] = org
-                candidates.append(tagged)
+                org_candidates.append(tagged)
+        if org_candidates and matching_active_repo:
+            org_conflicts = detect_cross_scope_conflicts(matching_active_repo, org_candidates)
+            suppressed_org_ids = {
+                str(c["higher_scope_entry"].get("id") or "") for c in org_conflicts
+            }
+            org_candidates = [
+                e for e in org_candidates if str(e.get("id") or "") not in suppressed_org_ids
+            ]
+        candidates.extend(org_candidates)
 
     diff_tokens = _extract_tokens(diff_text) | _extract_tokens(" ".join(norm_paths))
-    now = datetime.now(timezone.utc)
 
     scored_rules: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
     scored_dismissed: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
@@ -2112,7 +2367,7 @@ def simulate_retrieval(
         if not norm_paths and not overlap_tokens:
             continue
         overlap = (len(overlap_tokens) / len(mem_tokens)) if mem_tokens else 0.0
-        confidence = float(entry.get("confidence", 0.7))
+        confidence = _safe_float(entry.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0)
         blocking_bonus = 3.0 if entry.get("blocking") else 0.0
         specificity_bonus = 0.5 if specific else 0.0
         ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
@@ -2362,12 +2617,12 @@ def analyze_hygiene(
     contradictions.sort(key=lambda x: len(x["shared_topics"]), reverse=True)
 
     low_confidence = [
-        e for e in non_archived if float(e.get("confidence", 0.7)) < 0.60
+        e for e in non_archived if _safe_float(e.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0) < 0.60
     ]
 
     stale_entries: list[dict[str, Any]] = []
     for e in non_archived:
-        hits = int(e.get("hits") or 0)
+        hits = _safe_int(e.get("hits"), 0)
         ref_dt = _parse_iso(e.get("last_used")) or _parse_iso(e.get("created_at"))
         if ref_dt is None:
             continue
@@ -2456,8 +2711,8 @@ def merge_memories(
             str(mid) for mid in (keep.get("_merged_ids") or [])
             if isinstance(mid, str) and mid
         }
-        total_hits = int(keep.get("hits") or 0)
-        max_conf = float(keep.get("confidence", 0.7))
+        total_hits = _safe_int(keep.get("hits"), 0)
+        max_conf = _safe_float(keep.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0)
         is_blocking = bool(keep.get("blocking")) if blocking is None else bool(blocking)
         latest_used = keep.get("last_used")
 
@@ -2471,8 +2726,8 @@ def merge_memories(
                 for g in _norm_globs(rec.get("scope_globs")):
                     if g not in combined_globs:
                         combined_globs.append(g)
-            total_hits += int(rec.get("hits") or 0)
-            max_conf = max(max_conf, float(rec.get("confidence", 0.7)))
+            total_hits += _safe_int(rec.get("hits"), 0)
+            max_conf = max(max_conf, _safe_float(rec.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0))
             if blocking is None and rec.get("blocking"):
                 is_blocking = True
             rec_used = rec.get("last_used")
@@ -2486,7 +2741,15 @@ def merge_memories(
 
         updated = dict(keep)
         if text is not None and text.strip():
-            updated["text"] = redaction.redact_text(text).strip()[:dm.MEMORY_TEXT_MAX]
+            raw_merge_text = strip_invisible_chars(text).strip()
+            poison_raw = is_poisoned_memory_text(raw_merge_text)
+            if poison_raw:
+                raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+            cleaned_merge_text = _clean_memory_text(raw_merge_text, redact=True)[:dm.MEMORY_TEXT_MAX]
+            poison_clean = is_poisoned_memory_text(cleaned_merge_text)
+            if poison_clean:
+                raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+            updated["text"] = cleaned_merge_text
         updated["scope_globs"] = _norm_globs(combined_globs)
         updated["hits"] = total_hits
         updated["confidence"] = round(min(1.0, max_conf), 3)
@@ -2539,36 +2802,49 @@ def decay_stale_memories(
     with store.key_lock(_repo_lock_key(repo)):
         entries = _load_all_raw(repo)
         for entry in entries:
-            if entry.get("status") != "active" or entry.get("blocking"):
-                continue
-            hits = int(entry.get("hits") or 0)
-            ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
-            if ref_dt is None:
-                continue
-            age_days = (now - ref_dt).total_seconds() / 86400.0
-            if hits > 0 or age_days < stale_days:
+            if entry.get("status") != "active":
                 continue
             mem_id = str(entry.get("id") or "")
             if not mem_id:
                 continue
+            is_expired = _is_entry_expired(entry, now=now)
+            if not is_expired:
+                if entry.get("blocking"):
+                    continue
+                hits = _safe_int(entry.get("hits"), 0)
+                ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
+                if ref_dt is None:
+                    continue
+                age_days = (now - ref_dt).total_seconds() / 86400.0
+                if hits > 0 or age_days < stale_days:
+                    continue
+            else:
+                hits = _safe_int(entry.get("hits"), 0)
             with store.key_lock(f"memlock:{repo.lower()}:{mem_id}"):
                 latest = store.rget_json(dm.memory_key(repo, mem_id))
-                if not isinstance(latest, dict):
+                if not isinstance(latest, dict) or latest.get("status") != "active":
                     continue
-                if latest.get("status") != "active" or latest.get("blocking"):
-                    continue
-                # A retrieval may have recorded a hit after the outer snapshot.
-                if int(latest.get("hits") or 0) != hits or latest.get("last_used") != entry.get("last_used"):
-                    continue
-                old_conf = float(latest.get("confidence", 0.7))
-                new_conf = round(max(0.0, old_conf - abs(decay_step)), 3)
-                will_archive = new_conf < archive_below
-                updated = dict(latest)
-                updated["confidence"] = new_conf
-                if will_archive:
+                if _is_entry_expired(latest, now=now):
+                    updated = dict(latest)
                     updated["status"] = "archived"
-                if not dry_run:
-                    store.rset_json(dm.memory_key(repo, mem_id), updated)
+                    if not dry_run:
+                        store.rset_json(dm.memory_key(repo, mem_id), updated)
+                    will_archive = True
+                else:
+                    if latest.get("blocking"):
+                        continue
+                    # A retrieval may have recorded a hit after the outer snapshot.
+                    if _safe_int(latest.get("hits"), 0) != hits or latest.get("last_used") != entry.get("last_used"):
+                        continue
+                    old_conf = _safe_float(latest.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0)
+                    new_conf = round(max(0.0, old_conf - abs(decay_step)), 3)
+                    will_archive = new_conf < archive_below
+                    updated = dict(latest)
+                    updated["confidence"] = new_conf
+                    if will_archive:
+                        updated["status"] = "archived"
+                    if not dry_run:
+                        store.rset_json(dm.memory_key(repo, mem_id), updated)
             if will_archive:
                 archived.append(updated)
             else:
@@ -2681,13 +2957,14 @@ def _norm_memory_scope(scope: str | dm.MemoryScope) -> str:
 def sanitize_knowledge_text(text: str, *, target_scope: str | dm.MemoryScope) -> str:
     """Sanitize knowledge text for ``target_scope``.
 
-    Always applies ``redaction.redact_text``. When ``target_scope`` is beyond
-    ``repository`` (``project``, ``tenant``, ``approved_general_knowledge``),
-    also strips emails, private ``owner/repo`` identifiers, GitHub repo URLs,
-    and absolute local filesystem paths.
+    Always strips invisible/control characters and applies
+    ``redaction.redact_text``. When ``target_scope`` is beyond ``repository``
+    (``project``, ``tenant``, ``approved_general_knowledge``), also strips
+    emails, private ``owner/repo`` identifiers, GitHub repo URLs, and absolute
+    local filesystem paths.
     """
     scope_val = _norm_memory_scope(target_scope)
-    out = redaction.redact_text(text)
+    out = redaction.redact_text(strip_invisible_chars(text))
 
     if scope_val in _BEYOND_REPO_SCOPES:
         out = _GITHUB_REPO_URL_RE.sub("[REDACTED_REPO_URL]", out)
@@ -2770,9 +3047,16 @@ def add_scoped_memory(
             scope_id = "global"
 
     prefix = dm.scoped_memory_prefix(scope_val, scope_id, tenant_id=tenant_id)
-    sanitized_text = sanitize_knowledge_text(text, target_scope=scope_val)
+    raw_cleaned = strip_invisible_chars(text).strip()
+    poison_raw = is_poisoned_memory_text(raw_cleaned)
+    if poison_raw:
+        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+    sanitized_text = sanitize_knowledge_text(raw_cleaned, target_scope=scope_val)
     if not sanitized_text:
         raise ValueError("memory text must be non-empty")
+    poison_sanitized = is_poisoned_memory_text(sanitized_text)
+    if poison_sanitized:
+        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_sanitized})")
 
     prov = dict(provenance or {})
     if category:
@@ -2824,6 +3108,45 @@ def add_scoped_memory(
         validated = dm.MemoryEntry.model_validate(payload).model_dump()
         validated["scope_globs"] = _norm_globs(validated["scope_globs"])
         store.rset_json(f"{prefix}{mid}", validated)
+
+        # Enforce per-scope entry cap (prune expired entries first, then LRU).
+        cap = (
+            max(1, int(dm.ORG_MEMORY_MAX_ENTRIES))
+            if scope_val in _BEYOND_REPO_SCOPES
+            else max(1, int(dm.MEMORY_MAX_ENTRIES_PER_REPO))
+        )
+        all_keys = store.rkeys(f"{prefix}*")
+        if len(all_keys) > cap:
+            now = datetime.now(timezone.utc)
+            all_entries = [
+                item for item in store.rget_json_many(all_keys)
+                if isinstance(item, dict) and valid_memory_id(item.get("id"))
+            ]
+            # Evict expired entries first before touching active non-expired ones.
+            excess = len(all_entries) - cap
+            if excess > 0:
+                expired_ids = [
+                    str(e["id"]) for e in all_entries
+                    if str(e["id"]) != mid and _is_entry_expired(e, now=now)
+                ]
+                for eid in expired_ids[:excess]:
+                    store.rdelete(f"{prefix}{eid}")
+                    excess -= 1
+                if excess > 0:
+                    surviving = [e for e in all_entries if str(e["id"]) not in set(expired_ids)]
+                    victims = sorted(
+                        surviving,
+                        key=lambda e: _eviction_key(e, protected=str(e.get("id") or "") == mid),
+                    )[:excess]
+                    victim_ids = {str(v.get("id") or "") for v in victims}
+                    if mid in victim_ids:
+                        store.rdelete(f"{prefix}{mid}")
+                        raise ValueError(
+                            f"Scoped memory ({scope_val}) is at capacity; archive an existing rule before adding a new one."
+                        )
+                    for vid in victim_ids:
+                        if vid:
+                            store.rdelete(f"{prefix}{vid}")
         return validated
 
 
@@ -2901,7 +3224,15 @@ def update_scoped_memory(
             if field_key not in _SCOPED_UPDATABLE_FIELDS:
                 continue
             if field_key == "text" and isinstance(value, str):
-                merged["text"] = sanitize_knowledge_text(value, target_scope=scope_val)[:dm.MEMORY_TEXT_MAX]
+                raw_val = strip_invisible_chars(value).strip()
+                poison_raw = is_poisoned_memory_text(raw_val)
+                if poison_raw:
+                    raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
+                cleaned_val = sanitize_knowledge_text(raw_val, target_scope=scope_val)[:dm.MEMORY_TEXT_MAX]
+                poison_clean = is_poisoned_memory_text(cleaned_val)
+                if poison_clean:
+                    raise ValueError(f"unsafe or poisoned memory text rejected ({poison_clean})")
+                merged["text"] = cleaned_val
                 if scope_val in _BEYOND_REPO_SCOPES or merged["text"] != value.strip():
                     merged["sanitized"] = True
             elif field_key == "scope_globs":
@@ -3066,13 +3397,19 @@ def promote_memory(
             "explicit approver is required to promote to approved_general_knowledge"
         )
 
-    raw_text = str(data.get("text") or "").strip()
+    raw_text = strip_invisible_chars(str(data.get("text") or "")).strip()
     if not raw_text:
         raise ValueError("cannot promote empty memory text")
+    poison_raw = is_poisoned_memory_text(raw_text)
+    if poison_raw:
+        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_raw})")
 
     sanitized_text = sanitize_knowledge_text(raw_text, target_scope=target_scope_val)
     if not sanitized_text:
         raise ValueError("memory text is empty after sanitization")
+    poison_sanitized = is_poisoned_memory_text(sanitized_text)
+    if poison_sanitized:
+        raise ValueError(f"unsafe or poisoned memory text rejected ({poison_sanitized})")
 
     def _sanitize_prov_value(val: Any) -> Any:
         if isinstance(val, str):
@@ -3167,7 +3504,11 @@ def retrieve_scoped_knowledge(
     def _filter_matching(items: list[dict[str, Any]], scope_name: str) -> list[dict[str, Any]]:
         matched_items: list[dict[str, Any]] = []
         for entry in items:
-            if entry.get("status") != "active" or _is_entry_expired(entry, now=now):
+            if (
+                entry.get("status") != "active"
+                or _is_entry_expired(entry, now=now)
+                or is_poisoned_memory_text(entry.get("text"))
+            ):
                 continue
             ok, _ = _entry_matches_paths(entry, norm_paths)
             if ok:
@@ -3228,13 +3569,19 @@ def retrieve_scoped_knowledge(
             by_scope[dm.MemoryScope.TENANT.value] = tenant_entries
             higher_scope_entries.extend(tenant_entries)
 
-        # 5. Approved general knowledge (opt-in only)
+        # 5. Approved general knowledge (opt-in only; must carry approval provenance)
         if include_general:
             gen_prefix = f"scmem:global:{dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value}:"
             gen_keys = store.rkeys(f"{gen_prefix}*")
             gen_raw = [
                 item for item in (store.rget_json_many(gen_keys) if gen_keys else [])
-                if isinstance(item, dict) and item.get("id") and item.get("text")
+                if isinstance(item, dict)
+                and valid_memory_id(item.get("id"))
+                and isinstance(item.get("text"), str)
+                and item["text"].strip()
+                and str(item.get("tenant_id") or "global").lower() == "global"
+                and isinstance(item.get("provenance"), dict)
+                and bool(str(item["provenance"].get("approved_by") or "").strip())
             ]
             gen_entries = _filter_matching(
                 gen_raw, dm.MemoryScope.APPROVED_GENERAL_KNOWLEDGE.value
@@ -3278,7 +3625,7 @@ def retrieve_scoped_knowledge(
             toks = _extract_tokens(str(entry.get("text") or ""))
             overlap = (len(toks & diff_tokens) / len(toks)) if (toks and diff_tokens) else 0.0
             blocking_bonus = 3.0 if entry.get("blocking") else 0.0
-            conf = float(entry.get("confidence", 0.7))
+            conf = _safe_float(entry.get("confidence", 0.7), 0.7, lo=0.0, hi=1.0)
             return (blocking_bonus + overlap * 4.0 + conf * 2.0, conf, str(entry.get("id") or ""))
 
         for entry in sorted(scope_items, key=_rank, reverse=True):

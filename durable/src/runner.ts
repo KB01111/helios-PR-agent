@@ -70,6 +70,14 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
 
   // Serialize check+create per key so concurrent submissions cannot create duplicate live tasks.
   const inflight = new Map<string, Promise<unknown>>();
+  let closed = false;
+  const resolveMaxAgeMs = (maxAgeMs?: number): number => {
+    if (typeof maxAgeMs === "number" && Number.isFinite(maxAgeMs) && maxAgeMs > 0) return maxAgeMs;
+    if (typeof options.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0) {
+      return options.maxAgeMs;
+    }
+    return SIX_HOURS;
+  };
   const serialize = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
     const prev = inflight.get(key) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(fn);
@@ -85,10 +93,12 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
 
   return {
     async submit(runId, maxAgeMs) {
+      if (closed) throw new Error("runner is closed");
       return serialize(`run:${runId}`, async () => {
+        if (closed) throw new Error("runner is closed");
         const existing = (await liveAllFor(runId))[0];
         if (existing) return { taskId: String(existing.record.id), duplicate: true };
-        const input: DispatchInput = { runId, deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS) };
+        const input: DispatchInput = { runId, deadline: now() + resolveMaxAgeMs(maxAgeMs) };
         const taskId = await root.commit(
           (tx) => tx.createTask(task, input, { ownership: { kind: "conversation" }, background: true }),
           context,
@@ -98,7 +108,9 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
       });
     },
     async cancel(runId) {
+      if (closed) return false;
       return serialize(`run:${runId}`, async () => {
+        if (closed) return false;
         const matches = await liveAllFor(runId);
         if (matches.length === 0) return false;
         for (const match of matches) {
@@ -108,12 +120,14 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
       });
     },
     async submitWorkflow(workflowTaskId, maxAgeMs) {
+      if (closed) throw new Error("runner is closed");
       return serialize(`wf:${workflowTaskId}`, async () => {
+        if (closed) throw new Error("runner is closed");
         const existing = (await liveAllWorkflowsFor(workflowTaskId))[0];
         if (existing) return { taskId: String(existing.record.id), duplicate: true };
         const input: WorkflowTickInput = {
           taskId: workflowTaskId,
-          deadline: now() + (maxAgeMs ?? options.maxAgeMs ?? SIX_HOURS),
+          deadline: now() + resolveMaxAgeMs(maxAgeMs),
         };
         const durableTaskId = await root.commit(
           (tx) => tx.createTask(workflowTask, input, { ownership: { kind: "conversation" }, background: true }),
@@ -124,7 +138,9 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
       });
     },
     async cancelWorkflow(workflowTaskId) {
+      if (closed) return false;
       return serialize(`wf:${workflowTaskId}`, async () => {
+        if (closed) return false;
         const matches = await liveAllWorkflowsFor(workflowTaskId);
         if (matches.length === 0) return false;
         for (const match of matches) {
@@ -149,6 +165,8 @@ export async function openRunner(options: RunnerOptions): Promise<Runner> {
       };
     },
     async close() {
+      if (closed) return;
+      closed = true;
       await harness.close(context);
     },
   };

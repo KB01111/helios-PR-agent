@@ -36,9 +36,19 @@ _API_KEY_PREFIX_RE = re.compile(
     r"\b(?:sk-or-v1-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{20,}"
     r"|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}"
     r"|sk_live_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{16,})\b"
+    r"|xox[baprs]-[A-Za-z0-9-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
+    r"|glpat-[A-Za-z0-9_-]{20,})\b"
+)
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}")
+_BASIC_AUTH_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{12,}")
+# Embedded credentials in URLs (e.g. redis://default:secret@host or https://user:pass@host)
+_URL_CRED_RE = re.compile(
+    r"(?i)(\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@\"']{1,64}:)([^/\s@\"']{1,256})(@)"
+)
 # Hardcoded assignment: keep `key = "` shape, replace only the literal value.
 # The key may be quoted (JSON / dict / YAML forms such as ``"password": "..."``
 # or ``{'api_key': '...'}``) and the separator is a single ``:`` or ``=`` —
@@ -80,7 +90,10 @@ def redact_text(text: str | None) -> str:
     out = _AWS_KEY_RE.sub(REDACTED, out)
     out = _GITHUB_TOKEN_RE.sub(REDACTED, out)
     out = _API_KEY_PREFIX_RE.sub(REDACTED, out)
+    out = _JWT_RE.sub(REDACTED, out)
     out = _BEARER_RE.sub(f"Bearer {REDACTED}", out)
+    out = _BASIC_AUTH_RE.sub(f"Basic {REDACTED}", out)
+    out = _URL_CRED_RE.sub(rf"\1{REDACTED}\3", out)
 
     def _redact_assignment(m: re.Match[str]) -> str:
         prefix = m.group("prefix")

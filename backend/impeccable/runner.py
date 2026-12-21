@@ -14,7 +14,7 @@ import re
 import shutil
 import tarfile
 from io import BytesIO
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -65,9 +65,22 @@ def detect_args(settings: ImpeccableSettings, paths: list[str]) -> list[str]:
     return args + ["./" + p for p in paths]
 
 
+def _safe_project_dir(project_dir: str | None) -> str:
+    raw = str(project_dir or "").strip()
+    if not raw or raw == ".":
+        return ""
+    if raw.startswith(("/", "\\")) or "\\" in raw or re.search(r"[\x00-\x1f\x7f]", raw):
+        raise ScanUnavailable("Project directory must be a safe relative path.")
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ScanUnavailable("Project directory must not contain path traversal segments.")
+    return "/".join(parts)
+
+
 def build_scan_script(settings: ImpeccableSettings, directory: str, paths: list[str]) -> str:
     """Shell script for a Linux sandbox. Exit 0 always means "read detect.code"."""
-    project = "work/" + settings.project_dir if settings.project_dir else "work"
+    rel_dir = _safe_project_dir(settings.project_dir)
+    project = "work/" + rel_dir if rel_dir else "work"
     cmd = " ".join(shell_quote(a) for a in ["npx", "-y", IMPECCABLE_PACKAGE, *detect_args(settings, paths)])
     return "\n".join([
         "set -u",
@@ -157,13 +170,19 @@ async def _scan_local(settings: ImpeccableSettings, paths: list[str], archive: b
             await asyncio.to_thread(extract_local, archive, temp, paths)
         except (tarfile.TarError, OSError, EOFError):
             raise ScanUnavailable(_STAGE_FAILURES[22]) from None
-        cwd = os.path.join(temp, *settings.project_dir.split("/")) if settings.project_dir else temp
-        if not os.path.isdir(cwd):
+        rel_dir = _safe_project_dir(settings.project_dir)
+        temp_root = Path(temp).resolve()
+        cwd_path = (temp_root / rel_dir).resolve() if rel_dir else temp_root
+        try:
+            cwd_path.relative_to(temp_root)
+        except ValueError:
+            raise ScanUnavailable("Project directory escaped temporary scan workspace.") from None
+        if not cwd_path.is_dir():
             raise ScanUnavailable(_STAGE_FAILURES[22])
         env = {**os.environ, "CI": "1", "NO_COLOR": "1", "npm_config_update_notifier": "false"}
         proc = await asyncio.create_subprocess_exec(
             npx, "-y", IMPECCABLE_PACKAGE, *detect_args(settings, paths),
-            cwd=cwd, env=env,
+            cwd=str(cwd_path), env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -172,6 +191,11 @@ async def _scan_local(settings: ImpeccableSettings, paths: list[str], archive: b
             proc.kill()
             await proc.wait()
             raise ScanUnavailable("The Impeccable scan reached its time limit.") from None
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
         if len(out) > MAX_FINDINGS_BYTES:
             raise ScanUnavailable(_STAGE_FAILURES[27])
         return parse_detect_output(str(proc.returncode), out, err.decode("utf-8", "replace")[:500])

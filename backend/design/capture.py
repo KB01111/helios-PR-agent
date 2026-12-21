@@ -16,10 +16,10 @@ import httpx
 
 try:
     from datamodel import DesignSettings
-    from sandboxes.safety import shell_quote
+    from sandboxes.safety import UnsafeSandboxInput, safe_repo, shell_quote
 except ImportError:  # pragma: no cover - repo-root layout
     from backend.datamodel import DesignSettings
-    from backend.sandboxes.safety import shell_quote
+    from backend.sandboxes.safety import UnsafeSandboxInput, safe_repo, shell_quote
 
 MAX_PNG = 1_000_000
 MAX_ARCHIVE = 24 * 1024 * 1024
@@ -57,7 +57,24 @@ def preview_origin(value: str) -> str:
     raise CaptureUnavailable("Preview URL must be a sandbox loopback origin, such as http://localhost:5173.")
 
 
+def safe_project_dir(project_dir: str | None) -> str:
+    """Validate a relative project subdirectory so it can never escape ``work/``."""
+    raw = str(project_dir or "").strip()
+    if not raw or raw == ".":
+        return ""
+    if raw.startswith(("/", "\\")) or "\\" in raw or re.search(r"[\x00-\x1f\x7f]", raw):
+        raise CaptureUnavailable("Project directory must be a safe relative path.")
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise CaptureUnavailable("Project directory must not contain path traversal segments.")
+    return "/".join(parts)
+
+
 async def fetch_archive(client: httpx.AsyncClient, repo: str, sha: str, headers: dict) -> bytes:
+    try:
+        repo = safe_repo(repo)
+    except UnsafeSandboxInput:
+        raise CaptureUnavailable("Invalid repository name for source archive.") from None
     if not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
         raise CaptureUnavailable("GitHub did not supply a valid commit SHA.")
     api_url = f"https://api.github.com/repos/{repo}/tarball/{sha}"
@@ -91,7 +108,8 @@ def build_capture_script(settings: DesignSettings, directory: str, *, vercel: bo
         "else npm install --no-audit --no-fund; fi"
     )
     dev = settings.dev_command or "npm run dev -- --host localhost"
-    project = "work/" + settings.project_dir if settings.project_dir else "work"
+    rel_dir = safe_project_dir(settings.project_dir)
+    project = "work/" + rel_dir if rel_dir else "work"
     origin = preview_origin(settings.preview_url)
     return "\n".join([
         "set -eu",

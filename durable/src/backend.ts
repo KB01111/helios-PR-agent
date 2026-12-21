@@ -50,15 +50,30 @@ const WORKFLOW_STATES: ReadonlySet<string> = new Set([
 ]);
 
 export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000): BackendClient {
-  const base = baseUrl.replace(/\/+$/, "");
-  async function post(path: string, body?: unknown): Promise<unknown> {
+  const parsed = new URL(baseUrl);
+  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("invalid BACKEND_URL");
+  }
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15_000;
+
+  async function post(path: string, body?: unknown, expectJson = true): Promise<unknown> {
     const res = await fetch(`${base}${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "manual",
+      signal: AbortSignal.timeout(effectiveTimeout),
     });
     if (!res.ok) throw new Error(`backend ${path} -> HTTP ${res.status}`);
+    if (!expectJson) {
+      try {
+        await res.text();
+      } catch {
+        // Ignore body drain errors on fire-and-forget 2xx responses.
+      }
+      return undefined;
+    }
     return res.json();
   }
   return {
@@ -82,19 +97,20 @@ export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000):
         const res = await fetch(`${base}/internal/durable/runs/_handshake/ensure`, {
           method: "POST",
           headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "manual",
+          signal: AbortSignal.timeout(effectiveTimeout),
         });
-        if (res.status === 401) return "unauthorized";
+        if (res.status === 401 || res.status === 403) return "unauthorized";
         return res.ok ? "ok" : "unreachable";
       } catch {
         return "unreachable";
       }
     },
     async giveUp(runId, reason) {
-      await post(`/internal/durable/runs/${encodeURIComponent(runId)}/give-up`, { reason });
+      await post(`/internal/durable/runs/${encodeURIComponent(runId)}/give-up`, { reason }, false);
     },
     async giveUpWorkflow(taskId, reason) {
-      await post(`/internal/durable/workflows/${encodeURIComponent(taskId)}/give-up`, { reason });
+      await post(`/internal/durable/workflows/${encodeURIComponent(taskId)}/give-up`, { reason }, false);
     },
   };
 }

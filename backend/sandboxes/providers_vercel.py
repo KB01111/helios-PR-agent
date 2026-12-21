@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
+import re
 from typing import Any
 
 import httpx
@@ -21,6 +23,7 @@ log = logging.getLogger(__name__)
 
 SANDBOX_API = "https://api.vercel.com/v1/sandboxes"
 DIFF_TRUNCATE = 24000
+_SANDBOX_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 class VercelSandboxProvider:
@@ -67,10 +70,12 @@ class VercelSandboxProvider:
             for secret in (token, github_token):
                 if secret:
                     out = out.replace(secret, "[redacted]")
+            out = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", out, flags=re.IGNORECASE)
             return out
 
         try:
-            exec_timeout = max(0.01, float(pr_context.get("test_timeout_s") or 120.0))
+            raw_timeout = float(pr_context.get("test_timeout_s") or 120.0)
+            exec_timeout = min(600.0, max(0.01, raw_timeout)) if math.isfinite(raw_timeout) else 120.0
         except (TypeError, ValueError):
             exec_timeout = 120.0
 
@@ -85,12 +90,16 @@ class VercelSandboxProvider:
             if resp.status_code not in (200, 201, 202):
                 logs.append(f"vercel_sandbox: create failed HTTP {resp.status_code}.")
                 raise RuntimeError(f"sandbox create HTTP {resp.status_code}")
-            data = resp.json() if resp.content else {}
-            sandbox_id = str(data.get("id") or data.get("sandboxId") or "")
+            try:
+                raw_data = resp.json() if resp.content else {}
+            except ValueError:
+                raw_data = {}
+            data = raw_data if isinstance(raw_data, dict) else {}
+            sandbox_id = str(data.get("id") or data.get("sandboxId") or "").strip()
+            if not sandbox_id or not _SANDBOX_ID_RE.fullmatch(sandbox_id) or sandbox_id in (".", ".."):
+                logs.append("vercel_sandbox: create returned invalid sandbox id.")
+                raise RuntimeError("sandbox create returned invalid id")
             logs.append(f"vercel_sandbox: ephemeral sandbox created id={sandbox_id[:12] or '?'}.")
-
-            if not sandbox_id:
-                raise RuntimeError("sandbox create returned no id")
 
         # 2. Exec agent steps — teardown is guaranteed in finally on failure/timeout/cancel.
         try:
@@ -109,7 +118,11 @@ class VercelSandboxProvider:
                     timeout=exec_timeout,
                 )
             if exec_resp.status_code in (200, 201):
-                edata = exec_resp.json() if exec_resp.content else {}
+                try:
+                    raw_edata = exec_resp.json() if exec_resp.content else {}
+                except ValueError:
+                    raw_edata = {}
+                edata = raw_edata if isinstance(raw_edata, dict) else {}
                 exit_code = edata.get("exitCode", edata.get("exit_code"))
                 valid_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool)
                 if not valid_exit or exit_code != 0:

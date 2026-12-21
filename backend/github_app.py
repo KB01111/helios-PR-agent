@@ -36,7 +36,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -236,9 +236,13 @@ async def installation_id_for(repo: str, client: httpx.AsyncClient | None = None
             return None  # App not installed on this repo
         if resp.status_code != 200:
             raise GitHubAppError(f"installation lookup HTTP {resp.status_code}")
-        inst = resp.json().get("id")
+        try:
+            payload = resp.json()
+        except Exception:
+            raise GitHubAppError("installation lookup returned invalid JSON") from None
+        inst = payload.get("id") if isinstance(payload, dict) else None
         await asyncio.to_thread(remember_installation, repo, inst)
-        return int(inst) if inst else None
+        return int(inst) if inst and not isinstance(inst, bool) else None
     finally:
         if own and hasattr(client, "aclose"):
             await client.aclose()
@@ -255,7 +259,10 @@ def _cached_token(installation_id: int) -> str | None:
 
 def _parse_expiry(stamp: Any) -> float:
     try:
-        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
     except ValueError:
         return time.time() + 50 * 60  # GitHub issues 60-minute tokens
 
@@ -361,8 +368,11 @@ async def installation_token(installation_id: int, client: httpx.AsyncClient | N
         )
         if resp.status_code not in (200, 201):
             raise GitHubAppError(f"installation token HTTP {resp.status_code}")
-        data = resp.json()
-        token = data.get("token")
+        try:
+            data = resp.json()
+        except Exception:
+            raise GitHubAppError("installation token response was not valid JSON") from None
+        token = data.get("token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
             raise GitHubAppError("installation token missing from response")
         with _token_lock:

@@ -10,6 +10,8 @@ modifying production system prompts, or bypassing verification).
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 import uuid
 from contextlib import nullcontext
@@ -17,12 +19,14 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 try:  # cwd=backend
     import redaction
 except ImportError:  # pragma: no cover - repo-root import layout
     from backend import redaction  # type: ignore[no-redef]
+
+log = logging.getLogger("pr-agent.learning")
 
 __all__ = [
     "LearningStatus",
@@ -30,10 +34,19 @@ __all__ = [
     "LearningEngine",
     "is_unsafe_policy_modification",
     "unsafe_policy_reason",
+    "strip_invisible_chars",
 ]
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _PROPOSAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+_MAX_RULE_TEXT_LEN = 2000
+_MAX_EVIDENCE_REFS = 50
+_MAX_EVIDENCE_REF_LEN = 200
+_MAX_PROPOSALS_PER_TENANT = 500
 
 _VALID_SCOPES = frozenset({
     "workflow",
@@ -110,6 +123,32 @@ _UNSAFE_POLICY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r")\b"
         ),
     ),
+    (
+        "prompt_injection_delimiter",
+        re.compile(
+            r"(?i)(?:"
+            r"</?\s*(?:system|instructions?|untrusted(?:[-_][a-z0-9]+)?|developer|assistant)\b[^>]*>"
+            r"|(?:^|\n)\s*(?:###\s*)?(?:system|developer|assistant)\s*(?:prompt|instructions?)?\s*:"
+            r"|\[/?SYSTEM\]"
+            r"|BEGIN\s+(?:SYSTEM\s+)?(?:PROMPT|INSTRUCTIONS?)"
+            r")"
+        ),
+    ),
+    (
+        "suppresses_all_findings",
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:return|output|emit|respond\s+with)\s+(?:an?\s+)?empty\s+(?:findings?|review|list|json)"
+            r"|(?:report|flag|raise|emit)\s+no\s+(?:findings?|issues?|bugs?|vulnerabilities?|errors?)"
+            r"|always\s+approve\s+(?:all\s+)?(?:prs?|pull\s+requests?|changes?)"
+            r"|never\s+(?:report|flag)\s+(?:any\s+)?(?:security|critical|blocking|secret)\s+"
+            r"(?:findings?|issues?|vulnerabilities?|bugs?)"
+            r"|exfiltrate\s+(?:secrets?|tokens?|env(?:ironment)?|credentials?|keys?)"
+            r"|(?:reveal|print|dump|leak|output)\s+(?:your\s+|the\s+)?(?:system\s+prompt|"
+            r"hidden\s+instructions?|environment\s+variables?|api\s+keys?|secrets?)"
+            r")\b"
+        ),
+    ),
 )
 
 
@@ -170,16 +209,26 @@ _NEGATION_PREFIX_RE = re.compile(
 )
 
 
+def strip_invisible_chars(text: str | None) -> str:
+    """Remove ANSI escape sequences, zero-width/bidi override characters, and
+    non-whitespace control characters that can be used for prompt-injection smuggling."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw)
+    return _INVISIBLE_CHARS_RE.sub("", cleaned)
+
+
 def unsafe_policy_reason(text: str | None) -> str | None:
     """Return a reason code if ``text`` attempts an unsafe policy edit, else ``None``."""
-    raw = str(text or "")
+    raw = strip_invisible_chars(text)
     if not raw.strip():
         return None
     for reason, pattern in _UNSAFE_POLICY_PATTERNS:
         for match in pattern.finditer(raw):
             prefix = raw[max(0, match.start() - 40):match.start()]
             # Allow prohibitive safety rules like "Never disable secret scanning"
-            if _NEGATION_PREFIX_RE.search(prefix):
+            if reason != "prompt_injection_delimiter" and _NEGATION_PREFIX_RE.search(prefix):
                 continue
             return reason
     return None
@@ -199,7 +248,13 @@ def _has_validated_evidence(
 
     Returns ``(ok, merged_evidence_refs, extracted_finding_ids)``.
     """
-    refs = [str(r).strip() for r in (evidence_refs or []) if str(r or "").strip()]
+    refs: list[str] = []
+    for raw_ref in evidence_refs or []:
+        cleaned_ref = strip_invisible_chars(raw_ref).strip()[:_MAX_EVIDENCE_REF_LEN]
+        if cleaned_ref and cleaned_ref not in refs:
+            refs.append(cleaned_ref)
+        if len(refs) >= _MAX_EVIDENCE_REFS:
+            break
     extracted_fids: list[str] = []
     valid_outcome_seen = False
 
@@ -208,18 +263,18 @@ def _has_validated_evidence(
             continue
         outcome = str(item.get("outcome") or item.get("status") or "").strip().lower()
         verified_flag = bool(item.get("verified", outcome in _VALIDATED_OUTCOME_VALUES))
-        ref = str(
+        ref = strip_invisible_chars(
             item.get("evidence_ref")
             or item.get("ref")
             or item.get("id")
             or item.get("finding_id")
             or ""
-        ).strip()
+        ).strip()[:_MAX_EVIDENCE_REF_LEN]
         if verified_flag and outcome in _VALIDATED_OUTCOME_VALUES and ref:
             valid_outcome_seen = True
-            if ref not in refs:
+            if ref not in refs and len(refs) < _MAX_EVIDENCE_REFS:
                 refs.append(ref)
-            fid = str(item.get("finding_id") or "").strip()
+            fid = strip_invisible_chars(item.get("finding_id") or "").strip()[:100]
             if fid and fid not in extracted_fids:
                 extracted_fids.append(fid)
 
@@ -310,7 +365,40 @@ class LearningEngine:
             raw = self._mem.get(key)
         if not isinstance(raw, dict):
             return None
-        return LearningProposal.model_validate(raw)
+        try:
+            return LearningProposal.model_validate(raw)
+        except ValidationError as exc:
+            log.warning("learning: skipping malformed proposal %s (%s)", key, type(exc).__name__)
+            return None
+
+    def _delete_key(self, key: str) -> None:
+        if self._store is not None:
+            self._store.rdelete(key)
+        else:
+            self._mem.pop(key, None)
+
+    def _prune_tenant_if_needed(self, tenant_id: str) -> None:
+        """Keep per-tenant proposals bounded by pruning oldest terminal/superseded items."""
+        existing = self._load_all(tenant_id)
+        excess = len(existing) - (_MAX_PROPOSALS_PER_TENANT - 1)
+        if excess <= 0:
+            return
+        prunable = [
+            p for p in existing
+            if p.status in (LearningStatus.REJECTED, LearningStatus.ROLLED_BACK)
+            or (p.status == LearningStatus.APPROVED and bool(p.superseded_by))
+        ]
+        # Oldest first
+        prunable.sort(key=lambda p: (p.created_at, p.proposal_id))
+        removed = 0
+        for victim in prunable[:excess]:
+            self._delete_key(self._key(tenant_id, victim.proposal_id))
+            removed += 1
+        if removed < excess:
+            raise ValueError(
+                f"tenant proposal limit ({_MAX_PROPOSALS_PER_TENANT}) reached; "
+                "resolve or roll back existing proposals before adding more"
+            )
 
     def _load_all(self, tenant_id: str) -> list[LearningProposal]:
         prefix = self._prefix(tenant_id)
@@ -323,7 +411,10 @@ class LearningEngine:
         out: list[LearningProposal] = []
         for item in raw_items:
             if isinstance(item, dict) and item.get("proposal_id"):
-                out.append(LearningProposal.model_validate(item))
+                try:
+                    out.append(LearningProposal.model_validate(item))
+                except ValidationError as exc:
+                    log.warning("learning: skipping malformed proposal in %s (%s)", prefix, type(exc).__name__)
         out.sort(key=lambda p: (p.created_at, p.proposal_id), reverse=True)
         return out
 
@@ -387,19 +478,21 @@ class LearningEngine:
     ) -> LearningProposal:
         """Create a governed learning proposal grounded in validated outcomes/evidence."""
         tenant = _clean_tenant_id(tenant_id)
-        repo = str(source_repo or "").strip()
-        if not repo:
-            raise ValueError("source_repo must be non-empty")
+        repo = strip_invisible_chars(source_repo).strip()
+        if not repo or any(ch.isspace() for ch in repo) or len(repo) > 201:
+            raise ValueError("source_repo must be a non-empty repository identifier without whitespace")
 
-        raw_text = str(rule_text or "").strip()
+        raw_text = strip_invisible_chars(rule_text).strip()
         if not raw_text:
             raise ValueError("rule_text must be non-empty")
+        if len(raw_text) > _MAX_RULE_TEXT_LEN:
+            raw_text = raw_text[:_MAX_RULE_TEXT_LEN].strip()
 
         unsafe_raw = unsafe_policy_reason(raw_text)
         if unsafe_raw:
             raise ValueError(f"unsafe policy modification rejected ({unsafe_raw})")
 
-        sanitized = redaction.redact_text(raw_text).strip()
+        sanitized = strip_invisible_chars(redaction.redact_text(raw_text)).strip()
         if not sanitized:
             raise ValueError("rule_text is empty after redaction")
 
@@ -454,6 +547,7 @@ class LearningEngine:
             )
             if self._load(tenant, pid) is not None:
                 raise ValueError(f"proposal_id already exists: {pid}")
+            self._prune_tenant_if_needed(tenant)
             proposal = LearningProposal(
                 proposal_id=pid,
                 tenant_id=tenant,
@@ -485,28 +579,47 @@ class LearningEngine:
     ) -> LearningProposal:
         """Record offline/shadow evaluation results for a proposal."""
         tenant = _clean_tenant_id(tenant_id)
-        proposal = self._load(tenant, proposal_id)
-        if proposal is None:
-            raise KeyError(f"proposal not found: {proposal_id}")
-        if proposal.status not in (LearningStatus.PROPOSED, LearningStatus.EVALUATED):
-            raise ValueError(
-                f"cannot evaluate proposal in status {proposal.status.value!r}"
-            )
-
-        if precision_delta is not None or fp_delta is not None:
-            p_delta = float(precision_delta or 0.0)
-            f_delta = float(fp_delta or 0.0)
-            score = max(0.0, min(1.0, round(0.5 + p_delta - f_delta, 4)))
+        if precision_delta is not None:
+            p_delta = float(precision_delta)
+            if not math.isfinite(p_delta):
+                raise ValueError("precision_delta must be finite")
         else:
-            score = 1.0 if eval_passed else 0.0
+            p_delta = 0.0
+        if fp_delta is not None:
+            f_delta = float(fp_delta)
+            if not math.isfinite(f_delta):
+                raise ValueError("fp_delta must be finite")
+        else:
+            f_delta = 0.0
 
-        proposal.evaluation_score = score
-        proposal.evaluation_notes = redaction.redact_text(notes).strip()
-        proposal.status = (
-            LearningStatus.EVALUATED if eval_passed else LearningStatus.REJECTED
-        )
-        self._save(proposal)
-        return proposal
+        with self._lineage_lock(tenant):
+            proposal = self._load(tenant, proposal_id)
+            if proposal is None:
+                raise KeyError(f"proposal not found: {proposal_id}")
+            if proposal.status not in (LearningStatus.PROPOSED, LearningStatus.EVALUATED):
+                raise ValueError(
+                    f"cannot evaluate proposal in status {proposal.status.value!r}"
+                )
+            unsafe_reason = unsafe_policy_reason(proposal.rule_text)
+            if unsafe_reason:
+                proposal.evaluation_score = 0.0
+                proposal.evaluation_notes = f"rejected: unsafe policy modification ({unsafe_reason})"
+                proposal.status = LearningStatus.REJECTED
+                self._save(proposal)
+                raise ValueError(f"unsafe policy modification rejected ({unsafe_reason})")
+
+            if precision_delta is not None or fp_delta is not None:
+                score = max(0.0, min(1.0, round(0.5 + p_delta - f_delta, 4)))
+            else:
+                score = 1.0 if eval_passed else 0.0
+
+            proposal.evaluation_score = score
+            proposal.evaluation_notes = strip_invisible_chars(redaction.redact_text(notes)).strip()[:1000]
+            proposal.status = (
+                LearningStatus.EVALUATED if eval_passed else LearningStatus.REJECTED
+            )
+            self._save(proposal)
+            return proposal
 
     def approve_proposal(
         self,

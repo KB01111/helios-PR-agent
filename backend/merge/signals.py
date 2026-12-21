@@ -82,7 +82,7 @@ _QUOTA_EXHAUSTED_RE = re.compile(
     r"out of (?:free )?(?:minutes|credits|quota)"
     r"|(?:minutes|credits|quota|usage limit|plan limit)[^.\n]{0,40}(?:exhausted|exceeded|used up)"
     r"|(?:exceeded|reached)[^.\n]{0,30}(?:usage|plan|quota|minutes)[^.\n]{0,20}limit"
-    r"|did not run because",
+    r"|did not run because[^.\n]{0,80}(?:quota|minutes|credits|plan|billing|usage|limit|subscription|spending)",
     re.IGNORECASE,
 )
 
@@ -868,8 +868,14 @@ async def collect_signals(
     manifest_files = None
     if files is not None and "files" not in incomplete_signals:
         paths = [row.get("filename") for row in files]
+        raw_changed = pr.get("changed_files")
+        expected_count = (
+            raw_changed
+            if isinstance(raw_changed, int) and not isinstance(raw_changed, bool)
+            else len(paths)
+        )
         if (all(isinstance(path, str) and path.strip() for path in paths)
-                and len(set(paths)) == len(paths) == pr.get("changed_files", len(paths))):
+                and len(set(paths)) == len(paths) == expected_count):
             manifest_files = paths
         else:
             _mark_incomplete("files")

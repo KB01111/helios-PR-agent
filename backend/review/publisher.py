@@ -946,6 +946,7 @@ async def publish_review(
     }
     pr_int = int(pr_number)
     findings_list = [dict(f) for f in findings]
+    inline_findings: list[dict[str, Any]] = findings_list
     review_posted = False
     review_id: int | None = None
     inline_count = 0
@@ -990,8 +991,11 @@ async def publish_review(
                         if lookup.status_code != 200:
                             raise RuntimeError(f"review delivery lookup failed HTTP {lookup.status_code}")
                         reviews = lookup.json()
+                        if not isinstance(reviews, list):
+                            break
                         recovered = next(
-                            (review for review in reviews if review.get("commit_id") == head_sha
+                            (review for review in reviews if isinstance(review, dict)
+                             and review.get("commit_id") == head_sha
                              and str(review.get("body") or "").endswith(delivery_marker)),
                             None,
                         )
@@ -1123,7 +1127,19 @@ async def publish_review(
                     headers=headers,
                     json={"body": summary_body},
                 )
-                summary_comment_id = existing_id
+                if sresp.status_code == 404:
+                    # Comment was deleted between lookup and PATCH; create a fresh sticky summary.
+                    sresp = await http_client.post(
+                        comments_url,
+                        headers=headers,
+                        json={"body": summary_body},
+                    )
+                    if sresp.status_code in (200, 201):
+                        sdata = sresp.json() if hasattr(sresp, "json") else {}
+                        if isinstance(sdata, dict) and sdata.get("id") is not None:
+                            summary_comment_id = int(sdata["id"])
+                else:
+                    summary_comment_id = existing_id
             else:
                 sresp = await http_client.post(
                     comments_url,
@@ -1955,8 +1971,10 @@ async def _run_structured_review(
         ) or any(line.startswith("Binary files or large patch omitted") for line in fetched.diff.splitlines())
         batches = [budgeted_numbered]
         if sampled:
+            # Large diff: render each eligible file once and split into bounded batches.
+            rendered_total = max(200, sum(len(df.raw) + len(df.hunks) * 64 + 256 for df in parsed_diff.files) * 2)
             full_numbered, _ = select_budgeted_files(
-                parsed_diff, max(200, sum(len(file.render_numbered()) + 1 for file in parsed_diff.files)),
+                parsed_diff, rendered_total,
                 path_filters=path_filters, numbered=True,
             )
             extra_batches, omitted = plan_batches(full_numbered, max(200, budget))
@@ -2121,23 +2139,24 @@ async def _run_structured_review(
                 logs.append(f"scanner: external scanners failed ({type(exc).__name__}).")
             merged_cfg["scanner_status"] = ext_status
             _sev_rank = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
-            tool_idx_by_loc: dict[tuple[str, int], int] = {}
-            for idx, tf in enumerate(tool_findings):
-                loc = (tf.file, tf.start_line)
-                prev = tool_idx_by_loc.get(loc)
-                if prev is None or _sev_rank.get(str(tf.severity), 9) < _sev_rank.get(str(tool_findings[prev].severity), 9):
-                    tool_idx_by_loc[loc] = idx
             for ef in ext_findings:
                 if not _file_allowed(ef.file, path_filters):
                     continue
-                loc = (ef.file, ef.start_line)
-                existing_idx = tool_idx_by_loc.get(loc)
-                if existing_idx is not None:
-                    # Keep stronger scanner result at the same line (e.g., critical gitleaks over minor semgrep).
-                    if _sev_rank.get(str(ef.severity), 9) < _sev_rank.get(str(tool_findings[existing_idx].severity), 9):
-                        tool_findings[existing_idx] = ef
+                matched_idx: int | None = None
+                for idx, tf in enumerate(tool_findings):
+                    if (
+                        tf.file == ef.file
+                        and tf.category == ef.category
+                        and tf.start_line <= ef.end_line
+                        and ef.start_line <= tf.end_line
+                    ):
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    # Keep stronger scanner result on overlapping lines in the same category.
+                    if _sev_rank.get(str(ef.severity), 9) < _sev_rank.get(str(tool_findings[matched_idx].severity), 9):
+                        tool_findings[matched_idx] = ef
                     continue
-                tool_idx_by_loc[loc] = len(tool_findings)
                 tool_findings.append(ef)
 
         pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])

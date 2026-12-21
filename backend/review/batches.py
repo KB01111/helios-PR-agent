@@ -8,7 +8,12 @@ from .diff import DiffFile
 
 
 def plan_batches(files: list[tuple[DiffFile, str]], budget: int) -> tuple[list[str], int]:
-    """Keep numbered lines intact, repeating the file header at each split."""
+    """Keep numbered lines intact, repeating the file header at each split.
+
+    Buffers each ``@@`` hunk header until at least one diff line from that hunk
+    fits, so a batch never ends with a dangling empty hunk header.
+    """
+    budget = max(1, int(budget))
     batches: list[str] = []
     current = ""
     omitted = 0
@@ -17,23 +22,28 @@ def plan_batches(files: list[tuple[DiffFile, str]], budget: int) -> tuple[list[s
         header += "\n"
         if file.hunks and separator:
             body = "@@" + body
-        leading = header
+        need_header = True
         hunk = ""
+        pending_hunk = ""
         for line in body.splitlines(keepends=True):
             if line.startswith("@@"):
                 hunk = line
-            prefix = header + (hunk if not line.startswith("@@") else "")
+                pending_hunk = line
+                continue
+            prefix = header + hunk
             if len(prefix) + len(line) > budget:
                 omitted += 1
                 continue
+            leading = (header if need_header else "") + pending_hunk
             if len(current) + len(leading) + len(line) > budget:
                 if current:
                     batches.append(current)
                 current = ""
                 leading = prefix
             current += leading + line
-            leading = ""
-        if leading == header and not body:
+            need_header = False
+            pending_hunk = ""
+        if need_header and not body:
             if len(header) > budget:
                 omitted += 1
                 continue

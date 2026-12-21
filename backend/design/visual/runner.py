@@ -31,11 +31,11 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 try:
-    from design.capture import CaptureUnavailable, fetch_archive, preview_origin
+    from design.capture import CaptureUnavailable, fetch_archive, preview_origin, safe_project_dir
     from sandboxes.safety import shell_quote
     from workflow.verification import TestOutcomeClass, classify_test_outcome
 except ImportError:  # pragma: no cover - repo-root layout
-    from backend.design.capture import CaptureUnavailable, fetch_archive, preview_origin  # type: ignore[no-redef]
+    from backend.design.capture import CaptureUnavailable, fetch_archive, preview_origin, safe_project_dir  # type: ignore[no-redef]
     from backend.sandboxes.safety import shell_quote  # type: ignore[no-redef]
     from backend.workflow.verification import TestOutcomeClass, classify_test_outcome  # type: ignore[no-redef]
 
@@ -322,7 +322,8 @@ def build_sandbox_visual_script(
         "elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; "
         "else npm install --no-audit --no-fund; fi"
     )
-    project = f"work/{project_dir}" if (project_dir and project_dir != ".") else "work"
+    rel_dir = safe_project_dir(project_dir)
+    project = f"work/{rel_dir}" if rel_dir else "work"
     lines = [
         "set -eu",
         "export CI=1",
@@ -357,11 +358,23 @@ _VISUAL_STAGE_ERRORS = {
 }
 
 
+def _safe_int(value: Any, default: int, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value) if value not in (None, "") else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, parsed)
+
+
 def parse_engine_results(
     raw_json: dict[str, Any],
     read_png: Callable[[str], bytes | None],
 ) -> dict[str, RevisionTargetResult]:
     """Parse ``visual-results.json`` emitted by ``playwright_engine.cjs``."""
+    if not isinstance(raw_json, dict):
+        return {}
     out: dict[str, RevisionTargetResult] = {}
     for entry in raw_json.get("results") or []:
         if not isinstance(entry, dict):
@@ -398,8 +411,8 @@ def parse_engine_results(
                     checkpoint_id=str(cp.get("checkpoint_id") or "default"),
                     route=str(cp.get("route") or route),
                     viewport=viewport,
-                    width=int(entry.get("width") or 1440),
-                    height=int(entry.get("height") or 900),
+                    width=_safe_int(entry.get("width"), 1440, minimum=1),
+                    height=_safe_int(entry.get("height"), 900, minimum=1),
                     theme=theme,
                     browser=str(entry.get("browser") or "chromium"),
                     png_bytes=png_bytes,
@@ -455,12 +468,12 @@ def parse_engine_results(
             scenario_id=str(entry.get("scenario_id") or ""),
             route=route,
             viewport=viewport,
-            width=int(entry.get("width") or 1440),
-            height=int(entry.get("height") or 900),
+            width=_safe_int(entry.get("width"), 1440, minimum=1),
+            height=_safe_int(entry.get("height"), 900, minimum=1),
             theme=theme,
             browser=str(entry.get("browser") or "chromium"),
             outcome=outcome,
-            duration_ms=int(entry.get("duration_ms") or 0),
+            duration_ms=_safe_int(entry.get("duration_ms"), 0, minimum=0),
             failure_reason=str(entry.get("failure_reason") or ""),
             checkpoints=checkpoints,
             assertions=assertions,
@@ -1047,7 +1060,24 @@ async def _exec_visual_vercel(
                     async with box.fs.open(safe, "rb") as f:
                         return await f.read(limit)
 
-                raw_results = json.loads((await _read_file("visual-results.json", 2 * 1024 * 1024)).decode("utf-8"))
+                try:
+                    raw_results = json.loads((await _read_file("visual-results.json", 2 * 1024 * 1024)).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError, OSError):
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="vercel_sandbox",
+                        build_succeeded=False,
+                        infra_error="Playwright engine produced malformed visual-results.json.",
+                    )
+                if not isinstance(raw_results, dict):
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="vercel_sandbox",
+                        build_succeeded=False,
+                        infra_error="Playwright engine returned non-object visual-results.json.",
+                    )
                 png_cache: dict[str, bytes | None] = {}
                 for entry in raw_results.get("results") or []:
                     for cp in (entry.get("checkpoints") or []) if isinstance(entry, dict) else []:
@@ -1119,8 +1149,25 @@ async def _exec_visual_upstash(
                         infra_error="" if code in (23, 26) else err,
                     )
 
-                raw_b64 = await box.files.read(f"{directory}/visual-results.json", encoding="base64", length=2 * 1024 * 1024)
-                raw_results = json.loads(base64.b64decode(raw_b64, validate=True).decode("utf-8"))
+                try:
+                    raw_b64 = await box.files.read(f"{directory}/visual-results.json", encoding="base64", length=2 * 1024 * 1024)
+                    raw_results = json.loads(base64.b64decode(raw_b64, validate=True).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError, OSError, binascii.Error):
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="upstash_box",
+                        build_succeeded=False,
+                        infra_error="Playwright engine produced malformed visual-results.json.",
+                    )
+                if not isinstance(raw_results, dict):
+                    return RevisionRunOutput(
+                        role=role,
+                        sha=sha,
+                        provider="upstash_box",
+                        build_succeeded=False,
+                        infra_error="Playwright engine returned non-object visual-results.json.",
+                    )
                 png_cache: dict[str, bytes | None] = {}
                 for entry in raw_results.get("results") or []:
                     for cp in (entry.get("checkpoints") or []) if isinstance(entry, dict) else []:
@@ -1195,14 +1242,24 @@ async def run_local_playwright_origin(
         plan_file = tmp_path / "visual-plan.json"
         plan_file.write_text(json.dumps(plan_payload), encoding="utf-8")
 
-        proc = await asyncio.create_subprocess_exec(
-            "node",
-            str(engine_path),
-            str(plan_file),
-            str(tmp_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                str(engine_path),
+                str(plan_file),
+                str(tmp_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider="local",
+                build_succeeded=False,
+                infra_error=f"Local Playwright runner unavailable (node executable error: {type(exc).__name__}).",
+                duration_s=round(time.monotonic() - started, 3),
+            )
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except TimeoutError:
@@ -1231,7 +1288,29 @@ async def run_local_playwright_origin(
                 duration_s=round(time.monotonic() - started, 3),
             )
 
-        raw = json.loads(results_file.read_text(encoding="utf-8"))
+        try:
+            raw_bytes = results_file.read_bytes()
+            if len(raw_bytes) > 4 * 1024 * 1024:
+                raise ValueError("visual-results.json exceeds 4 MiB limit")
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider="local",
+                build_succeeded=False,
+                infra_error=f"Playwright engine produced malformed visual-results.json ({type(exc).__name__}).",
+                duration_s=round(time.monotonic() - started, 3),
+            )
+        if not isinstance(raw, dict):
+            return RevisionRunOutput(
+                role=role,
+                sha=sha,
+                provider="local",
+                build_succeeded=False,
+                infra_error="Playwright engine returned non-object visual-results.json.",
+                duration_s=round(time.monotonic() - started, 3),
+            )
 
         def _read_png(fname: str) -> bytes | None:
             p = (tmp_path / Path(fname).name).resolve()

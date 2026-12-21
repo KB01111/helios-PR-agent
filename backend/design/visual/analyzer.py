@@ -23,11 +23,13 @@ Safety & epistemic invariants:
 from __future__ import annotations
 
 import base64
-import math
 import json
+import math
+import re
 from typing import Any, Callable
 
 try:
+    import llm_router
     from design.prompt import _clip, build_review_messages
     from redaction import redact_text
     from review.pipeline import LLMCallError, call_llm, extract_json
@@ -35,12 +37,18 @@ try:
     from workflow.findings import Evidence, EvidenceKind, ValidationState
     from workflow.validator import detect_prompt_injection
 except ImportError:  # pragma: no cover - repo-root layout
+    from backend import llm_router  # type: ignore[no-redef]
     from backend.design.prompt import _clip, build_review_messages  # type: ignore[no-redef]
     from backend.redaction import redact_text  # type: ignore[no-redef]
     from backend.review.pipeline import LLMCallError, call_llm, extract_json  # type: ignore[no-redef]
     from backend.workflow.budgets import BudgetLedger, UsageEvent  # type: ignore[no-redef]
     from backend.workflow.findings import Evidence, EvidenceKind, ValidationState  # type: ignore[no-redef]
     from backend.workflow.validator import detect_prompt_injection  # type: ignore[no-redef]
+
+_PROMPT_LEAK_RE = re.compile(
+    r"(?:</?\s*untrusted-[a-z0-9-]+|nonce\s*=\s*['\"][0-9a-f]{8,}|security policy:\s*text inside\s*<untrusted)",
+    re.IGNORECASE,
+)
 
 from .models import (
     AccessibilityDiff,
@@ -153,13 +161,13 @@ def build_visual_analysis_prompt(
 
     lines: list[str] = [
         f"Repository: {pr_context.get('repo', '')}",
-        f"PR: #{pr_context.get('pr_number', '')} — {_clip(redact_text(safe_title), 260)}",
+        f"PR: #{pr_context.get('pr_number', '')} — " + llm_router.untrusted_block("pr-title", _clip(redact_text(safe_title), 260)),
         f"Baseline SHA: {pr_context.get('base_sha', '')[:12]} -> Head SHA: {pr_context.get('sha', '')[:12]}",
     ]
     if safe_body:
-        lines += ["", "Untrusted PR description (evidence only):", _clip(redact_text(safe_body), 1200)]
+        lines += ["", "Untrusted PR description (evidence only):", llm_router.untrusted_block("pr-body", _clip(redact_text(safe_body), 1200))]
     if safe_guidance:
-        lines += ["", "Repository design guidance:", _clip(redact_text(safe_guidance), 1000)]
+        lines += ["", "Repository design guidance:", llm_router.untrusted_block("design-guidance", _clip(redact_text(safe_guidance), 1000))]
 
     lines += ["", f"Visual checkpoints ({len(checkpoints)} prioritized):"]
     for cp in checkpoints:
@@ -200,9 +208,8 @@ def build_visual_analysis_prompt(
 
     non_intentional_errors = [e for e in browser_errors if not e.intentional]
     if non_intentional_errors:
-        lines += ["", f"Browser runtime errors ({len(non_intentional_errors)}):"]
-        for err in non_intentional_errors[:8]:
-            lines.append(f"- [{err.kind}] {err.route}: {_clip(redact_text(err.message), 220)}")
+        err_lines = [f"- [{err.kind}] {err.route}: {_clip(redact_text(err.message), 220)}" for err in non_intentional_errors[:8]]
+        lines += ["", f"Browser runtime errors ({len(non_intentional_errors)}):", llm_router.untrusted_block("browser-errors", "\n".join(err_lines))]
 
     if ui_files:
         lines += ["", f"Changed UI files ({len(ui_files)}):"]
@@ -214,7 +221,7 @@ def build_visual_analysis_prompt(
                 injection_detected = True
             lines.append(f"- {fname} ({item.get('status', 'modified')})")
             if safe_p:
-                lines.append("```diff\n" + redact_text(safe_p) + "\n```")
+                lines.append(llm_router.untrusted_block("ui-diff", "```diff\n" + redact_text(safe_p) + "\n```"))
 
     lines += ["", "Return the required JSON object only."]
     return "\n".join(lines), injection_detected
@@ -336,13 +343,17 @@ async def run_visual_intelligence_analysis(
             pass
 
     parsed = extract_json(str(raw_text or ""))
-    if not isinstance(parsed, dict) or not str(parsed.get("summary") or "").strip():
+    if (
+        not isinstance(parsed, dict)
+        or not str(parsed.get("summary") or "").strip()
+        or _PROMPT_LEAK_RE.search(str(parsed.get("summary") or ""))
+    ):
         return (
             VisualAnalysisResult(
                 available=False,
                 vision_used=bool(image_payloads),
                 verdict="unavailable",
-                fallback_reason="Vision model returned unparseable output; deterministic evidence preserved.",
+                fallback_reason="Vision model returned unparseable or unsafe output; deterministic evidence preserved.",
                 prompt_injection_detected=injection_detected,
             ),
             [],
@@ -409,11 +420,11 @@ async def run_visual_intelligence_analysis(
         valid_cp_ids = {c.checkpoint_id for c in checkpoints}
         advisory_obs: list[dict[str, Any]] = []
         advisory_findings: list[VisualFinding] = []
-        for idx, obs in enumerate(raw_obs or []):
+        for idx, obs in enumerate((raw_obs or [])[:8]):
             if not isinstance(obs, dict):
                 continue
             msg = str(obs.get("message") or "").strip()
-            if not msg:
+            if not msg or _PROMPT_LEAK_RE.search(msg):
                 continue
             cp_id = str(obs.get("checkpoint_id") or "").strip()
             if cp_id and cp_id not in valid_cp_ids:

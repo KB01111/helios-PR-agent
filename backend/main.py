@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -497,6 +498,14 @@ _REPO_PATH_RE = re.compile(r"^/repos/([^/]+)/([^/]+)(?:/|$)")
 _ORG_PATH_RE = re.compile(r"^/orgs/([^/]+)(?:/|$)")
 
 
+def _norm_guard_path(path: str | None) -> str:
+    raw = urllib.parse.unquote(str(path or "")).strip()
+    collapsed = re.sub(r"/+", "/", raw)
+    if len(collapsed) > 1:
+        collapsed = collapsed.rstrip("/")
+    return collapsed or "/"
+
+
 def _tenant_path_allowed(ctx: tenancy.TenantContext, path: str, query: Any = None) -> bool:
     """Resource-scope check for restricted tenants (sync; run via to_thread).
 
@@ -507,19 +516,20 @@ def _tenant_path_allowed(ctx: tenancy.TenantContext, path: str, query: Any = Non
     """
     if not _tenant_restricted(ctx):
         return True
+    norm_path = _norm_guard_path(path)
     agents = _visible_agents_sync(ctx)
-    match = _REPO_PATH_RE.match(path or "")
+    match = _REPO_PATH_RE.match(norm_path)
     if match:
         repo = f"{match.group(1)}/{match.group(2)}"
         return dm.valid_repo(repo) and tenancy.repo_allowed(ctx, repo, agents)
-    org_match = _ORG_PATH_RE.match(path or "")
+    org_match = _ORG_PATH_RE.match(norm_path)
     if org_match:
         org = org_match.group(1).strip().lower()
         if org == ctx.tenant_id.lower():
             return True
         owners = {r.split("/", 1)[0] for r in tenancy.tenant_repo_union(agents)}
         return org in owners
-    if (path or "") == "/analytics" and query is not None:
+    if norm_path == "/analytics" and query is not None:
         repo_q = str(query.get("repo") or "").strip()
         if repo_q:
             return dm.valid_repo(repo_q) and tenancy.repo_allowed(ctx, repo_q, agents)
@@ -542,19 +552,39 @@ async def tenancy_guard(request: Request, call_next):
         return await call_next(request)
     if _get_api_token() and not _auth_ok(request):
         return await call_next(request)  # endpoint produces the 401; never trust headers here
+    if _tenant_restricted(ctx):
+        try:
+            revoked = await asyncio.to_thread(tenancy.is_tenant_revoked, ctx.tenant_id)
+        except Exception as exc:
+            log.warning("tenancy revocation check failed (%s); failing closed", type(exc).__name__)
+            return JSONResponse(
+                {"detail": "unable to verify tenant status"},
+                status_code=503,
+            )
+        if revoked:
+            return JSONResponse(
+                {"detail": "tenant access has been revoked"},
+                status_code=403,
+            )
     if _tenant_restricted(ctx) and not tenancy.can_access(ctx.role, request.method, request.url.path):
         return JSONResponse(
             {"detail": f"role {ctx.role} may not perform this action"},
             status_code=403,
         )
     if _tenant_restricted(ctx):
+        norm_path = _norm_guard_path(request.url.path)
         try:
             allowed = await asyncio.to_thread(
-                _tenant_path_allowed, ctx, request.url.path, request.query_params
+                _tenant_path_allowed, ctx, norm_path, request.query_params
             )
         except Exception as exc:  # a broken store must fail closed for scoped paths
             log.warning("tenancy path-scope check failed (%s)", type(exc).__name__)
-            allowed = _REPO_PATH_RE.match(request.url.path) is None and _ORG_PATH_RE.match(request.url.path) is None
+            has_analytics_repo = norm_path == "/analytics" and bool(str(request.query_params.get("repo") or "").strip())
+            allowed = (
+                _REPO_PATH_RE.match(norm_path) is None
+                and _ORG_PATH_RE.match(norm_path) is None
+                and not has_analytics_repo
+            )
         if not allowed:
             return JSONResponse(
                 {"detail": "repository or organization is not enabled for your tenant"},
@@ -4394,7 +4424,10 @@ def import_repo_memory(owner: str, name: str, body: MemoryImportBody, request: R
     repo = _require_repo(owner, name)
     # Strip caller-supplied ids so imports cannot overwrite arbitrary existing entries.
     sanitized = [{k: v for k, v in item.items() if k != "id"} for item in body.items if isinstance(item, dict)]
-    return memory_mod.import_memories(repo, sanitized)
+    try:
+        return memory_mod.import_memories(repo, sanitized)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.get("/repos/{owner}/{name}/memory/markdown")
@@ -4534,7 +4567,10 @@ def approve_repo_memory(owner: str, name: str, mem_id: str, request: Request) ->
     _require_auth(request)
     repo = _require_repo(owner, name)
     clean_id = _require_mem_id(mem_id)
-    approved = memory_mod.approve_memory(repo, clean_id)
+    try:
+        approved = memory_mod.approve_memory(repo, clean_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     if approved is None:
         raise HTTPException(status_code=404, detail="memory entry not found")
     return approved
@@ -6819,7 +6855,10 @@ def put_repo_wiki_settings(
     _require_auth(request)
     repo = _require_repo(owner, name)
     patch = body.model_dump(exclude_none=True)
-    updated = wiki_mod.update_wiki_settings(repo, patch)
+    try:
+        updated = wiki_mod.update_wiki_settings(repo, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return {"repo": repo, "settings": updated, "has_index": wiki_mod.get_wiki_index(repo) is not None}
 
 
@@ -6904,15 +6943,18 @@ async def run_pull_ai_fix(
     else:
         resolved_mode = body.mode  # type: ignore[assignment]
 
-    return await autofix_mod.run_pr_fix(
-        repo,
-        pr_num,
-        fingerprints=body.fingerprints or None,
-        scope=body.scope,
-        instruction=body.instruction,
-        mode=resolved_mode,
-        author=body.author,
-    )
+    try:
+        return await autofix_mod.run_pr_fix(
+            repo,
+            pr_num,
+            fingerprints=body.fingerprints or None,
+            scope=body.scope,
+            instruction=body.instruction,
+            mode=resolved_mode,
+            author=body.author,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/repos/{owner}/{name}/pulls/{pr_number}/fixes")

@@ -458,6 +458,44 @@ async def _fetch_pr_context(
     return title, diff_snippet
 
 
+def _retrieve_wiki_context(
+    repo: str,
+    changed_paths: list[str],
+    question: str,
+    *,
+    max_chars: int = 1200,
+) -> tuple[str, list[str]]:
+    """Best-effort grounded Repo Wiki context when wiki is enabled and indexed."""
+    try:
+        try:
+            from wiki import service as wiki_service
+        except ImportError:
+            from backend.wiki import service as wiki_service  # type: ignore[no-redef]
+        if hasattr(wiki_service, "retrieve_wiki_context"):
+            res = wiki_service.retrieve_wiki_context(
+                repo,
+                changed_paths=changed_paths,
+                query=question,
+                max_chars=max_chars,
+                max_sections=4,
+            )
+            if isinstance(res, dict) and res.get("enabled") and res.get("indexed"):
+                text = str(res.get("text") or "").strip()
+                sections = res.get("sections") if isinstance(res.get("sections"), list) else []
+                refs = [
+                    str(s.get("id") or s.get("title") or "").strip()
+                    for s in sections
+                    if isinstance(s, dict) and str(s.get("id") or s.get("title") or "").strip()
+                ]
+                if text:
+                    return text[:max_chars], refs
+                return "", []
+            return "", []
+    except Exception:
+        return "", []
+    return "", []
+
+
 async def _answer_question(
     repo: str,
     pr_number: int,
@@ -467,8 +505,9 @@ async def _answer_question(
     token: str = "",
     client: httpx.AsyncClient | None = None,
     system_prompt: str = _ASK_SYSTEM_PROMPT,
+    pr_context: tuple[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Answer a PR question via the configured LLM provider grounded in PR diff + repo memory."""
+    """Answer a PR question via the configured LLM provider grounded in PR diff, repo memory, and repo wiki."""
     chain = llm_router.route_chain()
     llm_provider = chain[0].provider
     if not any(llm_key_for(r.provider)[0] for r in chain):
@@ -481,7 +520,10 @@ async def _answer_question(
 
     client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=60.0)
     async with client_cm as http:
-        pr_title, diff_snippet = await _fetch_pr_context(http, repo, pr_number, token)
+        if pr_context is not None:
+            pr_title, diff_snippet = pr_context
+        else:
+            pr_title, diff_snippet = await _fetch_pr_context(http, repo, pr_number, token)
 
         changed_paths: list[str] = []
         if path.strip():
@@ -505,6 +547,8 @@ async def _answer_question(
                     mem_lines.append(f"- [{m['id']}] {m['text']}")
                     used_mem_ids.append(str(m["id"]))
 
+        wiki_snippet, wiki_refs = _retrieve_wiki_context(repo, changed_paths, question)
+
         prompt_parts = [f"Repository: {repo}", f"Pull Request: #{pr_number}"]
         if pr_title:
             prompt_parts.append("Title: " + llm_router.untrusted_block("pr-title", pr_title))
@@ -512,6 +556,11 @@ async def _answer_question(
             prompt_parts.append(f"File under discussion: {path.strip()}")
         if mem_lines:
             prompt_parts.append("Repository memories & conventions:\n" + "\n".join(mem_lines))
+        if wiki_snippet:
+            prompt_parts.append(
+                "Repository wiki architecture context:\n"
+                + llm_router.untrusted_block("repo-wiki", wiki_snippet)
+            )
         if diff_snippet:
             prompt_parts.append("PR diff snippet:\n" + llm_router.untrusted_block("pr-diff", diff_snippet))
         prompt_parts.append("Question:\n" + llm_router.untrusted_block("question", question.strip()))
@@ -536,10 +585,15 @@ async def _answer_question(
                  "attempts": exc.attempts},
             )
 
-        return (
-            result.content,
-            {"ok": True, "provider": result.provider, "model": result.model, "memory_ids": used_mem_ids},
-        )
+        meta: dict[str, Any] = {
+            "ok": True,
+            "provider": result.provider,
+            "model": result.model,
+            "memory_ids": used_mem_ids,
+        }
+        if wiki_refs:
+            meta["wiki_refs"] = wiki_refs
+        return result.content, meta
 
 
 async def _post_github_reply(
@@ -920,6 +974,7 @@ async def handle_pr_mention(
 
     elif cmd == "security":
         static_hits: list[dict[str, Any]] = []
+        prefetched_ctx: tuple[str, str] | None = None
         if token:
             try:
                 try:
@@ -930,7 +985,8 @@ async def handle_pr_mention(
                     from backend.review.scanner import scan_parsed_diff  # type: ignore[no-redef]
                 client_cm = contextlib.nullcontext(client) if client is not None else gh_http.client(timeout=30.0)
                 async with client_cm as http:
-                    _, raw_diff = await _fetch_pr_context(http, repo, pr_num, token)
+                    fetched_title, raw_diff = await _fetch_pr_context(http, repo, pr_num, token)
+                    prefetched_ctx = (fetched_title, raw_diff)
                 if raw_diff:
                     parsed_sec = parse_unified_diff(raw_diff)
                     for hit in scan_parsed_diff(parsed_sec):
@@ -950,6 +1006,7 @@ async def handle_pr_mention(
             token=token,
             client=client,
             system_prompt=_SECURITY_SYSTEM_PROMPT,
+            pr_context=prefetched_ctx,
         )
         result["security"] = {**meta, "static_findings_count": len(static_hits)}
         if static_hits:

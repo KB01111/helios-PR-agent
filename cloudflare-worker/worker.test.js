@@ -640,3 +640,78 @@ test("installation events require GITHUB_APP_WEBHOOK_SECRET and reject repo-secr
     f.restore();
   }
 });
+
+test("rejects BACKEND_URL with embedded credentials, query, or hash and uses redirect: manual", async () => {
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    for (const badUrl of [
+      "https://user:pass@backend.example.com",
+      "https://backend.example.com?foo=bar",
+      "https://backend.example.com#frag",
+    ]) {
+      assert.equal((await post(prBody(), { env: { ...baseEnv, BACKEND_URL: badUrl } })).status, 500);
+    }
+    assert.equal(f.calls.length, 0);
+
+    // Valid BACKEND_URL sets redirect: "manual" on both webhook forward and sweep.
+    assert.equal((await post(prBody(), { env: { ...baseEnv, FORWARD_TIMEOUT_MS: "-50" } })).status, 202);
+    assert.equal(f.calls[0].init.redirect, "manual");
+
+    const cronRes = await runCron({ ...baseEnv, BACKEND_API_TOKEN: "   ", SWEEP_TIMEOUT_MS: "NaN" }, 1 * 60000);
+    assert.equal(cronRes.swept, true);
+    const sweepCall = f.calls.find((c) => c.url.endsWith("/decisions/sweep"));
+    assert.equal(sweepCall.init.redirect, "manual");
+    assert.equal(sweepCall.init.headers.authorization, undefined);
+  } finally {
+    f.restore();
+  }
+});
+
+test("sanitizes unsafe x-github-delivery headers before forwarding or parking", async () => {
+  const kv = fakeKv();
+  const f = stubFetch(() => new Response("{}", { status: 503 }));
+  try {
+    const resp = await post(prBody(), {
+      env: { ...baseEnv, PENDING: kv },
+      delivery: "../evil/" + "x".repeat(300),
+    });
+    assert.equal(resp.status, 202);
+    const body = await resp.json();
+    assert.match(body.delivery, /^[0-9a-f-]{36}$/i);
+    assert.ok(kv.store.has(`pending:${body.delivery}`));
+  } finally {
+    f.restore();
+  }
+});
+
+test("corrupt or malformed KV entries are cleaned up without blocking remaining replays or sweep", async () => {
+  const kv = fakeKv();
+  await kv.put("pending:01-corrupt", "{not valid json");
+  await kv.put("pending:02-malformed", JSON.stringify({ event: "pull_request" }));
+  await kv.put(
+    "pending:03-valid",
+    JSON.stringify({ body: "{}", event: "pull_request", delivery: "d-ok", signature: "sha256=abc" }),
+  );
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    const res = await replayParked({ ...baseEnv, PENDING: kv }, 0);
+    assert.equal(res.replayed, 1);
+    assert.equal(kv.store.size, 0);
+  } finally {
+    f.restore();
+  }
+
+  // Even if KV list() throws during cron, sweepBackend still runs.
+  const brokenKv = {
+    ...fakeKv(),
+    list: async () => { throw new Error("KV unavailable"); },
+  };
+  const f2 = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const out = await runCron({ ...baseEnv, PENDING: brokenKv }, 5 * 60000);
+    assert.deepEqual(out, { replayed: 0, swept: true });
+    assert.equal(f2.calls.length, 1);
+  } finally {
+    f2.restore();
+  }
+});
