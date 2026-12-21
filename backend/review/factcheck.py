@@ -14,8 +14,10 @@ This module adds two guards, both applied only to ``source == "llm"`` findings
 2. ``fact_check_findings`` — an adversarial LLM pass. A separate call sees each
    finding next to the actual code at the PR head (the full file when it can be
    fetched, else the diff hunks) and must answer CONFIRMED, REFUTED or
-   UNVERIFIABLE. Only CONFIRMED findings are published. If the verifier itself
-   fails, findings are kept (fail open) so an LLM outage never silences review.
+   UNVERIFIABLE, and may downgrade an overstated severity. Only CONFIRMED
+   findings are published. If the verifier itself fails, only critical/major
+   findings are kept (fail open) so an outage never silences a serious issue
+   but also never lets unchecked nits through.
 """
 
 from __future__ import annotations
@@ -186,20 +188,41 @@ _SYSTEM = (
     "unclamped when it is clamped, an error is said to be dropped when it is propagated, a call "
     "is said to be missing when it is present, or a library is said to behave in a way it does "
     "not.\n\n"
-    "For each finding, read the code you are given and decide:\n"
-    "- CONFIRMED: the code shown proves the defect is real. You can point to the exact lines and "
-    "describe the input or state that triggers it.\n"
-    "- REFUTED: the code shown contradicts a factual claim the finding makes (the guard, clamp, "
-    "call, propagation or handling it says is missing is actually there), or the finding "
-    "describes code that does not exist, or it only restates intentional behaviour as a bug, or "
-    "it is a style/refactor preference presented as a defect.\n"
+    "The other common rejection is a comment that is true but useless: an analysis that ends in "
+    "\"no bug\", an observation with nothing to change, a scenario that cannot actually happen, or "
+    "a minor inefficiency dressed up as a correctness bug.\n\n"
+    "For each finding, work through these questions in order:\n"
+    "1. Is every factual statement about the code true at the lines shown?\n"
+    "2. Is the triggering state reachable? Trace the values: if invariants visible in the code "
+    "make it impossible (e.g. a filtered list cannot exceed its source, a value is checked or "
+    "clamped earlier, a lock/ordering already prevents the interleaving), it is not reachable.\n"
+    "3. Does it ask for a concrete change the author should make? A finding that concludes the "
+    "code is correct, or only describes behaviour, asks for nothing.\n"
+    "4. What is the real impact you can demonstrate from the code (wrong output, crash, data loss, "
+    "security hole, wasted work only, or cosmetic)?\n\n"
+    "Then decide:\n"
+    "- CONFIRMED: 1-3 all hold. You can point to the exact lines and describe the input or state "
+    "that triggers it.\n"
+    "- REFUTED: any factual claim is false (the guard, clamp, call, propagation or handling it says "
+    "is missing is actually there), the finding describes code that does not exist, the trigger is "
+    "unreachable, it asks for no change, it restates intentional behaviour as a bug, or it is a "
+    "style/refactor preference presented as a defect.\n"
     "- UNVERIFIABLE: the claim depends on code, configuration or library behaviour you cannot "
     "see, so it may or may not be true.\n\n"
+    "For CONFIRMED findings also give `severity`: the severity the demonstrated impact justifies "
+    "(critical = exploitable/data loss/crash in normal use; major = wrong behaviour users will hit; "
+    "minor = edge-case misbehaviour or wasted work with correct output; nit = cosmetic). Never raise it "
+    "above the finding's own severity.\n\n"
     "Judge only from the code provided. Do not trust the finding's own description of the code. "
     "When in doubt between CONFIRMED and anything else, do not choose CONFIRMED.\n\n"
     'Respond ONLY with JSON: {"verdicts": [{"id": 0, "verdict": "CONFIRMED|REFUTED|UNVERIFIABLE", '
-    '"reason": "one sentence citing line numbers"}]}'
+    '"severity": "critical|major|minor|nit", "reason": "one sentence citing line numbers"}]}'
 )
+
+_SEVERITY_RANK = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
+# When the verifier is down, only findings this severe are worth posting
+# unverified; everything else waits for the next review.
+_FAIL_OPEN_SEVERITIES = frozenset({"critical", "major"})
 
 
 def _finding_block(idx: int, finding: dict[str, Any], context: str) -> str:
@@ -210,15 +233,16 @@ def _finding_block(idx: int, finding: dict[str, Any], context: str) -> str:
         f"severity: {finding.get('severity')} category: {finding.get('category')}\n"
         f"title: {finding.get('title')}\n"
         f"claim: {str(finding.get('body') or '')[:2500]}\n"
+        f"claimed trigger: {str(finding.get('failure_scenario') or '(none given)')}\n"
         f"quoted evidence: {str(finding.get('evidence') or '')[:800]}\n\n"
         f"{context}\n"
     )
 
 
-def _parse_verdicts(raw: str, extract_json: Callable[[str], Any]) -> dict[int, tuple[str, str]]:
+def _parse_verdicts(raw: str, extract_json: Callable[[str], Any]) -> dict[int, tuple[str, str, str | None]]:
     data = extract_json(raw)
     items = data.get("verdicts") if isinstance(data, dict) else data
-    out: dict[int, tuple[str, str]] = {}
+    out: dict[int, tuple[str, str, str | None]] = {}
     if not isinstance(items, list):
         return out
     for item in items:
@@ -229,9 +253,19 @@ def _parse_verdicts(raw: str, extract_json: Callable[[str], Any]) -> dict[int, t
         except (TypeError, ValueError):
             continue
         verdict = str(item.get("verdict") or "").strip().upper()
+        sev = str(item.get("severity") or "").strip().lower()
         if verdict in VERDICTS:
-            out[idx] = (verdict, str(item.get("reason") or "")[:300])
+            out[idx] = (verdict, str(item.get("reason") or "")[:300], sev if sev in _SEVERITY_RANK else None)
     return out
+
+
+def _apply_verified_severity(finding: dict[str, Any], verified: str | None) -> str | None:
+    """Downgrade (never upgrade) a finding to the verifier's severity. Returns the old one if changed."""
+    current = str(finding.get("severity") or "minor")
+    if verified is None or _SEVERITY_RANK.get(verified, -1) <= _SEVERITY_RANK.get(current, 9):
+        return None
+    finding["severity"] = verified
+    return current
 
 
 async def fact_check_findings(
@@ -250,7 +284,10 @@ async def fact_check_findings(
     ``fact_check`` note. Verifier errors keep the affected findings (fail open).
     """
     counters = stats if stats is not None else {}
-    for key in ("fact_checked", "dropped_refuted", "dropped_unverifiable", "fact_check_errors"):
+    for key in (
+        "fact_checked", "dropped_refuted", "dropped_unverifiable", "fact_check_errors",
+        "dropped_unverified_on_error", "downgraded",
+    ):
         counters.setdefault(key, 0)
     contents = file_contents or {}
 
@@ -274,21 +311,33 @@ async def fact_check_findings(
                 "content": llm_router.untrusted_block("findings-and-code", "\n".join(blocks)),
             },
         ]
+        failure: str | None = None
         try:
             verdicts = _parse_verdicts(await llm(messages), extract_json)
+            if not verdicts:
+                failure = "returned no usable verdicts"
         except Exception as exc:
+            verdicts = {}
+            failure = f"call failed ({type(exc).__name__})"
+        if failure is not None:
+            # Fail open only for findings severe enough to risk posting
+            # unverified; low-severity ones wait for the next review.
             counters["fact_check_errors"] += 1
+            kept = 0
+            for idx in batch:
+                if str(findings[idx].get("severity") or "") in _FAIL_OPEN_SEVERITIES:
+                    kept += 1
+                else:
+                    counters["dropped_unverified_on_error"] += 1
+                    drop.add(idx)
             if logs is not None:
-                logs.append(f"review: fact-check call failed ({type(exc).__name__}); keeping batch unverified.")
-            continue
-        if not verdicts:
-            counters["fact_check_errors"] += 1
-            if logs is not None:
-                logs.append("review: fact-check returned no usable verdicts; keeping batch unverified.")
+                logs.append(
+                    f"review: fact-check {failure}; kept {kept}/{len(batch)} critical/major finding(s) unverified."
+                )
             continue
         for local, idx in enumerate(batch):
             counters["fact_checked"] += 1
-            verdict, reason = verdicts.get(local, ("UNVERIFIABLE", "no verdict returned"))
+            verdict, reason, verified_sev = verdicts.get(local, ("UNVERIFIABLE", "no verdict returned", None))
             if verdict == "REFUTED":
                 counters["dropped_refuted"] += 1
                 drop.add(idx)
@@ -297,6 +346,14 @@ async def fact_check_findings(
                 drop.add(idx)
             else:
                 findings[idx]["fact_check"] = reason
+                old_sev = _apply_verified_severity(findings[idx], verified_sev)
+                if old_sev is not None:
+                    counters["downgraded"] += 1
+                    if logs is not None:
+                        logs.append(
+                            f"review: fact-check downgraded '{findings[idx].get('title')}' "
+                            f"{old_sev} -> {findings[idx]['severity']}: {reason}"
+                        )
             if verdict != "CONFIRMED" and logs is not None:
                 logs.append(
                     f"review: fact-check {verdict.lower()} '{findings[idx].get('title')}' "

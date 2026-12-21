@@ -87,6 +87,11 @@ def _scripted_model(case: Case, calls: list[dict], latency: float = 0.0):
             await asyncio.sleep(latency)
         if "PR walkthrough" in system:
             return json.dumps({"summary": f"Adds {', '.join(case.files)}.", "effort": 1})
+        if "auditing another reviewer" in system:  # Pass D fact-check: confirm everything
+            n_findings = user.count("### Finding ")
+            return json.dumps({"verdicts": [
+                {"id": i, "verdict": "CONFIRMED", "reason": "seeded"} for i in range(n_findings)
+            ]})
         found = []
         for path, line, title in truth:
             found.append({"file": path, "start_line": line, "end_line": line, "side": "RIGHT", "severity": "major",

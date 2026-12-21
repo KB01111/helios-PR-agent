@@ -91,7 +91,16 @@ _HARD_SENSITIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _SOFT_SENSITIVE_RE = re.compile(r"(^|/)[^/]*(auth(?!or(?!i))|secret|credential|crypto|security)[^/]*", re.IGNORECASE)
-_TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)(/|$)|(^|/)test_[^/]*$|[._-](test|spec)\.[a-z]+$", re.IGNORECASE)
+_TEST_RE = re.compile(
+    r"(^|/)(tests?|__tests__|__snapshots__|spec|specs|e2e)(/|$)"  # test directories
+    r"|(^|/)test_[^/]*$"  # test_foo.py
+    r"|[._-](tests?|spec)\.[a-z]+$"  # foo_test.go, foo.spec.ts, foo_tests.rs
+    r"|(^|/)tests?\.rs$"  # Rust src/foo/tests.rs
+    r"|(^|/)conftest\.py$",
+    re.IGNORECASE,
+)
+# JVM/.NET/Swift convention: FooTest.java, FooTests.cs, FooSpec.kt (case-sensitive suffix).
+_CAMEL_TEST_RE = re.compile(r"[a-z0-9](Tests?|Spec|IT)\.(java|kt|kts|scala|groovy|cs|fs|vb|swift|m|mm|dart|php)$")
 
 _SECRET_RES = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -185,7 +194,7 @@ def _kind(path: str) -> str:
         return "docs"
     if _is_lockfile(path):
         return "lock"
-    if _TEST_RE.search(path):
+    if _TEST_RE.search(path) or _CAMEL_TEST_RE.search(_basename(path)):
         return "test"
     if _SOFT_SENSITIVE_RE.search(path):
         return "sensitive"
