@@ -509,6 +509,19 @@ def _is_transient_status(status_code: int) -> bool:
     return status_code == 429 or status_code >= 500
 
 
+@contextlib.asynccontextmanager
+async def _deadline(seconds: float):
+    """Portable request deadline for asyncio and trio/anyio event loops."""
+    try:
+        import anyio
+    except ImportError:  # pragma: no cover - anyio ships with FastAPI/httpx
+        async with asyncio.timeout(seconds):
+            yield
+        return
+    with anyio.fail_after(seconds):
+        yield
+
+
 async def _try_route(
     http: Any,
     route: Route,
@@ -540,7 +553,7 @@ async def _try_route(
             payload["stream"] = False
         if use_json:
             payload["response_format"] = {"type": "json_object"}
-        async with asyncio.timeout(deadline_s):
+        async with _deadline(deadline_s):
             return await http.post(url, headers=headers, json=adapt_llm_payload(url, payload))
 
     started = time.monotonic()

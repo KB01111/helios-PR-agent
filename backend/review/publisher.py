@@ -1382,19 +1382,25 @@ async def _fetch_linked_issues(
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    out: list[dict[str, Any]] = []
-    missing: list[int] = []
-    for num in issue_numbers:
+    async def _fetch_one(num: int) -> dict[str, Any] | None:
         try:
             resp = await client.get(f"{GITHUB_API}/repos/{repo}/issues/{int(num)}", headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict) and data.get("number") == num and not data.get("pull_request"):
-                    out.append(data)
-                    continue
+                    return data
         except Exception:
             pass
-        missing.append(num)
+        return None
+
+    results = await asyncio.gather(*(_fetch_one(num) for num in issue_numbers))
+    out: list[dict[str, Any]] = []
+    missing: list[int] = []
+    for num, data in zip(issue_numbers, results):
+        if data is not None:
+            out.append(data)
+        else:
+            missing.append(num)
     return out, missing
 
 

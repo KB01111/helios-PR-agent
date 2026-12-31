@@ -199,6 +199,11 @@ _ADMIN_ONLY_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"POST", r"(?:^|/)memory/decay$"),
     (r"DELETE", r"(?:^|/)wiki/index$"),
     (r"POST", r"^/runs/[^/]+/approve$"),
+    (r"POST", r"^/sandboxes/smoke-test$"),
+    (r"POST", r"^/workflow/learning/[^/]+/approve$"),
+    (r"POST", r"^/workflow/learning/[^/]+/rollback$"),
+    (r"POST", r"^/tenancy/installations/bind$"),
+    (r"POST", r"^/tenancy/migrate-legacy$"),
     (r"PUT", r"(?:^|/)visual/config$"),
 )
 

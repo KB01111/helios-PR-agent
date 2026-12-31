@@ -132,6 +132,9 @@ class DiffFile:
     additions: int = 0
     deletions: int = 0
     raw: str = ""
+    _risk_score: int | None = field(default=None, init=False, repr=False, compare=False)
+    _noisy: bool | None = field(default=None, init=False, repr=False, compare=False)
+    _numbered: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def valid_lines(self, side: str = "RIGHT") -> set[int]:
         return self.left_lines if side.upper() == "LEFT" else self.right_lines
@@ -250,13 +253,19 @@ class DiffFile:
 
     def render_numbered(self) -> str:
         """Render this file's diff with explicit line numbers for Pass B prompts."""
+        cached = self._numbered
+        if cached is not None:
+            return cached
         header = f"diff --git a/{self.old_path} b/{self.path}\n--- a/{self.old_path}\n+++ b/{self.path}"
         if self.is_binary:
-            return f"{header}\nBinary file ({self.status})\n"
-        if not self.hunks:
-            return self.raw.rstrip() + "\n"
-        body = "\n".join(h.render_numbered() for h in self.hunks)
-        return f"{header}\n{body}\n"
+            rendered = f"{header}\nBinary file ({self.status})\n"
+        elif not self.hunks:
+            rendered = self.raw.rstrip() + "\n"
+        else:
+            body = "\n".join(h.render_numbered() for h in self.hunks)
+            rendered = f"{header}\n{body}\n"
+        self._numbered = rendered
+        return rendered
 
 
 @dataclass
@@ -461,37 +470,40 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
     while idx < len(lines):
         line = lines[idx]
         idx += 1
-        m = _HUNK_HEADER_RE.match(line)
-        if m:
-            _finish_hunk()
-            old_start = int(m.group(1))
-            old_count = int(m.group(2)) if m.group(2) is not None else 1
-            new_start = int(m.group(3))
-            new_count = int(m.group(4)) if m.group(4) is not None else 1
-            section = (m.group(5) or "").strip()
-            cur_hunk = DiffHunk(
-                header=line,
-                old_start=old_start,
-                old_count=old_count,
-                new_start=new_start,
-                new_count=new_count,
-                section_header=section,
-            )
-            cur_hunk_raw = [line]
-            old_ln = old_start
-            new_ln = new_start
-            old_rem = old_count
-            new_rem = new_count
-            continue
+        first = line[:1]
+        if first == "@":
+            m = _HUNK_HEADER_RE.match(line)
+            if m:
+                _finish_hunk()
+                old_start = int(m.group(1))
+                old_count = int(m.group(2)) if m.group(2) is not None else 1
+                new_start = int(m.group(3))
+                new_count = int(m.group(4)) if m.group(4) is not None else 1
+                section = (m.group(5) or "").strip()
+                cur_hunk = DiffHunk(
+                    header=line,
+                    old_start=old_start,
+                    old_count=old_count,
+                    new_start=new_start,
+                    new_count=new_count,
+                    section_header=section,
+                )
+                cur_hunk_raw = [line]
+                old_ln = old_start
+                new_ln = new_start
+                old_rem = old_count
+                new_rem = new_count
+                continue
 
         if cur_hunk is None:
             continue
 
-        if line.startswith("\\ No newline at end of file"):
-            cur_hunk_raw.append(line)
+        if first == "\\":
+            if line.startswith("\\ No newline at end of file"):
+                cur_hunk_raw.append(line)
             continue
 
-        if line.startswith("+"):
+        if first == "+":
             content = line[1:]
             cur_hunk_raw.append(line)
             cur_hunk.lines.append(DiffLine(kind="add", old_line=None, new_line=new_ln, content=content))
@@ -500,8 +512,9 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
             df.right_code[new_ln] = content
             df.additions += 1
             new_ln += 1
-            new_rem = max(0, new_rem - 1)
-        elif line.startswith("-"):
+            if new_rem > 0:
+                new_rem -= 1
+        elif first == "-":
             content = line[1:]
             cur_hunk_raw.append(line)
             cur_hunk.lines.append(DiffLine(kind="del", old_line=old_ln, new_line=None, content=content))
@@ -510,10 +523,11 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
             df.left_code[old_ln] = content
             df.deletions += 1
             old_ln += 1
-            old_rem = max(0, old_rem - 1)
-        elif line.startswith(" ") or (line == "" and (old_rem > 0 or new_rem > 0)):
-            content = line[1:] if line.startswith(" ") else ""
-            cur_hunk_raw.append(line if line.startswith(" ") else " ")
+            if old_rem > 0:
+                old_rem -= 1
+        elif first == " " or (line == "" and (old_rem > 0 or new_rem > 0)):
+            content = line[1:] if first == " " else ""
+            cur_hunk_raw.append(line if first == " " else " ")
             cur_hunk.lines.append(DiffLine(kind="context", old_line=old_ln, new_line=new_ln, content=content))
             cur_hunk.right_lines.add(new_ln)
             cur_hunk.left_lines.add(old_ln)
@@ -521,8 +535,10 @@ def _parse_file_chunk(chunk: str) -> DiffFile | None:
             df.left_code[old_ln] = content
             old_ln += 1
             new_ln += 1
-            old_rem = max(0, old_rem - 1)
-            new_rem = max(0, new_rem - 1)
+            if old_rem > 0:
+                old_rem -= 1
+            if new_rem > 0:
+                new_rem -= 1
 
     _finish_hunk()
     return df
@@ -685,21 +701,27 @@ _KIND_PRIORITY: dict[str, int] = {
 
 
 def _is_noisy_file(df: DiffFile) -> bool:
-    if df.is_binary:
-        return True
-    if decider._is_lockfile(df.path):
-        return True
-    low = df.path.lower()
-    if low.endswith(_NOISY_SUFFIXES):
-        return True
-    if "Binary files" in df.raw:
-        return True
-    return False
+    cached = df._noisy
+    if cached is not None:
+        return cached
+    noisy = False
+    if df.is_binary or decider._is_lockfile(df.path):
+        noisy = True
+    elif df.path.lower().endswith(_NOISY_SUFFIXES):
+        noisy = True
+    elif "Binary files" in df.raw:
+        noisy = True
+    df._noisy = noisy
+    return noisy
 
 
 def file_risk_score(df: DiffFile) -> int:
     """Risk score (0..110) combining decider file classification and added-line safety signals."""
+    cached = df._risk_score
+    if cached is not None:
+        return cached
     if _is_noisy_file(df):
+        df._risk_score = 0
         return 0
     kind = decider._kind(df.path)
     score = _KIND_PRIORITY.get(kind, 50)
@@ -708,6 +730,7 @@ def file_risk_score(df: DiffFile) -> int:
     if added_text:
         if any(rx.search(added_text) for rx in decider._SECRET_RES) or decider._SHELL_PIPE_RE.search(added_text):
             score = max(score, 110)
+    df._risk_score = score
     return score
 
 

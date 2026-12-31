@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -488,9 +489,27 @@ def rlrange_json(key: str, start: int = 0, stop: int = -1) -> list[object]:
 # ---------------------------------------------------------------------------
 
 async def _to_thread(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
-    import asyncio
+    """Run blocking sync work off the event loop under asyncio OR trio/anyio."""
+    try:
+        from anyio import to_thread
+    except ImportError:  # pragma: no cover - anyio ships with FastAPI/httpx
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    return await to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
-    return await asyncio.to_thread(fn, *args, **kwargs)
+
+async def to_thread(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+    """Public alias for running blocking sync work off the event loop (asyncio or trio)."""
+    return await _to_thread(fn, *args, **kwargs)
+
+
+async def _asleep(delay: float) -> None:
+    """Portable async sleep (anyio under trio, asyncio otherwise)."""
+    try:
+        import anyio
+    except ImportError:  # pragma: no cover
+        await asyncio.sleep(delay)
+        return
+    await anyio.sleep(delay)
 
 
 async def arget(key: str) -> str | None:
@@ -958,12 +977,12 @@ async def akey_lock(lock_key: str, lease_s: int = 15, wait_s: float = 5.0):
     while not await arset(lock_key, token, ex=max(1, int(lease_s)), nx=True):
         if time.monotonic() >= deadline:
             raise TimeoutError(f"could not acquire lock {lock_key}")
-        await asyncio.sleep(0.02)
+        await _asleep(0.02)
     try:
         yield token
     finally:
         try:
-            await asyncio.to_thread(rdelete_if_equal, lock_key, token)
+            await _to_thread(rdelete_if_equal, lock_key, token)
         except Exception as exc:  # the lease simply expires
             log.warning("store.akey_lock(%s) release failed: %s", lock_key, exc)
 

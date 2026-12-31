@@ -349,6 +349,33 @@ test("a small backlog costs exactly one list() call per replay", async () => {
   }
 });
 
+test("one unreadable parked entry does not block replay or the cron sweep", async () => {
+  const kv = fakeKv();
+  await kv.put("pending:bad", JSON.stringify({ body: "{}", event: "pull_request", delivery: "bad", signature: "s" }));
+  await kv.put("pending:good", JSON.stringify({ body: "{}", event: "pull_request", delivery: "good", signature: "s" }));
+  const originalGet = kv.get;
+  kv.get = async (k, type) => {
+    if (k === "pending:bad") throw new Error("corrupt KV value");
+    return originalGet(k, type);
+  };
+  const f = stubFetch(() => new Response("{}", { status: 202 }));
+  try {
+    const out = await runCron({ ...baseEnv, PENDING: kv }, 5 * 60000);
+    assert.equal(out.replayed, 1);
+    assert.equal(out.swept, true);
+    assert.equal(kv.store.has("pending:good"), false);
+    assert.equal(kv.store.has("pending:bad"), true);
+
+    // A failing list() must not prevent the sweep either.
+    kv.list = async () => { throw new Error("KV unavailable"); };
+    const out2 = await runCron({ ...baseEnv, PENDING: kv }, 10 * 60000);
+    assert.equal(out2.replayed, 0);
+    assert.equal(out2.swept, true);
+  } finally {
+    f.restore();
+  }
+});
+
 test("deliveries signed with the GitHub App secret are accepted when configured", async () => {
   const f = stubFetch(() => new Response("{}", { status: 202 }));
   try {

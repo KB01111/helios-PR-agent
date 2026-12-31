@@ -23,8 +23,9 @@ from .safety import safe_label, safe_repo
 
 try:  # cwd=backend
     import github_app
+    import redaction
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
-    from backend import github_app  # type: ignore[no-redef]
+    from backend import github_app, redaction  # type: ignore[no-redef]
 
 log = logging.getLogger(__name__)
 
@@ -678,8 +679,8 @@ class ReviewOnlyProvider:
                 **extra_headers,
             }
             messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "system", "content": redaction.redact_text(system_prompt)},
+                {"role": "user", "content": redaction.redact_text(user_prompt)},
             ]
             async with gh_http.client(timeout=120.0) as client:
                 resp = await client.post(

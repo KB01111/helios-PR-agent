@@ -396,6 +396,10 @@ def test_select_execution_provider_scoring_and_review_only_never_returned(monkey
     monkeypatch.delenv("VERCEL_TOKEN", raising=False)
     monkeypatch.delenv("UPSTASH_BOX_API_KEY", raising=False)
     monkeypatch.setenv("CODESANDBOX_API_TOKEN", "csb-tok")
+    # Eligibility also requires a node binary; point it at an existing
+    # executable so this provider-selection test does not depend on the host
+    # PATH having Node installed.
+    monkeypatch.setenv("HELIOS_NODE_BIN", sys.executable)
     csb_off = select_execution_provider(runtime="rust", allow_local=False)
     assert csb_off["provider"] is None
     assert csb_off["execution_capable"] is False
@@ -412,6 +416,43 @@ def test_select_execution_provider_scoring_and_review_only_never_returned(monkey
     res = router.select_execution_provider(estimated_duration_s=120, allow_local=False)
     assert res["provider"] is None
     assert res["execution_capable"] is False
+
+
+def test_router_preferred_chain_falls_back_to_codesandbox(monkeypatch):
+    import sandboxes.providers_box as box_mod
+    import sandboxes.providers_codesandbox as csb_mod
+    import sandboxes.providers_review as review_mod
+    import sandboxes.providers_vercel as vercel_mod
+    from sandboxes import router as router_mod
+
+    seen: list[str] = []
+
+    async def fake_run(self, agent_config, pr_context):
+        seen.append(self.provider_name)
+        return {
+            "provider": self.provider_name,
+            "status": "completed_fallback",
+            "logs": [],
+            "diff": "",
+            "cpu_seconds": 0.0,
+            "pr_comment_posted": False,
+        }
+
+    for cls in (
+        box_mod.UpstashBoxProvider,
+        csb_mod.CodeSandboxProvider,
+        review_mod.ReviewOnlyProvider,
+        vercel_mod.VercelSandboxProvider,
+    ):
+        monkeypatch.setattr(cls, "run", fake_run)
+
+    monkeypatch.setenv("SANDBOX_DEFAULT_PROVIDER", "vercel_sandbox")
+    router = router_mod.SandboxRouter(None, limit=1000)
+    router._add_usage("vercel_sandbox", 950)
+    router._add_usage("upstash_box", 950)
+    out = asyncio.run(router.run_pr_agent({"runtime_mode": "ephemeral", "id": "a1"}, {"repo": "o/r", "pr_number": 1}))
+    assert seen == ["codesandbox"]  # nosec B101
+    assert out["provider"] == "codesandbox"  # nosec B101
 
 
 # ---------------------------------------------------------------------------

@@ -493,35 +493,67 @@ def _visible_agents_sync(ctx: tenancy.TenantContext) -> list[dict[str, Any]]:
     return tenancy.visible_agents(ctx, [_agent_v2(c) for c in configs])
 
 
+def _request_visible_agents(request: Request, ctx: tenancy.TenantContext) -> list[dict[str, Any]]:
+    """Return visible agents, reusing the snapshot the tenancy middleware already loaded."""
+    cached = getattr(request.state, "tenant_agents", None)
+    if cached is not None:
+        return cached
+    agents = _visible_agents_sync(ctx)
+    request.state.tenant_agents = agents
+    return agents
+
+
+def _cached_visible_agents(
+    ctx: tenancy.TenantContext, cache: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    if cache is None:
+        return _visible_agents_sync(ctx)
+    agents = cache.get("agents")
+    if agents is None:
+        agents = _visible_agents_sync(ctx)
+        cache["agents"] = agents
+    return agents
+
+
 _REPO_PATH_RE = re.compile(r"^/repos/([^/]+)/([^/]+)(?:/|$)")
 _ORG_PATH_RE = re.compile(r"^/orgs/([^/]+)(?:/|$)")
 
 
-def _tenant_path_allowed(ctx: tenancy.TenantContext, path: str, query: Any = None) -> bool:
+def _tenant_path_allowed(
+    ctx: tenancy.TenantContext,
+    path: str,
+    query: Any = None,
+    agent_cache: dict[str, Any] | None = None,
+) -> bool:
     """Resource-scope check for restricted tenants (sync; run via to_thread).
 
     Covers every proxied repo/org-scoped route centrally — memory, config,
     wiki, activity, pulls, findings — plus the analytics ``?repo=`` filter:
     a restricted tenant may only touch repositories explicitly enabled on its
     own agents, and org memory only for GitHub orgs that own enabled repos.
+    Agent configs are only read for routes that need them, and cached in
+    ``agent_cache`` for reuse by the endpoint on the same request.
     """
     if not _tenant_restricted(ctx):
         return True
-    agents = _visible_agents_sync(ctx)
-    match = _REPO_PATH_RE.match(path or "")
+    path_str = path or ""
+    match = _REPO_PATH_RE.match(path_str)
     if match:
+        agents = _cached_visible_agents(ctx, agent_cache)
         repo = f"{match.group(1)}/{match.group(2)}"
         return dm.valid_repo(repo) and tenancy.repo_allowed(ctx, repo, agents)
-    org_match = _ORG_PATH_RE.match(path or "")
+    org_match = _ORG_PATH_RE.match(path_str)
     if org_match:
+        agents = _cached_visible_agents(ctx, agent_cache)
         org = org_match.group(1).strip().lower()
         if org == ctx.tenant_id.lower():
             return True
         owners = {r.split("/", 1)[0] for r in tenancy.tenant_repo_union(agents)}
         return org in owners
-    if (path or "") == "/analytics" and query is not None:
+    if path_str == "/analytics" and query is not None:
         repo_q = str(query.get("repo") or "").strip()
         if repo_q:
+            agents = _cached_visible_agents(ctx, agent_cache)
             return dm.valid_repo(repo_q) and tenancy.repo_allowed(ctx, repo_q, agents)
     return True
 
@@ -548,9 +580,10 @@ async def tenancy_guard(request: Request, call_next):
             status_code=403,
         )
     if _tenant_restricted(ctx):
+        agent_cache: dict[str, Any] = {}
         try:
             allowed = await asyncio.to_thread(
-                _tenant_path_allowed, ctx, request.url.path, request.query_params
+                _tenant_path_allowed, ctx, request.url.path, request.query_params, agent_cache
             )
         except Exception as exc:  # a broken store must fail closed for scoped paths
             log.warning("tenancy path-scope check failed (%s)", type(exc).__name__)
@@ -560,16 +593,21 @@ async def tenancy_guard(request: Request, call_next):
                 {"detail": "repository or organization is not enabled for your tenant"},
                 status_code=403,
             )
+        if "agents" in agent_cache:
+            request.state.tenant_agents = agent_cache["agents"]
     try:
-        await asyncio.to_thread(tenancy.ensure_tenant, ctx.tenant_id)
+        bookkeeping = [asyncio.to_thread(tenancy.ensure_tenant, ctx.tenant_id)]
         if ctx.user_id:
-            await asyncio.to_thread(tenancy.upsert_member, ctx.tenant_id, ctx.user_id, ctx.role)
+            bookkeeping.append(asyncio.to_thread(tenancy.upsert_member, ctx.tenant_id, ctx.user_id, ctx.role))
         if request.method not in ("GET", "HEAD"):
-            await asyncio.to_thread(
+            bookkeeping.append(asyncio.to_thread(
                 tenancy.record_audit, ctx,
                 f"{request.method} {request.url.path}",
                 request.url.path,
-            )
+            ))
+        for result in await asyncio.gather(*bookkeeping, return_exceptions=True):
+            if isinstance(result, BaseException):
+                raise result
     except Exception as exc:  # audit/registry must never break a review
         log.warning("tenancy guard bookkeeping failed (%s)", type(exc).__name__)
     return await call_next(request)
@@ -4554,22 +4592,28 @@ def get_pr_inbox(
     items = merge_mod.list_inbox_prs(repo=clean_repo, state=state or "open", band=band or None)
     ctx = _tenant_ctx(request)
     if _tenant_restricted(ctx):
-        agents = _visible_agents_sync(ctx)
+        agents = _request_visible_agents(request, ctx)
         items = [it for it in items if tenancy.repo_allowed(ctx, str(it.get("repo") or ""), agents)]
     return {"items": items}
 
 
 @app.get("/repos/{owner}/{name}/pulls/{pr_number}/readiness")
-def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
+async def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) -> dict[str, Any]:
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
-    checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
+    report, findings, activity_stale, checks_rec = await asyncio.gather(
+        asyncio.to_thread(merge_mod.get_stored_readiness, repo, pr_num),
+        asyncio.to_thread(review_mod.list_pr_findings, repo, pr_num),
+        asyncio.to_thread(events.is_dirty, repo, pr_num),
+        asyncio.to_thread(review_mod.get_custom_check_results, repo, pr_num),
+    )
+    checks_rec = checks_rec or {}
     return {
-        "report": merge_mod.get_stored_readiness(repo, pr_num),
-        "findings": review_mod.list_pr_findings(repo, pr_num),
-        "activity_stale": events.is_dirty(repo, pr_num),
+        "report": report,
+        "findings": findings,
+        "activity_stale": activity_stale,
         "pre_merge_checks": checks_rec.get("checks") or [],
         "linked_issues": checks_rec.get("linked_issues") or [],
     }
@@ -5086,7 +5130,7 @@ def get_pull_workflow(owner: str, name: str, pr_number: int, request: Request) -
                 repo_workflow_gate = cached_rc["config"].get("workflow_gate")
         if repo_workflow_gate is None:
             repo_low = repo.lower()
-            for agent_cfg in _visible_agents_sync(_tenant_ctx(request)):
+            for agent_cfg in _request_visible_agents(request, _tenant_ctx(request)):
                 if agent_cfg.get("enabled") is False or dm.is_addon_kind(agent_cfg.get("agent_kind")):
                     continue
                 targets = [str(r).strip().lower() for r in (agent_cfg.get("target_repos") or [])]
@@ -5979,8 +6023,30 @@ def _require_tenant_repo(request: Request, repo: str) -> None:
     ctx = _tenant_ctx(request)
     if not _tenant_restricted(ctx):
         return
-    if not tenancy.repo_allowed(ctx, repo, _visible_agents_sync(ctx)):
+    if not tenancy.repo_allowed(ctx, repo, _request_visible_agents(request, ctx)):
         raise HTTPException(status_code=403, detail="repository is not enabled for your organization")
+
+
+async def _detail_runs_async() -> list[dict[str, Any]]:
+    try:
+        keys = await store.arkeys("run:*")
+        return [r for r in await store.arget_json_many(keys) if isinstance(r, dict)]
+    except Exception:
+        return []
+
+
+def _detail_fixes_sync(repo: str, pr_num: int) -> list[dict[str, Any]]:
+    try:
+        return autofix_mod.list_fix_runs(repo, pr_num)
+    except Exception:
+        return []
+
+
+def _detail_activity_sync(repo: str, pr_num: int) -> list[dict[str, Any]]:
+    try:
+        return events.pr_activity(repo, pr_num, limit=20)
+    except Exception:
+        return []
 
 
 @app.get("/repos/{owner}/{name}/pulls/{pr_number}/detail")
@@ -5995,16 +6061,37 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
     _require_tenant_repo(request, repo)
-    checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
+    _detail_ctx = _tenant_ctx(request)
+    (
+        checks_rec,
+        stored_report,
+        stored_findings,
+        activity_stale,
+        records,
+        snapshot,
+        fixes,
+        activity,
+        visual,
+    ) = await asyncio.gather(
+        asyncio.to_thread(review_mod.get_custom_check_results, repo, pr_num),
+        asyncio.to_thread(merge_mod.get_stored_readiness, repo, pr_num),
+        asyncio.to_thread(review_mod.list_pr_findings, repo, pr_num),
+        asyncio.to_thread(events.is_dirty, repo, pr_num),
+        _detail_runs_async(),
+        _fetch_pr_snapshot(repo, pr_num),
+        asyncio.to_thread(_detail_fixes_sync, repo, pr_num),
+        asyncio.to_thread(_detail_activity_sync, repo, pr_num),
+        asyncio.to_thread(_load_visual_summary_for_pr, repo, pr_num, _detail_ctx),
+    )
+    checks_rec = checks_rec or {}
     readiness = {
-        "report": merge_mod.get_stored_readiness(repo, pr_num),
-        "findings": review_mod.list_pr_findings(repo, pr_num),
-        "activity_stale": events.is_dirty(repo, pr_num),
+        "report": stored_report,
+        "findings": stored_findings,
+        "activity_stale": activity_stale,
         "pre_merge_checks": checks_rec.get("checks") or [],
         "linked_issues": checks_rec.get("linked_issues") or [],
     }
     pr_meta: dict[str, Any] | None = None
-    snapshot = await _fetch_pr_snapshot(repo, pr_num)
     if isinstance(snapshot, dict):
         head = snapshot.get("head") if isinstance(snapshot.get("head"), dict) else {}
         base = snapshot.get("base") if isinstance(snapshot.get("base"), dict) else {}
@@ -6025,20 +6112,14 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
     walkthrough: dict[str, Any] | None = None
     latest_design_run: dict[str, Any] | None = None
     latest_code_review_run: dict[str, Any] | None = None
-    try:
-        keys = await store.arkeys("run:*")
-        records = [r for r in await store.arget_json_many(keys) if isinstance(r, dict)]
-    except Exception:
-        records = []
     pr_runs = [
         r for r in records
         if str(r.get("repo") or "").lower() == repo.lower() and int(r.get("pr_number") or 0) == pr_num
     ]
     # Same visibility rule as /runs/{run_id}: repo access alone must not leak
     # another tenant's walkthrough/design run for a shared repository.
-    _detail_ctx = _tenant_ctx(request)
     if _tenant_restricted(_detail_ctx):
-        _visible = _visible_agents_sync(_detail_ctx)
+        _visible = _request_visible_agents(request, _detail_ctx)
         pr_runs = [r for r in pr_runs if _run_visible(_detail_ctx, r, _visible)]
     pr_runs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
     for rec in pr_runs:
@@ -6056,14 +6137,6 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
                 walkthrough = rec["walkthrough"]
         if walkthrough is not None and latest_design_run is not None:
             break
-    try:
-        fixes = autofix_mod.list_fix_runs(repo, pr_num)
-    except Exception:
-        fixes = []
-    try:
-        activity = events.pr_activity(repo, pr_num, limit=20)
-    except Exception:
-        activity = []
     return {
         "repo": repo,
         "pr_number": pr_num,
@@ -6075,7 +6148,7 @@ async def get_pull_detail(owner: str, name: str, pr_number: int, request: Reques
         "latest_run": pr_runs[0] if pr_runs else None,
         "fixes": fixes,
         "activity": activity,
-        "visual": _load_visual_summary_for_pr(repo, pr_num, _detail_ctx),
+        "visual": visual,
     }
 
 

@@ -104,53 +104,77 @@ export function agentList(data: any): Agent[] {
   return Array.isArray(raw) ? raw : [];
 }
 
-export async function refreshAgents(): Promise<Agent[] | null> {
-  try {
-    const list = agentList(await apiGet("/agents"));
-    useApp.getState().setAgents(list);
-    return list;
-  } catch (e) {
-    toastErr("Agents refresh failed", errText(e, 200));
-    return null;
-  }
+let agentsInFlight: Promise<Agent[] | null> | null = null;
+
+export function refreshAgents(): Promise<Agent[] | null> {
+  if (agentsInFlight) return agentsInFlight;
+  agentsInFlight = (async () => {
+    try {
+      const list = agentList(await apiGet("/agents"));
+      useApp.getState().setAgents(list);
+      return list;
+    } catch (e) {
+      toastErr("Agents refresh failed", errText(e, 200));
+      return null;
+    }
+  })().finally(() => {
+    agentsInFlight = null;
+  });
+  return agentsInFlight;
 }
 
 /* ---------- runs ---------- */
-export async function syncRuns() {
-  const { setRuns, setRunsMsg, setRunsSyncError } = useApp.getState();
-  setRunsMsg("Syncing runs…");
-  try {
-    const data = await apiGet("/runs?limit=50");
-    const list: Run[] = Array.isArray(data) ? data : data.runs || [];
-    setRuns(list);
-    setRunsSyncError("");
-    setRunsMsg(`Synced ${list.length} run(s).`);
-  } catch (e) {
-    const failure = `Sync failed (is backend up at ${backendUrl()}?): ${errText(e, 200)}`;
-    setRunsSyncError(failure);
-    setRunsMsg(failure);
-    toastErr("Runs sync failed", errText(e, 200));
-  }
+let runsInFlight: Promise<void> | null = null;
+
+export function syncRuns(): Promise<void> {
+  if (runsInFlight) return runsInFlight;
+  runsInFlight = (async () => {
+    const { setRuns, setRunsMsg, setRunsSyncError } = useApp.getState();
+    setRunsMsg("Syncing runs…");
+    try {
+      const data = await apiGet("/runs?limit=50");
+      const list: Run[] = Array.isArray(data) ? data : data.runs || [];
+      setRuns(list);
+      setRunsSyncError("");
+      setRunsMsg(`Synced ${list.length} run(s).`);
+    } catch (e) {
+      const failure = `Sync failed (is backend up at ${backendUrl()}?): ${errText(e, 200)}`;
+      setRunsSyncError(failure);
+      setRunsMsg(failure);
+      toastErr("Runs sync failed", errText(e, 200));
+    }
+  })().finally(() => {
+    runsInFlight = null;
+  });
+  return runsInFlight;
 }
 
 /* ---------- quota ---------- */
-export async function fetchQuota() {
-  const { setQuota, setRunsMsg } = useApp.getState();
-  try {
-    const data = await apiGet("/quota");
-    const box = (data && (data.upstash_box || data.box)) || {};
-    const ver = (data && (data.vercel_sandbox || data.vercel)) || {};
-    const slot = (s: any) => {
-      const used = Number(s.used || 0);
-      const limit = Number(s.limit || 18000);
-      return { used, limit, remaining: s.remaining != null ? Number(s.remaining) : Math.max(0, limit - used) };
-    };
-    setQuota({ box: slot(box), vercel: slot(ver), updatedAt: Date.now() });
-    setRunsMsg("Quota updated.");
-  } catch (e) {
-    setRunsMsg("Quota failed: " + errText(e, 200));
-    toastErr("Quota failed", errText(e, 200));
-  }
+let quotaInFlight: Promise<void> | null = null;
+
+export function fetchQuota(): Promise<void> {
+  if (quotaInFlight) return quotaInFlight;
+  quotaInFlight = (async () => {
+    const { setQuota, setRunsMsg } = useApp.getState();
+    try {
+      const data = await apiGet("/quota");
+      const box = (data && (data.upstash_box || data.box)) || {};
+      const ver = (data && (data.vercel_sandbox || data.vercel)) || {};
+      const slot = (s: any) => {
+        const used = Number(s.used || 0);
+        const limit = Number(s.limit || 18000);
+        return { used, limit, remaining: s.remaining != null ? Number(s.remaining) : Math.max(0, limit - used) };
+      };
+      setQuota({ box: slot(box), vercel: slot(ver), updatedAt: Date.now() });
+      setRunsMsg("Quota updated.");
+    } catch (e) {
+      setRunsMsg("Quota failed: " + errText(e, 200));
+      toastErr("Quota failed", errText(e, 200));
+    }
+  })().finally(() => {
+    quotaInFlight = null;
+  });
+  return quotaInFlight;
 }
 
 /* ---------- live event stream (SSE) ---------- */

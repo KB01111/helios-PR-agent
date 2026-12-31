@@ -626,8 +626,7 @@ class SandboxRouter:
 
             _add_to_chain(preference)
             _add_to_chain("upstash_box" if preference == "vercel_sandbox" else "vercel_sandbox")
-            if preference == "codesandbox":
-                _add_to_chain("codesandbox")
+            _add_to_chain("codesandbox")
             provider = "review_only"
             for candidate in chain:
                 usage = usage_by_provider.get(candidate, 0.0)

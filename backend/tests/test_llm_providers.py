@@ -511,6 +511,26 @@ def test_review_legacy_single_pass_compatibility(monkeypatch):
     assert "\n## 🤖 Agent A (review_only, 0 CPU-sec)\n" in comment_post["json"]["body"]  # nosec B101
 
 
+def test_review_legacy_redacts_credentials_before_llm(monkeypatch):
+    import json
+    import sys
+
+    calls = []
+    secret = "ghp_" + "A" * 36
+    monkeypatch.setattr(sys.modules[__name__], "DIFF", DIFF + f"+token = '{secret}'\n")
+    _install_fake_httpx(monkeypatch, calls)
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "openrouter/thinkingmachines/inkling-2-small:free")
+    agent = {"id": "agent-a", "name": "Agent A", "system_prompt": "", "legacy_single_pass": True}
+    ctx = {"repo": "owner/repo", "pr_number": 7, "sha": "abc", "action": "opened", "title": "T"}
+    result = asyncio.run(pr.ReviewOnlyProvider().run(agent, ctx))
+    assert result["status"] == "completed"  # nosec B101
+    post = _llm_post(calls)
+    sent = json.dumps(post["json"])
+    assert secret not in sent  # nosec B101
+    assert "[REDACTED]" in sent  # nosec B101
+
+
 def test_review_openrouter_retries_with_free_router_on_429(monkeypatch):
     calls = []
     structured_reply = '{"summary":"Looks good","effort":1,"file_table":[],"sequence_diagram":null,"findings":[]}'

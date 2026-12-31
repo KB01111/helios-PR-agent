@@ -338,7 +338,11 @@ export const useApp = create<AppState>((set, get) => ({
     set({ backendUrl: clean || "http://localhost:8000" });
   },
   backend: { ok: null, label: "checking…" },
-  setBackend: (backend) => set({ backend }),
+  setBackend: (backend) => {
+    const cur = get().backend;
+    if (cur.ok === backend.ok && cur.label === backend.label) return;
+    set({ backend });
+  },
 
   secrets: loadSecrets(),
   setSecret: (name, value) => {
