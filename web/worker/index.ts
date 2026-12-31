@@ -31,6 +31,31 @@ export interface Env extends AuthEnv, BackendEnv {
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_WEBHOOK_BYTES = 5 * MAX_BODY_BYTES;
 
+/** Read at most `max` bytes, cancelling the stream as soon as the limit is exceeded. */
+async function readBounded(request: Request, max: number): Promise<Uint8Array | null> {
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
 const SECURITY_HEADERS: Record<string, string> = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -143,9 +168,10 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     const declared = request.headers.get("Content-Length");
     if (declared && Number(declared) > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
     // Content-Length can be absent or inaccurate; enforce the limit on the bytes
-    // actually received and forward those exact bytes for HMAC verification.
-    const body = await request.arrayBuffer();
-    if (body.byteLength > MAX_WEBHOOK_BYTES) return json({ detail: "payload too large" }, 413);
+    // actually received (streamed, so an oversized body is never buffered) and
+    // forward those exact bytes for HMAC verification.
+    const body = await readBounded(request, MAX_WEBHOOK_BYTES);
+    if (body === null) return json({ detail: "payload too large" }, 413);
     const headers = new Headers(accessHeaders(backend));
     for (const name of ["Content-Type", "X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"]) {
       const value = request.headers.get(name);

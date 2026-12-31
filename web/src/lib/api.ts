@@ -1,6 +1,7 @@
 // Typed client for the dashboard Worker's /api proxy (which forwards to the FastAPI backend).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@clerk/react";
+import { DATA_CHANGED_EVENT } from "./events";
 
 export class ApiError extends Error {
   constructor(
@@ -15,6 +16,11 @@ type TokenGetter = () => Promise<string | null>;
 
 export type BackendId = "primary" | "backup";
 const BACKEND_KEY = "pr-agent.backend";
+
+// Concurrent identical GETs (shell summary + the page that just mounted) share
+// one request; the entry is dropped as soon as it settles so the next call
+// always reads fresh data.
+const inflightGets = new Map<string, Promise<unknown>>();
 
 /** Backend the user picked in the sidebar (per browser). null = the Worker's default. */
 export function getSelectedBackend(): BackendId | null {
@@ -71,6 +77,11 @@ async function request<T>(
           : `HTTP ${res.status}`;
     throw new ApiError(msg, res.status);
   }
+  if (method !== "GET") {
+    // Never let a GET that started before this mutation satisfy a later read.
+    inflightGets.clear();
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  }
   return data as T;
 }
 
@@ -87,7 +98,19 @@ export function isValidRepo(repo: string): boolean {
 }
 
 function makeApi(getToken: TokenGetter) {
-  const get = <T>(p: string, signal?: AbortSignal) => request<T>(getToken, "GET", p, undefined, signal);
+  const get = <T>(p: string, signal?: AbortSignal): Promise<T> => {
+    if (signal) return request<T>(getToken, "GET", p, undefined, signal);
+    const key = `${getSelectedBackend() ?? ""}:${p}`;
+    const pending = inflightGets.get(key);
+    if (pending) return pending as Promise<T>;
+    const req = request<T>(getToken, "GET", p, undefined, undefined);
+    inflightGets.set(key, req);
+    const done = () => {
+      if (inflightGets.get(key) === req) inflightGets.delete(key);
+    };
+    req.then(done, done);
+    return req;
+  };
   const send = <T>(m: string, p: string, b?: unknown, signal?: AbortSignal) => request<T>(getToken, m, p, b ?? {}, signal);
   const del = <T>(p: string) => request<T>(getToken, "DELETE", p);
   return {

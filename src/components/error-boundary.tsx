@@ -32,6 +32,13 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   private reset = () => {
+    // React.lazy caches a rejected chunk import, so clearing state alone can
+    // never recover it; a reload fetches the chunk again.
+    const msg = this.state.error?.message ?? "";
+    if (/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk/i.test(msg)) {
+      window.location.reload();
+      return;
+    }
     this.setState({ error: null });
     this.props.onReset?.();
   };

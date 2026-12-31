@@ -439,6 +439,36 @@ describe("webhook ingress", () => {
     }
   });
 
+  it("cancels an oversized chunked body before buffering the whole stream", async () => {
+    const forwarded = vi.fn();
+    vi.stubGlobal("fetch", forwarded);
+    try {
+      let cancelled = false;
+      let sent = 0;
+      const chunk = new Uint8Array(1024 * 1024);
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= 8) {
+            controller.close();
+            return;
+          }
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const res = await handleApi(requestWith(stream), webhookEnv);
+      expect(res.status).toBe(413);
+      expect(forwarded).not.toHaveBeenCalled();
+      expect(cancelled).toBe(true);
+      expect(sent).toBeLessThan(8);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("forwards the exact accepted bytes and derives Content-Length", async () => {
     const bytes = new TextEncoder().encode('{"zen":"hello"}');
     const forwarded = vi.fn(async () => new Response("ok", { status: 200 }));

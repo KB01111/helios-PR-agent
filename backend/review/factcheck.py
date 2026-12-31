@@ -258,9 +258,10 @@ async def fact_check_findings(
     if not to_check:
         return list(findings)
 
-    drop: set[int] = set()
-    for b in range(0, len(to_check), _BATCH):
-        batch = to_check[b : b + _BATCH]
+    batches = [to_check[b : b + _BATCH] for b in range(0, len(to_check), _BATCH)]
+    sem = asyncio.Semaphore(4)
+
+    async def _check_batch(batch: list[int]) -> tuple[dict[int, tuple[str, str]] | None, Exception | None]:
         blocks = []
         for local, idx in enumerate(batch):
             f = findings[idx]
@@ -274,9 +275,16 @@ async def fact_check_findings(
                 "content": llm_router.untrusted_block("findings-and-code", "\n".join(blocks)),
             },
         ]
-        try:
-            verdicts = _parse_verdicts(await llm(messages), extract_json)
-        except Exception as exc:
+        async with sem:
+            try:
+                return _parse_verdicts(await llm(messages), extract_json), None
+            except Exception as exc:
+                return None, exc
+
+    results = await asyncio.gather(*(_check_batch(batch) for batch in batches))
+    drop: set[int] = set()
+    for batch, (verdicts, exc) in zip(batches, results):
+        if exc is not None:
             counters["fact_check_errors"] += 1
             if logs is not None:
                 logs.append(f"review: fact-check call failed ({type(exc).__name__}); keeping batch unverified.")

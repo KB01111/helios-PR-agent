@@ -7,6 +7,20 @@ import { parseJsonLoose, tauriInvoke, tauriUnavailable } from "./tauri";
 export const backendUrl = () => useApp.getState().backendUrl;
 const apiToken = () => useApp.getState().secrets.api;
 
+// Concurrent identical GETs (boot + the page that just mounted, reload + poll)
+// share one request; the entry is dropped as soon as it settles so the next
+// call always reads fresh data.
+const inflightGets = new Map<string, Promise<unknown>>();
+
+// Bumped after a successful mutation so callers never join a GET that started
+// before the mutation landed.
+let dataEpoch = 0;
+export const dataEpochNow = () => dataEpoch;
+function markDataChanged() {
+  dataEpoch += 1;
+  inflightGets.clear();
+}
+
 function fetchOptions(extra?: RequestInit, timeoutMs = 15000): RequestInit {
   const opts: RequestInit = { ...(extra || {}) };
   if (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
@@ -15,8 +29,7 @@ function fetchOptions(extra?: RequestInit, timeoutMs = 15000): RequestInit {
   return opts;
 }
 
-export async function apiGet<T = any>(path: string, baseOverride?: string, timeoutMs = 15000): Promise<T> {
-  const base = (baseOverride || backendUrl()).replace(/\/+$/, "");
+async function apiGetUncached<T>(path: string, base: string, timeoutMs: number): Promise<T> {
   const token = apiToken();
   let raw: unknown;
   try {
@@ -39,6 +52,20 @@ export async function apiGet<T = any>(path: string, baseOverride?: string, timeo
   const r = await fetch(base + path, fetchOptions({ headers }, timeoutMs));
   if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
   return r.json() as Promise<T>;
+}
+
+export function apiGet<T = any>(path: string, baseOverride?: string, timeoutMs = 15000): Promise<T> {
+  const base = (baseOverride || backendUrl()).replace(/\/+$/, "");
+  const key = `${base}|${apiToken()}|${path}|${timeoutMs}`;
+  const pending = inflightGets.get(key);
+  if (pending) return pending as Promise<T>;
+  const req = apiGetUncached<T>(path, base, timeoutMs);
+  inflightGets.set(key, req);
+  const done = () => {
+    if (inflightGets.get(key) === req) inflightGets.delete(key);
+  };
+  req.then(done, done);
+  return req;
 }
 
 export async function apiMut<T = any>(
@@ -65,6 +92,7 @@ export async function apiMut<T = any>(
   }
   if (raw !== undefined) {
     const d = parseJsonLoose(raw);
+    markDataChanged();
     return (d !== null ? d : raw) as T;
   }
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -82,6 +110,7 @@ export async function apiMut<T = any>(
   );
   if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
   const t = await r.text();
+  markDataChanged();
   return (t ? parseJsonLoose(t) : {}) as T;
 }
 

@@ -125,6 +125,11 @@ def test_member_denied_admin_only():
         ("POST", "/repos/o/r/memory/decay"),
         ("DELETE", "/repos/o/r/wiki/index"),
         ("POST", "/runs/run1/approve"),
+        ("POST", "/sandboxes/smoke-test"),
+        ("POST", "/workflow/learning/p1/approve"),
+        ("POST", "/workflow/learning/p1/rollback"),
+        ("POST", "/tenancy/installations/bind"),
+        ("POST", "/tenancy/migrate-legacy"),
     ]
     for method, path in denied:
         assert tenancy.can_access("member", method, path) is False, (method, path)

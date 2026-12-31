@@ -79,6 +79,12 @@ export function useLiveRun(api: Api, runId: string | null | undefined, initial: 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
+      // A hidden tab doesn't need live stage updates; resume on the next tick
+      // once the user comes back.
+      if (typeof document !== "undefined" && document.hidden) {
+        if (!cancelled) timer = setTimeout(tick, LIVE_RUN_POLL_MS);
+        return;
+      }
       const beforeRequest = latest.current;
       let next: Run | undefined;
       try {
@@ -134,11 +140,13 @@ export function useActiveReviews(): string[] {
 export const REVIEW_SETTLED_EVENT = "review:settled";
 
 export function useReviewSettled(reload: () => void) {
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
   useEffect(() => {
-    const onSettled = () => reload();
+    const onSettled = () => reloadRef.current();
     window.addEventListener(REVIEW_SETTLED_EVENT, onSettled);
     return () => window.removeEventListener(REVIEW_SETTLED_EVENT, onSettled);
-  }, [reload]);
+  }, []);
 }
 
 /** One line the user can act on, from a finished run record. */

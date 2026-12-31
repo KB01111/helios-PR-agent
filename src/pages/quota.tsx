@@ -6,7 +6,15 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { fetchQuota } from "@/lib/actions";
 import { cloudModelId } from "@/lib/cloud";
-import { DEFAULT_MODEL, selectedModel, selectedProvider, useApp, type QuotaSlot } from "@/lib/store";
+import {
+  DEFAULT_MODEL,
+  defaultModelFor,
+  selectedModel,
+  selectedProvider,
+  toProviderId,
+  useApp,
+  type QuotaSlot,
+} from "@/lib/store";
 import { errText, tauriInvoke } from "@/lib/tauri";
 import { toastErr, toastOk } from "@/lib/toast";
 
@@ -29,10 +37,16 @@ function QuotaCard({ title, slot }: { title: string; slot?: QuotaSlot }) {
 
 export function QuotaPage({ active }: { active: boolean }) {
   const quota = useApp((s) => s.quota);
-  const secrets = useApp((s) => s.secrets);
+  const boxKey = useApp((s) => s.secrets.box);
+  const githubKey = useApp((s) => s.secrets.github);
+  const openrouterKey = useApp((s) => s.secrets.openrouter);
   const setSecret = useApp((s) => s.setSecret);
   const picked = useApp((s) => s.pickedRepos);
-  useApp((s) => s.review); // re-render when the model selection changes
+  const modelLabel = useApp((s) => {
+    const r = s.review;
+    if (r.modelChoice === "custom") return r.customModel.trim() || defaultModelFor(toProviderId(r.llmProvider));
+    return r.modelChoice;
+  });
 
   const [boxName, setBoxName] = React.useState("pr-agent-runner");
   const [cron, setCron] = React.useState("*/15 * * * *");
@@ -50,7 +64,7 @@ export function QuotaPage({ active }: { active: boolean }) {
       toastErr("Box", t);
       return null;
     };
-    if (!secrets.box) return fail("Enter UPSTASH_BOX_API_KEY first.");
+    if (!boxKey) return fail("Enter UPSTASH_BOX_API_KEY first.");
     const repoList = repos.trim() || picked.join(", ");
     if (!statusOnly) {
       if (selectedProvider() !== "openrouter") {
@@ -59,8 +73,8 @@ export function QuotaPage({ active }: { active: boolean }) {
           "Switch the Review provider to OpenRouter.",
         );
       }
-      if (!secrets.github) return fail("Enter GITHUB_TOKEN first (Settings → Connect).", "Connect GitHub first.");
-      if (!secrets.openrouter) return fail("Enter OPENROUTER_API_KEY first.");
+      if (!githubKey) return fail("Enter GITHUB_TOKEN first (Settings → Connect).", "Connect GitHub first.");
+      if (!openrouterKey) return fail("Enter OPENROUTER_API_KEY first.");
       if (!repoList) return fail("Enter at least one repo.");
     }
     let model = cloudModelId("openrouter", DEFAULT_MODEL);
@@ -70,9 +84,9 @@ export function QuotaPage({ active }: { active: boolean }) {
       /* keep default */
     }
     return {
-      boxKey: secrets.box,
-      githubToken: secrets.github,
-      openrouterKey: secrets.openrouter,
+      boxKey,
+      githubToken: githubKey,
+      openrouterKey,
       repos: repoList,
       boxName: boxName.trim() || "pr-agent-runner",
       cron: cron.trim() || "*/15 * * * *",
@@ -150,7 +164,7 @@ export function QuotaPage({ active }: { active: boolean }) {
           <Field label="UPSTASH_BOX_API_KEY" htmlFor="box-key" hint="box_… — session only">
             <SecretInput
               id="box-key"
-              value={secrets.box}
+              value={boxKey}
               placeholder="box_…"
               onChange={(e) => setSecret("box", e.target.value)}
             />
@@ -158,7 +172,7 @@ export function QuotaPage({ active }: { active: boolean }) {
           <Field label="GITHUB_TOKEN" htmlFor="gh-key" hint="Mirrored from Settings → GitHub.">
             <SecretInput
               id="gh-key"
-              value={secrets.github}
+              value={githubKey}
               placeholder="ghp_… — connect in Settings"
               onChange={(e) => setSecret("github", e.target.value)}
             />
@@ -168,7 +182,7 @@ export function QuotaPage({ active }: { active: boolean }) {
           <Field label="OPENROUTER_API_KEY" htmlFor="box-or-key" hint="Shared with the Review tab — session only.">
             <SecretInput
               id="box-or-key"
-              value={secrets.openrouter}
+              value={openrouterKey}
               placeholder="sk-or-…"
               onChange={(e) => setSecret("openrouter", e.target.value)}
             />
@@ -198,7 +212,7 @@ export function QuotaPage({ active }: { active: boolean }) {
           </Field>
         </FieldGrid>
         <Console tall>{out}</Console>
-        <Hint>Model used: <code>{selectedModel()}</code></Hint>
+        <Hint>Model used: <code>{modelLabel}</code></Hint>
       </Section>
     </Page>
   );

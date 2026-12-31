@@ -21,9 +21,7 @@ import {
   Users,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { CommandPalette } from "./components/command-palette";
-import { ReviewPrDialog } from "./components/review-pr-dialog";
+import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -31,25 +29,36 @@ import {
   CopyButton,
   ErrorBox,
   FeaturePreviewBadge,
+  PageSkeleton,
   Select,
   Spinner,
   cn,
 } from "./components/ui";
 import { getSelectedBackend, selectBackend, useApi, useQuery, type BackendId, type Me } from "./lib/api";
+import { DATA_CHANGED_EVENT } from "./lib/events";
 import { navigate, useLocation } from "./lib/router";
-import { useActiveReviews } from "./lib/review-tracker";
+import { REVIEW_SETTLED_EVENT, useActiveReviews } from "./lib/review-tracker";
 import { useTheme, type ThemeMode } from "./lib/theme";
-import AgentsPage from "./pages/agents";
-import GithubAppCallback from "./pages/github-app";
-import InboxPage from "./pages/inbox";
-import MemoryPage from "./pages/memory";
-import OverviewPage from "./pages/overview";
-import ReposPage from "./pages/repos";
-import RunsPage from "./pages/runs";
-import PrDetailPage from "./pages/pr-detail";
-import SettingsPage from "./pages/settings";
-import TeamPage from "./pages/team";
-import WikiPage from "./pages/wiki";
+
+// Route-level code splitting: the shell loads first and each page (plus the
+// command palette / review dialog) is fetched the first time it is opened.
+const CommandPalette = lazy(() =>
+  import("./components/command-palette").then((m) => ({ default: m.CommandPalette })),
+);
+const ReviewPrDialog = lazy(() =>
+  import("./components/review-pr-dialog").then((m) => ({ default: m.ReviewPrDialog })),
+);
+const AgentsPage = lazy(() => import("./pages/agents"));
+const GithubAppCallback = lazy(() => import("./pages/github-app"));
+const InboxPage = lazy(() => import("./pages/inbox"));
+const MemoryPage = lazy(() => import("./pages/memory"));
+const OverviewPage = lazy(() => import("./pages/overview"));
+const ReposPage = lazy(() => import("./pages/repos"));
+const RunsPage = lazy(() => import("./pages/runs"));
+const PrDetailPage = lazy(() => import("./pages/pr-detail"));
+const SettingsPage = lazy(() => import("./pages/settings"));
+const TeamPage = lazy(() => import("./pages/team"));
+const WikiPage = lazy(() => import("./pages/wiki"));
 
 type NavKey = "overview" | "inbox" | "runs" | "wiki" | "memory" | "repos" | "agents" | "team" | "settings";
 
@@ -76,6 +85,33 @@ const NAV: NavItem[] = [
 ];
 
 const NAV_SECTIONS: ("Review" | "Intelligence" | "Platform")[] = ["Review", "Intelligence", "Platform"];
+
+/** Keeps a failed lazy chunk (e.g. after a deploy) from blanking the whole shell. */
+class RouteErrorBoundary extends Component<
+  { resetKey: string; fallback?: ReactNode; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prev: { resetKey: string }) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: null });
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    if (this.props.fallback !== undefined) return this.props.fallback;
+    return (
+      <ErrorBox
+        error={`This page failed to load: ${this.state.error.message || "unknown error"}`}
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+}
 
 export default function App() {
   return (
@@ -356,12 +392,39 @@ function Shell({ me }: { me: Me }) {
   const inboxItem = NAV.find((n) => n.key === "inbox")!;
   const active = isPrDetail ? inboxItem : (NAV.find((n) => n.path === path) ?? NAV[0]);
 
-  // Lightweight background telemetry for sidebar badges + command palette repos
+  // Lightweight background telemetry for sidebar badges + command palette repos.
+  // Loaded once instead of on every navigation, then refreshed when a mutation
+  // lands, when a review settles, or when navigation finds the snapshot stale.
   const summary = useQuery(async () => {
     const [health, analytics, agents] = await Promise.allSettled([api.health(), api.analytics(), api.agents()]);
     const v = <T,>(r: PromiseSettledResult<T>) => (r.status === "fulfilled" ? r.value : null);
     return { health: v(health), analytics: v(analytics), agents: v(agents) };
-  }, [path]);
+  }, []);
+  const summaryLoadedAt = useRef(Date.now());
+  useEffect(() => {
+    // Only a load that returned at least one value counts as fresh; an
+    // all-failed summary must retry on the next navigation.
+    if (summary.data && (summary.data.health || summary.data.analytics || summary.data.agents)) {
+      summaryLoadedAt.current = Date.now();
+    }
+  }, [summary.data]);
+  useEffect(() => {
+    if (Date.now() - summaryLoadedAt.current >= 30_000) void summary.reload();
+  }, [path, summary.reload]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => void summary.reload(), 250);
+    };
+    window.addEventListener(DATA_CHANGED_EVENT, refresh);
+    window.addEventListener(REVIEW_SETTLED_EVENT, refresh);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener(DATA_CHANGED_EVENT, refresh);
+      window.removeEventListener(REVIEW_SETTLED_EVENT, refresh);
+    };
+  }, [summary.reload]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -443,7 +506,10 @@ function Shell({ me }: { me: Me }) {
     };
   }, [open]);
 
-  const repos = Array.from(new Set((summary.data?.agents ?? []).flatMap((a) => a.target_repos))).sort();
+  const repos = useMemo(
+    () => Array.from(new Set((summary.data?.agents ?? []).flatMap((a) => a.target_repos))).sort(),
+    [summary.data?.agents],
+  );
   const blockedPrs = summary.data?.analytics?.prs.bands.blocked ?? 0;
   const queuedRuns = summary.data?.analytics?.runs.queued ?? 0;
   const pendingMem = summary.data?.analytics?.memory.by_status.pending ?? 0;
@@ -665,26 +731,44 @@ function Shell({ me }: { me: Me }) {
         </header>
 
         <main className="min-w-0 flex-1">
-          <div key={path} className="animate-page-in mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">{isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}</div>
+          <div key={path} className="animate-page-in mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">
+            <RouteErrorBoundary resetKey={path}>
+              <Suspense fallback={<PageSkeleton />}>
+                {isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}
+              </Suspense>
+            </RouteErrorBoundary>
+          </div>
         </main>
       </div>
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        repos={repos}
-        onOpenReviewPr={() => setReviewOpen(true)}
-        theme={theme}
-        setTheme={setTheme}
-      />
+      {paletteOpen && (
+        <RouteErrorBoundary resetKey="palette" fallback={null}>
+          <Suspense fallback={null}>
+            <CommandPalette
+              open
+              onClose={() => setPaletteOpen(false)}
+              repos={repos}
+              onOpenReviewPr={() => setReviewOpen(true)}
+              theme={theme}
+              setTheme={setTheme}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
 
-      <ReviewPrDialog
-        open={reviewOpen}
-        onClose={() => setReviewOpen(false)}
-        repos={repos}
-        onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
-        onSettled={() => void summary.reload()}
-      />
+      {reviewOpen && (
+        <RouteErrorBoundary resetKey="review-dialog" fallback={null}>
+          <Suspense fallback={null}>
+            <ReviewPrDialog
+              open
+              onClose={() => setReviewOpen(false)}
+              repos={repos}
+              onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
+              onSettled={() => void summary.reload()}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
     </div>
   );
 }

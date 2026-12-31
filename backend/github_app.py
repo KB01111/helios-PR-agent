@@ -31,7 +31,6 @@ hosted mode; without them behaviour is exactly the historical BYO mode.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import threading
@@ -225,7 +224,7 @@ def cached_installation(repo: str) -> int | None:
 
 async def installation_id_for(repo: str, client: httpx.AsyncClient | None = None) -> int | None:
     """Installation id for ``owner/name``: cache first, then ``GET /repos/{repo}/installation``."""
-    cached = await asyncio.to_thread(cached_installation, repo)
+    cached = await store.to_thread(cached_installation, repo)
     if cached:
         return cached
     own = client is None
@@ -237,7 +236,7 @@ async def installation_id_for(repo: str, client: httpx.AsyncClient | None = None
         if resp.status_code != 200:
             raise GitHubAppError(f"installation lookup HTTP {resp.status_code}")
         inst = resp.json().get("id")
-        await asyncio.to_thread(remember_installation, repo, inst)
+        await store.to_thread(remember_installation, repo, inst)
         return int(inst) if inst else None
     finally:
         if own and hasattr(client, "aclose"):
@@ -335,9 +334,9 @@ def _check_repo_mapping_access(repo: str, tenant_id: str | None = None) -> None:
 
 async def installation_token(installation_id: int, client: httpx.AsyncClient | None = None) -> str:
     try:
-        rec = await asyncio.to_thread(tenancy.get_installation, installation_id)
+        rec = await store.to_thread(tenancy.get_installation, installation_id)
         if rec is not None and (
-            rec.status != "active" or await asyncio.to_thread(tenancy.is_tenant_revoked, rec.tenant_id)
+            rec.status != "active" or await store.to_thread(tenancy.is_tenant_revoked, rec.tenant_id)
         ):
             evict_installation_token(installation_id)
             raise _TokenDeniedError(f"installation {installation_id} is not active or tenant is revoked")
@@ -387,7 +386,7 @@ async def token_for_repo(repo: str, *, tenant_id: str | None = None) -> tuple[st
     )
     if tenant_id is not None:
         try:
-            if await asyncio.to_thread(tenancy.is_tenant_revoked, tenant_id):
+            if await store.to_thread(tenancy.is_tenant_revoked, tenant_id):
                 log.warning("github_app: tenant %s is revoked; failing closed for %s", tenant_id, repo)
                 return "", "none"
         except Exception as exc:
@@ -397,10 +396,10 @@ async def token_for_repo(repo: str, *, tenant_id: str | None = None) -> tuple[st
 
     if app_configured() and repo:
         try:
-            await asyncio.to_thread(_check_repo_mapping_access, repo, tenant_id)
+            await store.to_thread(_check_repo_mapping_access, repo, tenant_id)
             inst = await installation_id_for(repo)
             if inst:
-                await asyncio.to_thread(_check_installation_access, inst, tenant_id)
+                await store.to_thread(_check_installation_access, inst, tenant_id)
                 return await installation_token(inst), "app"
             if strict_tenant:
                 log.warning("github_app: no active installation for %s (tenant=%s); failing closed", repo, tenant_id)
@@ -421,7 +420,7 @@ async def token_for_repo(repo: str, *, tenant_id: str | None = None) -> tuple[st
             log.warning("github_app: %s for %s; using PAT fallback", type(exc).__name__, repo)
     elif repo:
         try:
-            await asyncio.to_thread(_check_repo_mapping_access, repo, tenant_id)
+            await store.to_thread(_check_repo_mapping_access, repo, tenant_id)
         except _TokenDeniedError as exc:
             log.warning("github_app: access denied for %s (%s); failing closed", repo, exc)
             return "", "none"
@@ -758,7 +757,7 @@ async def list_repositories(
                     summary = _repo_summary(repo, inst)
                     if summary["full_name"]:
                         repos.append(summary)
-                        await asyncio.to_thread(remember_installation, str(summary["full_name"]), inst.get("id"))
+                        await store.to_thread(remember_installation, str(summary["full_name"]), inst.get("id"))
                 if len(batch) < 100:
                     break
     except GitHubAppError as exc:

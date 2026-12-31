@@ -16,7 +16,6 @@ redeliveries by ``X-GitHub-Delivery``.
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -322,7 +321,7 @@ async def route(
     )
     base = {"event": event, "action": action}
     if ctx.repo and auth_source in ("app", "unsigned") and event != "repository":
-        await asyncio.to_thread(note_installation, payload, ctx.repo)
+        await store.to_thread(note_installation, payload, ctx.repo)
     handlers = _HANDLERS.get(event)
     if not handlers:
         return {**base, "skipped": "unhandled-event"}
@@ -335,7 +334,7 @@ async def route(
         # test_events.py), ``mentions_agent`` is stripped so main.py never
         # routes a bot mention to chat, and _comment_trigger_target /
         # _handle_chat_mention additionally reject skipped=="bot".
-        if not await asyncio.to_thread(_claim_delivery, delivery):
+        if not await store.to_thread(_claim_delivery, delivery):
             return {**base, "duplicate": True}
         bot_out: dict[str, Any] = dict(base)
         for handler in handlers:
@@ -349,7 +348,7 @@ async def route(
         if "mentions_agent" in bot_out:
             bot_out["mentions_agent"] = False
         return bot_out
-    if not await asyncio.to_thread(_claim_delivery, delivery):
+    if not await store.to_thread(_claim_delivery, delivery):
         return {**base, "duplicate": True}
     out: dict[str, Any] = dict(base)
     for handler in handlers:
@@ -543,7 +542,7 @@ async def _installation(ctx: EventContext) -> dict[str, Any]:
     permissions = inst_obj.get("permissions") if isinstance(inst_obj.get("permissions"), dict) else None
 
     names, repo_ids = _extract_repo_items(ctx.payload.get("repositories"))
-    existing = await asyncio.to_thread(tenancy.get_installation, inst) if inst > 0 else None
+    existing = await store.to_thread(tenancy.get_installation, inst) if inst > 0 else None
     to_remove: list[str] = []
     evicted = 0
 
@@ -559,9 +558,9 @@ async def _installation(ctx: EventContext) -> dict[str, Any]:
                     seen_low.add(stored_repo.lower())
         if inst > 0 and existing is not None:
             target_status = "deleted" if ctx.action == "deleted" else "suspended"
-            await asyncio.to_thread(tenancy.set_installation_status, inst, target_status)
+            await store.to_thread(tenancy.set_installation_status, inst, target_status)
         for name in all_names:
-            await asyncio.to_thread(github_app.forget_installation, name)
+            await store.to_thread(github_app.forget_installation, name)
             if ctx.action == "deleted":
                 to_remove.append(name)
     elif ctx.action == "created":
@@ -569,10 +568,10 @@ async def _installation(ctx: EventContext) -> dict[str, Any]:
         # an already-bound installation record under its authoritative tenant_id.
         active_ok = True
         if inst > 0 and existing is not None:
-            if await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id):
+            if await store.to_thread(tenancy.is_tenant_revoked, existing.tenant_id):
                 active_ok = False
             else:
-                await asyncio.to_thread(
+                await store.to_thread(
                     tenancy.bind_installation,
                     inst,
                     existing.tenant_id,
@@ -584,36 +583,36 @@ async def _installation(ctx: EventContext) -> dict[str, Any]:
                 )
         if active_ok:
             for name in names:
-                await asyncio.to_thread(github_app.remember_installation, name, inst)
+                await store.to_thread(github_app.remember_installation, name, inst)
     elif ctx.action == "unsuspend":
-        updated = await asyncio.to_thread(tenancy.set_installation_status, inst, "active") if inst > 0 else None
+        updated = await store.to_thread(tenancy.set_installation_status, inst, "active") if inst > 0 else None
         if updated is None:
             for name in names:
-                await asyncio.to_thread(github_app.remember_installation, name, inst)
+                await store.to_thread(github_app.remember_installation, name, inst)
         elif updated.status == "active":
             if names or repo_ids:
-                updated = await asyncio.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None) or updated
+                updated = await store.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None) or updated
             remember_set = list(dict.fromkeys([*names, *updated.repositories]))
             for name in remember_set:
                 if dm.valid_repo(name):
-                    await asyncio.to_thread(github_app.remember_installation, name, inst)
+                    await store.to_thread(github_app.remember_installation, name, inst)
     elif ctx.action == "new_permissions_accepted":
         active_ok = True
         if inst > 0 and existing is not None:
             if permissions is not None:
-                await asyncio.to_thread(tenancy.update_installation_permissions, inst, permissions)
+                await store.to_thread(tenancy.update_installation_permissions, inst, permissions)
             if names or repo_ids:
-                await asyncio.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None)
+                await store.to_thread(tenancy.add_installation_repos, inst, names, repo_ids or None)
             active_ok = (
                 existing.status == "active"
-                and not await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
+                and not await store.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
             )
         if active_ok:
             for name in names:
-                await asyncio.to_thread(github_app.remember_installation, name, inst)
+                await store.to_thread(github_app.remember_installation, name, inst)
 
     sync_out = (
-        await asyncio.to_thread(sync_installed_repos_to_agents, [], to_remove)
+        await store.to_thread(sync_installed_repos_to_agents, [], to_remove)
         if to_remove
         else {}
     )
@@ -630,25 +629,25 @@ async def _installation_repositories(ctx: EventContext) -> dict[str, Any]:
     inst = _int(ctx.payload, "installation", "id")
     added, added_ids = _extract_repo_items(ctx.payload.get("repositories_added"))
     removed, removed_ids = _extract_repo_items(ctx.payload.get("repositories_removed"))
-    existing = await asyncio.to_thread(tenancy.get_installation, inst) if inst > 0 else None
+    existing = await store.to_thread(tenancy.get_installation, inst) if inst > 0 else None
 
     if added:
         if inst > 0 and existing is not None:
-            await asyncio.to_thread(tenancy.add_installation_repos, inst, added, added_ids or None)
+            await store.to_thread(tenancy.add_installation_repos, inst, added, added_ids or None)
         active_ok = existing is None or (
             existing.status == "active"
-            and not await asyncio.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
+            and not await store.to_thread(tenancy.is_tenant_revoked, existing.tenant_id)
         )
         if active_ok:
             for name in added:
-                await asyncio.to_thread(github_app.remember_installation, name, inst)
+                await store.to_thread(github_app.remember_installation, name, inst)
     if removed:
         if inst > 0 and existing is not None:
-            await asyncio.to_thread(tenancy.remove_installation_repos, inst, removed, removed_ids or None)
+            await store.to_thread(tenancy.remove_installation_repos, inst, removed, removed_ids or None)
         for name in removed:
-            await asyncio.to_thread(github_app.forget_installation, name)
+            await store.to_thread(github_app.forget_installation, name)
     sync_out = (
-        await asyncio.to_thread(sync_installed_repos_to_agents, [], removed)
+        await store.to_thread(sync_installed_repos_to_agents, [], removed)
         if removed
         else {}
     )
@@ -753,18 +752,18 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
     inst_id = _int(ctx.payload, "installation", "id") or None
 
     if ctx.action == "renamed":
-        old_repo = await asyncio.to_thread(_old_repo_from_repository_event, ctx.payload, "renamed", repo_name, repo_id)
+        old_repo = await store.to_thread(_old_repo_from_repository_event, ctx.payload, "renamed", repo_name, repo_id)
         target_inst = inst_id
         if target_inst is None and old_repo:
-            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
+            prev_map = await store.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
             if isinstance(prev_map, dict) and prev_map.get("installation_id"):
                 target_inst = prev_map.get("installation_id")
         if target_inst is None and repo_id:
-            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            prev_id = await store.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
             if isinstance(prev_id, dict) and prev_id.get("installation_id"):
                 target_inst = prev_id.get("installation_id")
 
-        transfer = await asyncio.to_thread(
+        transfer = await store.to_thread(
             tenancy.handle_repo_transfer,
             old_repo,
             repo_name,
@@ -772,11 +771,11 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
             new_installation_id=target_inst,
         )
         if old_repo:
-            await asyncio.to_thread(github_app.forget_installation, old_repo)
+            await store.to_thread(github_app.forget_installation, old_repo)
         if transfer.get("rebound") and transfer.get("new_installation_id") and repo_name:
-            await asyncio.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
+            await store.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
         elif repo_name:
-            await asyncio.to_thread(github_app.forget_installation, repo_name)
+            await store.to_thread(github_app.forget_installation, repo_name)
         same_inst_rebind = bool(
             transfer.get("rebound")
             and repo_name
@@ -790,14 +789,14 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
         )
         if old_repo and old_repo.lower() != repo_name.lower():
             if same_inst_rebind:
-                sync_out = await asyncio.to_thread(
+                sync_out = await store.to_thread(
                     _replace_agent_repo_target,
                     old_repo,
                     repo_name,
                     owner_tenant_id=str(transfer.get("new_tenant_id") or ""),
                 )
             else:
-                sync_out = await asyncio.to_thread(sync_installed_repos_to_agents, [], [old_repo])
+                sync_out = await store.to_thread(sync_installed_repos_to_agents, [], [old_repo])
         else:
             sync_out = {}
         out: dict[str, Any] = {"old_repo": old_repo, "new_repo": repo_name, "transfer": transfer}
@@ -806,19 +805,19 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
         return out
 
     if ctx.action == "transferred":
-        old_repo = await asyncio.to_thread(
+        old_repo = await store.to_thread(
             _old_repo_from_repository_event, ctx.payload, "transferred", repo_name, repo_id
         )
         prev_inst_id: int | None = None
         if old_repo:
-            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
+            prev_map = await store.to_thread(store.rget_json, f"ghrepo-tenant:{old_repo.lower()}")
             if isinstance(prev_map, dict) and prev_map.get("installation_id"):
                 try:
                     prev_inst_id = int(prev_map["installation_id"])
                 except (TypeError, ValueError):
                     prev_inst_id = None
         if prev_inst_id is None and repo_id:
-            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            prev_id = await store.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
             if isinstance(prev_id, dict) and prev_id.get("installation_id"):
                 try:
                     prev_inst_id = int(prev_id["installation_id"])
@@ -834,11 +833,11 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
             if old_owner and new_owner and old_owner != new_owner:
                 target_inst = None
         if target_inst is not None and new_owner:
-            cand = await asyncio.to_thread(tenancy.get_installation, target_inst)
+            cand = await store.to_thread(tenancy.get_installation, target_inst)
             if cand is not None and cand.account_login and cand.account_login.lower() != new_owner:
                 target_inst = None
 
-        transfer = await asyncio.to_thread(
+        transfer = await store.to_thread(
             tenancy.handle_repo_transfer,
             old_repo,
             repo_name,
@@ -846,17 +845,17 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
             new_installation_id=target_inst,
         )
         if old_repo:
-            await asyncio.to_thread(github_app.forget_installation, old_repo)
+            await store.to_thread(github_app.forget_installation, old_repo)
         if transfer.get("rebound") and transfer.get("new_installation_id") and repo_name:
-            await asyncio.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
+            await store.to_thread(github_app.remember_installation, repo_name, transfer["new_installation_id"])
         else:
             if repo_name:
-                await asyncio.to_thread(github_app.forget_installation, repo_name)
+                await store.to_thread(github_app.forget_installation, repo_name)
             if prev_inst_id is not None:
                 github_app.evict_installation_token(prev_inst_id)
 
         detach = [r for r in (old_repo, None if transfer.get("rebound") else repo_name) if r]
-        sync_out = await asyncio.to_thread(sync_installed_repos_to_agents, [], detach) if detach else {}
+        sync_out = await store.to_thread(sync_installed_repos_to_agents, [], detach) if detach else {}
         out = {"old_repo": old_repo, "new_repo": repo_name, "transfer": transfer}
         if sync_out:
             out["auto_configured"] = sync_out
@@ -864,25 +863,25 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
 
     if ctx.action == "deleted":
         if repo_name:
-            await asyncio.to_thread(github_app.forget_installation, repo_name)
+            await store.to_thread(github_app.forget_installation, repo_name)
         owner_inst = inst_id
         if owner_inst is None and repo_name:
-            prev_map = await asyncio.to_thread(store.rget_json, f"ghrepo-tenant:{repo_name.lower()}")
+            prev_map = await store.to_thread(store.rget_json, f"ghrepo-tenant:{repo_name.lower()}")
             if isinstance(prev_map, dict) and prev_map.get("installation_id"):
                 owner_inst = prev_map.get("installation_id")
         if owner_inst is None and repo_id:
-            prev_id = await asyncio.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
+            prev_id = await store.to_thread(store.rget_json, f"ghrepo-id:{repo_id}")
             if isinstance(prev_id, dict) and prev_id.get("installation_id"):
                 owner_inst = prev_id.get("installation_id")
         if owner_inst is not None and repo_name:
-            await asyncio.to_thread(
+            await store.to_thread(
                 tenancy.remove_installation_repos,
                 owner_inst,
                 [repo_name],
                 {repo_name.lower(): repo_id} if repo_id else None,
             )
         elif repo_name:
-            await asyncio.to_thread(
+            await store.to_thread(
                 tenancy.handle_repo_transfer,
                 repo_name,
                 "",
@@ -890,7 +889,7 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
                 new_installation_id=None,
             )
         sync_out = (
-            await asyncio.to_thread(sync_installed_repos_to_agents, [], [repo_name])
+            await store.to_thread(sync_installed_repos_to_agents, [], [repo_name])
             if repo_name
             else {}
         )
@@ -901,12 +900,12 @@ async def _repository(ctx: EventContext) -> dict[str, Any]:
 
     if ctx.action == "archived":
         if repo_name:
-            await asyncio.to_thread(store.rdelete, dm.repo_config_key(repo_name))
+            await store.to_thread(store.rdelete, dm.repo_config_key(repo_name))
         return {"repo": repo_name, "archived": True}
 
     if ctx.action in ("privatized", "publicized"):
         if repo_name:
-            await asyncio.to_thread(store.rdelete, dm.repo_config_key(repo_name))
+            await store.to_thread(store.rdelete, dm.repo_config_key(repo_name))
         return {"repo": repo_name, "private": ctx.action == "privatized"}
 
     return {"repo": repo_name, "skipped": "unhandled-action"}
@@ -925,18 +924,18 @@ async def _pull_request(ctx: EventContext) -> dict[str, Any]:
         entry["merge_sha"] = _str(pr, "merge_commit_sha")
     if ctx.action in ("labeled", "unlabeled"):
         entry["label"] = _str(ctx.payload, "label", "name")
-    await asyncio.to_thread(remember_head, ctx.repo, number, sha)
+    await store.to_thread(remember_head, ctx.repo, number, sha)
     # A closed PR needs no readiness recompute; everything else may change it.
-    await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=ctx.action != "closed")
+    await store.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=ctx.action != "closed")
     if ctx.action == "closed":
-        await asyncio.to_thread(store.rdelete, dm.dirty_key(ctx.repo, number))
+        await store.to_thread(store.rdelete, dm.dirty_key(ctx.repo, number))
         sibling_prs: list[int] = []
         if sha:
             sha_low = sha.strip().lower()
-            for sib_pr in await asyncio.to_thread(prs_for_head, ctx.repo, sha):
+            for sib_pr in await store.to_thread(prs_for_head, ctx.repo, sha):
                 if sib_pr == number:
                     continue
-                sib_inbox = await asyncio.to_thread(store.rget_json, f"prinbox:{ctx.repo.lower()}:{sib_pr}")
+                sib_inbox = await store.to_thread(store.rget_json, f"prinbox:{ctx.repo.lower()}:{sib_pr}")
                 if isinstance(sib_inbox, dict):
                     sib_state = str(sib_inbox.get("state") or "open").strip().lower()
                     if sib_state in ("closed", "merged"):
@@ -944,7 +943,7 @@ async def _pull_request(ctx: EventContext) -> dict[str, Any]:
                     sib_sha = str(sib_inbox.get("head_sha") or "").strip().lower()
                     if sib_sha and sib_sha != sha_low:
                         continue
-                await asyncio.to_thread(mark_dirty, ctx.repo, sib_pr)
+                await store.to_thread(mark_dirty, ctx.repo, sib_pr)
                 sibling_prs.append(sib_pr)
         out_closed: dict[str, Any] = {"recorded": 1, "prs": [number]}
         if sibling_prs:
@@ -975,7 +974,7 @@ async def _issue_comment(ctx: EventContext) -> dict[str, Any]:
         "association": _str(comment, "author_association"),
         "mentions_agent": mentions_agent(body),
     }
-    await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
+    await store.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
     return {"recorded": 1, "prs": [number], "mentions_agent": entry["mentions_agent"]}
 
 
@@ -997,7 +996,7 @@ async def _pull_request_review(ctx: EventContext) -> dict[str, Any]:
         "association": _str(review, "author_association"),
         "commit_id": _str(review, "commit_id"),
     }
-    await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry)
+    await store.to_thread(record_pr_activity, ctx.repo, number, entry)
     return {"recorded": 1, "prs": [number]}
 
 
@@ -1021,7 +1020,7 @@ async def _pull_request_review_comment(ctx: EventContext) -> dict[str, Any]:
         "commit_id": _str(comment, "commit_id"),
         "mentions_agent": mentions_agent(_str(comment, "body")),
     }
-    await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
+    await store.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
     return {"recorded": 1, "prs": [number], "mentions_agent": entry["mentions_agent"]}
 
 
@@ -1184,7 +1183,7 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
     # so an older `resolved` event cannot override a later `unresolved` event.
     event_version: int | None = None
     if first_comment_id > 0 and ctx.action in ("resolved", "unresolved") and not ctx.sender_is_bot:
-        event_version = await asyncio.to_thread(
+        event_version = await store.to_thread(
             store.rincr,
             _thread_event_version_key(ctx.repo, number, first_comment_id),
             1,
@@ -1192,11 +1191,11 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
         )
     # Record activity first without marking dirty yet so a concurrent dirty sweep
     # cannot read pre-update finding state and clear the only dirty marker.
-    await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
+    await store.to_thread(record_pr_activity, ctx.repo, number, entry, dirty=False)
     finding_updated: dict[str, Any] | None = None
     if ctx.action == "resolved":
         if not ctx.sender_is_bot and await _actor_has_write_permission(ctx.repo, actor):
-            finding_updated = await asyncio.to_thread(
+            finding_updated = await store.to_thread(
                 _sync_thread_finding_state,
                 ctx.repo,
                 number,
@@ -1209,7 +1208,7 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
         # Mirror the resolved path: a bot must not reopen a resolved finding
         # (activity above is still recorded). Non-bot unresolved keeps its
         # existing behaviour (no write-permission gate), as before.
-        finding_updated = await asyncio.to_thread(
+        finding_updated = await store.to_thread(
             _sync_thread_finding_state,
             ctx.repo,
             number,
@@ -1219,7 +1218,7 @@ async def _pull_request_review_thread(ctx: EventContext) -> dict[str, Any]:
             event_version=event_version,
         )
     # Mark dirty AFTER the finding update completes so subsequent recomputes observe it.
-    await asyncio.to_thread(mark_dirty, ctx.repo, number)
+    await store.to_thread(mark_dirty, ctx.repo, number)
     out: dict[str, Any] = {"recorded": 1, "prs": [number]}
     if finding_updated:
         out["finding_updated"] = finding_updated
@@ -1264,7 +1263,7 @@ async def _check_suite(ctx: EventContext) -> dict[str, Any]:
         "sha": _str(suite, "head_sha"),
     }
     for number in prs:
-        await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry)
+        await store.to_thread(record_pr_activity, ctx.repo, number, entry)
     return {"recorded": len(prs), "prs": prs}
 
 
@@ -1283,7 +1282,7 @@ async def _check_run(ctx: EventContext) -> dict[str, Any]:
         "url": _str(run, "html_url"),
     }
     for number in prs:
-        await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry)
+        await store.to_thread(record_pr_activity, ctx.repo, number, entry)
     return {"recorded": len(prs), "prs": prs}
 
 
@@ -1295,7 +1294,7 @@ async def _status(ctx: EventContext) -> dict[str, Any]:
     sha = _str(ctx.payload, "sha")
     if not ctx.repo or not sha:
         return {"recorded": 0}
-    prs = await asyncio.to_thread(prs_for_head, ctx.repo, sha)
+    prs = await store.to_thread(prs_for_head, ctx.repo, sha)
     if not prs:
         return {"recorded": 0, "skipped": "unknown-head"}
     entry = {
@@ -1306,7 +1305,7 @@ async def _status(ctx: EventContext) -> dict[str, Any]:
         "url": _str(ctx.payload, "target_url"),
     }
     for number in prs:
-        await asyncio.to_thread(record_pr_activity, ctx.repo, number, entry)
+        await store.to_thread(record_pr_activity, ctx.repo, number, entry)
     return {"recorded": len(prs), "prs": prs}
 
 
@@ -1327,7 +1326,7 @@ async def _push(ctx: EventContext) -> dict[str, Any]:
     if invalidated:
         # Config is read from the base branch only; drop the cache so the next
         # review picks up the new rules.
-        await asyncio.to_thread(
+        await store.to_thread(
             store.rdelete,
             dm.repo_config_key(ctx.repo),
             dm.repo_config_absent_key(ctx.repo, default),

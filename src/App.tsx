@@ -52,19 +52,31 @@ import { useApp, type TabId } from "@/lib/store";
 import { nextTheme, themeLabel, useThemeEffect } from "@/lib/theme";
 import { tauriInvoke } from "@/lib/tauri";
 import { BrandMark } from "@/components/brand-mark";
-import { AgentsPage } from "@/pages/agents";
-import { AutoReviewPage } from "@/pages/auto-review";
-import { AutonomyPage } from "@/pages/autonomy";
-import { CloudSetupPage } from "@/pages/cloud-setup";
-import { IntegrationsPage } from "@/pages/integrations";
-import { MemoryPage } from "@/pages/memory";
-import { PrInboxPage } from "@/pages/pr-inbox";
-import { ProvidersPage } from "@/pages/providers";
-import { QuotaPage } from "@/pages/quota";
-import { ReviewPage } from "@/pages/review";
-import { IntelligencePage } from "@/pages/intelligence";
-import { RunsPage } from "@/pages/runs";
-import { SettingsPage } from "@/pages/settings";
+
+// Each tab page is its own chunk: the shell and active tab load first, and a
+// page module is only fetched the first time the user opens that tab.
+const AgentsPage = React.lazy(() => import("@/pages/agents").then((m) => ({ default: m.AgentsPage })));
+const AutoReviewPage = React.lazy(() => import("@/pages/auto-review").then((m) => ({ default: m.AutoReviewPage })));
+const AutonomyPage = React.lazy(() => import("@/pages/autonomy").then((m) => ({ default: m.AutonomyPage })));
+const CloudSetupPage = React.lazy(() => import("@/pages/cloud-setup").then((m) => ({ default: m.CloudSetupPage })));
+const IntegrationsPage = React.lazy(() => import("@/pages/integrations").then((m) => ({ default: m.IntegrationsPage })));
+const MemoryPage = React.lazy(() => import("@/pages/memory").then((m) => ({ default: m.MemoryPage })));
+const PrInboxPage = React.lazy(() => import("@/pages/pr-inbox").then((m) => ({ default: m.PrInboxPage })));
+const ProvidersPage = React.lazy(() => import("@/pages/providers").then((m) => ({ default: m.ProvidersPage })));
+const QuotaPage = React.lazy(() => import("@/pages/quota").then((m) => ({ default: m.QuotaPage })));
+const ReviewPage = React.lazy(() => import("@/pages/review").then((m) => ({ default: m.ReviewPage })));
+const IntelligencePage = React.lazy(() => import("@/pages/intelligence").then((m) => ({ default: m.IntelligencePage })));
+const RunsPage = React.lazy(() => import("@/pages/runs").then((m) => ({ default: m.RunsPage })));
+const SettingsPage = React.lazy(() => import("@/pages/settings").then((m) => ({ default: m.SettingsPage })));
+
+function PageLoading({ active = true }: { active?: boolean }) {
+  if (!active) return null;
+  return (
+    <div role="status" className="text-muted-foreground flex h-40 items-center justify-center text-xs">
+      Loading page…
+    </div>
+  );
+}
 
 interface TabDef {
   id: TabId;
@@ -320,8 +332,8 @@ function Topbar() {
   const def = TABS.find((t) => t.id === tab) ?? TABS[0];
 
   const reloadAll = async () => {
-    await checkBackend(false);
     await Promise.all([
+      checkBackend(false),
       loadConfig(),
       refreshAgents(),
       syncRuns(),
@@ -431,7 +443,7 @@ export function App() {
     void (async () => {
       await hydrateFromVault();
       if (cancelled) return;
-      const backendOk = await checkBackend(false);
+      const backendCheck = checkBackend(false);
       void loadConfig();
       void refreshAgents();
       void syncRuns();
@@ -451,6 +463,7 @@ export function App() {
         }
       }
 
+      const backendOk = await backendCheck;
       if (backendOk) {
         const [health] = await Promise.all([
           fetchAppHealth(),
@@ -515,7 +528,7 @@ export function App() {
               pages.map((p) =>
                 mountedTabs.has(p.id) || tab === p.id ? (
                   <ErrorBoundary key={p.id} label={p.label} active={tab === p.id}>
-                    {p.node}
+                    <React.Suspense fallback={<PageLoading active={tab === p.id} />}>{p.node}</React.Suspense>
                   </ErrorBoundary>
                 ) : null,
               )

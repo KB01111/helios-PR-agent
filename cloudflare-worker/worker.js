@@ -316,23 +316,33 @@ export async function replayParked(env, slot = 0) {
   // extra page is another list() against the free-tier budget).
   const names = [];
   let cursor;
-  for (let page = 0; page < KV_REPLAY_MAX_PAGES; page++) {
-    const listed = await env.PENDING.list({ prefix: "pending:", limit: KV_REPLAY_WINDOW, cursor });
-    names.push(...listed.keys.map((k) => k.name));
-    if (listed.list_complete !== false || !listed.cursor) break;
-    cursor = listed.cursor;
+  try {
+    for (let page = 0; page < KV_REPLAY_MAX_PAGES; page++) {
+      const listed = await env.PENDING.list({ prefix: "pending:", limit: KV_REPLAY_WINDOW, cursor });
+      names.push(...listed.keys.map((k) => k.name));
+      if (listed.list_complete !== false || !listed.cursor) break;
+      cursor = listed.cursor;
+    }
+  } catch (err) {
+    console.error(`could not list parked deliveries: ${err && err.name}`);
+    return { replayed: 0 };
   }
   if (!names.length) return { replayed: 0 };
   const start = (slot * KV_REPLAY_BATCH) % names.length;
   let replayed = 0;
   for (let i = 0; i < Math.min(KV_REPLAY_BATCH, names.length); i++) {
     const name = names[(start + i) % names.length];
-    const stored = await env.PENDING.get(name, "json");
-    if (!stored) continue;
-    const result = await forward(env, stored);
-    if (result === "retry") continue; // stays parked until it succeeds or its 24h TTL ends
-    await env.PENDING.delete(name);
-    replayed += result === "ok" ? 1 : 0;
+    try {
+      const stored = await env.PENDING.get(name, "json");
+      if (!stored) continue;
+      const result = await forward(env, stored);
+      if (result === "retry") continue; // stays parked until it succeeds or its 24h TTL ends
+      await env.PENDING.delete(name);
+      replayed += result === "ok" ? 1 : 0;
+    } catch (err) {
+      // One corrupt/unreadable entry must not block replaying the rest.
+      console.error(`could not replay parked delivery ${name}: ${err && err.name}`);
+    }
   }
   return { replayed };
 }
@@ -359,8 +369,14 @@ export async function sweepBackend(env) {
 
 export async function runCron(env, scheduledTime = Date.now()) {
   const minute = Math.floor(scheduledTime / 60000);
-  const parked =
-    minute % KV_REPLAY_EVERY_MIN === 0 ? await replayParked(env, minute / KV_REPLAY_EVERY_MIN) : { replayed: 0 };
+  let parked = { replayed: 0 };
+  if (minute % KV_REPLAY_EVERY_MIN === 0) {
+    try {
+      parked = await replayParked(env, minute / KV_REPLAY_EVERY_MIN);
+    } catch (err) {
+      console.error(`parked replay failed: ${err && err.name}`);
+    }
+  }
   const sweep = await sweepBackend(env);
   return { ...parked, ...sweep };
 }
