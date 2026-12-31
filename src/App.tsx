@@ -69,7 +69,8 @@ const IntelligencePage = React.lazy(() => import("@/pages/intelligence").then((m
 const RunsPage = React.lazy(() => import("@/pages/runs").then((m) => ({ default: m.RunsPage })));
 const SettingsPage = React.lazy(() => import("@/pages/settings").then((m) => ({ default: m.SettingsPage })));
 
-function PageLoading() {
+function PageLoading({ active = true }: { active?: boolean }) {
+  if (!active) return null;
   return (
     <div role="status" className="text-muted-foreground flex h-40 items-center justify-center text-xs">
       Loading page…
@@ -527,7 +528,7 @@ export function App() {
               pages.map((p) =>
                 mountedTabs.has(p.id) || tab === p.id ? (
                   <ErrorBoundary key={p.id} label={p.label} active={tab === p.id}>
-                    <React.Suspense fallback={<PageLoading />}>{p.node}</React.Suspense>
+                    <React.Suspense fallback={<PageLoading active={tab === p.id} />}>{p.node}</React.Suspense>
                   </ErrorBoundary>
                 ) : null,
               )

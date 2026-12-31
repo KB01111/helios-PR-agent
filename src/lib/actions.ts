@@ -104,13 +104,15 @@ export function agentList(data: any): Agent[] {
   return Array.isArray(raw) ? raw : [];
 }
 
+const guardKey = () => `${backendUrl()}|${dataEpochNow()}`;
+
 let agentsInFlight: Promise<Agent[] | null> | null = null;
-let agentsInFlightEpoch = -1;
+let agentsInFlightKey = "";
 
 export function refreshAgents(): Promise<Agent[] | null> {
-  const epoch = dataEpochNow();
-  if (agentsInFlight && agentsInFlightEpoch === epoch) return agentsInFlight;
-  agentsInFlightEpoch = epoch;
+  const key = guardKey();
+  if (agentsInFlight && agentsInFlightKey === key) return agentsInFlight;
+  agentsInFlightKey = key;
   agentsInFlight = (async () => {
     try {
       const list = agentList(await apiGet("/agents"));
@@ -121,19 +123,19 @@ export function refreshAgents(): Promise<Agent[] | null> {
       return null;
     }
   })().finally(() => {
-    if (agentsInFlightEpoch === epoch) agentsInFlight = null;
+    if (agentsInFlightKey === key) agentsInFlight = null;
   });
   return agentsInFlight;
 }
 
 /* ---------- runs ---------- */
 let runsInFlight: Promise<void> | null = null;
-let runsInFlightEpoch = -1;
+let runsInFlightKey = "";
 
 export function syncRuns(): Promise<void> {
-  const epoch = dataEpochNow();
-  if (runsInFlight && runsInFlightEpoch === epoch) return runsInFlight;
-  runsInFlightEpoch = epoch;
+  const key = guardKey();
+  if (runsInFlight && runsInFlightKey === key) return runsInFlight;
+  runsInFlightKey = key;
   runsInFlight = (async () => {
     const { setRuns, setRunsMsg, setRunsSyncError } = useApp.getState();
     setRunsMsg("Syncing runs…");
@@ -150,19 +152,19 @@ export function syncRuns(): Promise<void> {
       toastErr("Runs sync failed", errText(e, 200));
     }
   })().finally(() => {
-    if (runsInFlightEpoch === epoch) runsInFlight = null;
+    if (runsInFlightKey === key) runsInFlight = null;
   });
   return runsInFlight;
 }
 
 /* ---------- quota ---------- */
 let quotaInFlight: Promise<void> | null = null;
-let quotaInFlightEpoch = -1;
+let quotaInFlightKey = "";
 
 export function fetchQuota(): Promise<void> {
-  const epoch = dataEpochNow();
-  if (quotaInFlight && quotaInFlightEpoch === epoch) return quotaInFlight;
-  quotaInFlightEpoch = epoch;
+  const key = guardKey();
+  if (quotaInFlight && quotaInFlightKey === key) return quotaInFlight;
+  quotaInFlightKey = key;
   quotaInFlight = (async () => {
     const { setQuota, setRunsMsg } = useApp.getState();
     try {
@@ -181,7 +183,7 @@ export function fetchQuota(): Promise<void> {
       toastErr("Quota failed", errText(e, 200));
     }
   })().finally(() => {
-    if (quotaInFlightEpoch === epoch) quotaInFlight = null;
+    if (quotaInFlightKey === key) quotaInFlight = null;
   });
   return quotaInFlight;
 }

@@ -56,7 +56,7 @@ async function apiGetUncached<T>(path: string, base: string, timeoutMs: number):
 
 export function apiGet<T = any>(path: string, baseOverride?: string, timeoutMs = 15000): Promise<T> {
   const base = (baseOverride || backendUrl()).replace(/\/+$/, "");
-  const key = `${base}|${path}|${timeoutMs}`;
+  const key = `${base}|${apiToken()}|${path}|${timeoutMs}`;
   const pending = inflightGets.get(key);
   if (pending) return pending as Promise<T>;
   const req = apiGetUncached<T>(path, base, timeoutMs);

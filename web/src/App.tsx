@@ -402,7 +402,11 @@ function Shell({ me }: { me: Me }) {
   }, []);
   const summaryLoadedAt = useRef(Date.now());
   useEffect(() => {
-    if (summary.data) summaryLoadedAt.current = Date.now();
+    // Only a load that returned at least one value counts as fresh; an
+    // all-failed summary must retry on the next navigation.
+    if (summary.data && (summary.data.health || summary.data.analytics || summary.data.agents)) {
+      summaryLoadedAt.current = Date.now();
+    }
   }, [summary.data]);
   useEffect(() => {
     if (Date.now() - summaryLoadedAt.current >= 30_000) void summary.reload();

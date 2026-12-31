@@ -4602,7 +4602,10 @@ async def get_pull_readiness(owner: str, name: str, pr_number: int, request: Req
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
-    _require_tenant_repo(request, repo)
+    if _tenant_restricted(_tenant_ctx(request)):
+        await store.to_thread(_require_tenant_repo, request, repo)
+    else:
+        _require_tenant_repo(request, repo)
     report, findings, activity_stale, checks_rec = await asyncio.gather(
         asyncio.to_thread(merge_mod.get_stored_readiness, repo, pr_num),
         asyncio.to_thread(review_mod.list_pr_findings, repo, pr_num),

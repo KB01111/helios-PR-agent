@@ -117,14 +117,22 @@ if _REDIS_URL:
         # One module-level client/pool per process, shared by all requests.
         # redis-py clients are thread-safe. TLS is verified by default for
         # rediss://; never disable it here.
-        _REDIS = _redis_module.Redis.from_url(
-            _REDIS_URL,
-            decode_responses=True,
-            max_connections=8,  # small free-tier connection budget
-            socket_timeout=5,
-            socket_connect_timeout=5,
-            socket_keepalive=True,
-            health_check_interval=30,
+        # BlockingConnectionPool waits briefly for a free connection instead
+        # of raising "Too many connections" when concurrent requests outnumber
+        # the small free-tier connection budget.
+        from redis.connection import BlockingConnectionPool  # type: ignore
+
+        _REDIS = _redis_module.Redis(
+            connection_pool=BlockingConnectionPool.from_url(
+                _REDIS_URL,
+                decode_responses=True,
+                max_connections=8,  # small free-tier connection budget
+                timeout=5,
+                socket_timeout=5,
+                socket_connect_timeout=5,
+                socket_keepalive=True,
+                health_check_interval=30,
+            )
         )
     except Exception:  # pragma: no cover - import-time config error
         # Do not chain the original exception: it can contain the URL and
