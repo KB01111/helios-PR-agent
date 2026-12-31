@@ -21,7 +21,7 @@ import {
   Users,
   X,
 } from "@phosphor-icons/react";
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -85,6 +85,33 @@ const NAV: NavItem[] = [
 ];
 
 const NAV_SECTIONS: ("Review" | "Intelligence" | "Platform")[] = ["Review", "Intelligence", "Platform"];
+
+/** Keeps a failed lazy chunk (e.g. after a deploy) from blanking the whole shell. */
+class RouteErrorBoundary extends Component<
+  { resetKey: string; fallback?: ReactNode; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prev: { resetKey: string }) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: null });
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    if (this.props.fallback !== undefined) return this.props.fallback;
+    return (
+      <ErrorBox
+        error={`This page failed to load: ${this.state.error.message || "unknown error"}`}
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+}
 
 export default function App() {
   return (
@@ -701,36 +728,42 @@ function Shell({ me }: { me: Me }) {
 
         <main className="min-w-0 flex-1">
           <div key={path} className="animate-page-in mx-auto w-full max-w-[1360px] p-4 sm:p-6 lg:p-8">
-            <Suspense fallback={<PageSkeleton />}>
-              {isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}
-            </Suspense>
+            <RouteErrorBoundary resetKey={path}>
+              <Suspense fallback={<PageSkeleton />}>
+                {isCallback ? <GithubAppCallback /> : isPrDetail ? <PrDetailPage key={path} /> : active.page()}
+              </Suspense>
+            </RouteErrorBoundary>
           </div>
         </main>
       </div>
 
       {paletteOpen && (
-        <Suspense fallback={null}>
-          <CommandPalette
-            open
-            onClose={() => setPaletteOpen(false)}
-            repos={repos}
-            onOpenReviewPr={() => setReviewOpen(true)}
-            theme={theme}
-            setTheme={setTheme}
-          />
-        </Suspense>
+        <RouteErrorBoundary resetKey="palette" fallback={null}>
+          <Suspense fallback={null}>
+            <CommandPalette
+              open
+              onClose={() => setPaletteOpen(false)}
+              repos={repos}
+              onOpenReviewPr={() => setReviewOpen(true)}
+              theme={theme}
+              setTheme={setTheme}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
       )}
 
       {reviewOpen && (
-        <Suspense fallback={null}>
-          <ReviewPrDialog
-            open
-            onClose={() => setReviewOpen(false)}
-            repos={repos}
-            onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
-            onSettled={() => void summary.reload()}
-          />
-        </Suspense>
+        <RouteErrorBoundary resetKey="review-dialog" fallback={null}>
+          <Suspense fallback={null}>
+            <ReviewPrDialog
+              open
+              onClose={() => setReviewOpen(false)}
+              repos={repos}
+              onDone={(repo) => navigate(`/inbox?repo=${encodeURIComponent(repo)}`)}
+              onSettled={() => void summary.reload()}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
       )}
     </div>
   );

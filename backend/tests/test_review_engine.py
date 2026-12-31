@@ -2320,10 +2320,17 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
             return _FakeResp(201, {"id": 100})
         raise AssertionError((method, url))
 
-    empty_replies = iter([
-        json.dumps({"summary": "ok", "effort": 1, "file_table": [], "sequence_diagram": None}),
-        json.dumps({"findings": []}),
-    ])
+    walkthrough_21 = json.dumps({"summary": "ok", "effort": 1, "file_table": [], "sequence_diagram": None})
+    findings_21 = json.dumps({"findings": []})
+
+    async def llm_21(messages, _json_mode):
+        # Pass A and Pass B run concurrently; answer by prompt type, not call order.
+        system = messages[0]["content"]
+        if "PR walkthrough" in system:
+            return walkthrough_21
+        if '"findings": [' in system:
+            return findings_21
+        return json.dumps({"verdicts": []})
     res_unrec = asyncio.run(
         run_structured_review(
             {"id": "a", "name": "Bot"},
@@ -2336,7 +2343,7 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
                 "github_token": "tok",
             },
             github_client=_MockGitHubClient(unrec_gh),
-            llm_call=lambda m, j: asyncio.sleep(0, result=next(empty_replies)),
+            llm_call=llm_21,
         )
     )
     assert res_unrec["status"] == "completed"
@@ -2449,22 +2456,29 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
             return _FakeResp(201, {"id": 500})
         raise AssertionError((method, url))
 
-    p24_replies = iter([
-        json.dumps({"summary": "inc", "effort": 1, "file_table": [], "sequence_diagram": None}),
-        json.dumps({
-            "findings": [{
-                "file": "src/x.py",
-                "start_line": 2,
-                "end_line": 2,
-                "side": "RIGHT",
-                "severity": "major",
-                "category": "bug",
-                "title": "Unvalidated incremental finding",
-                "body": "Keep in summary only.",
-                "confidence": 0.9,
-            }]
-        }),
-    ])
+    walkthrough_24 = json.dumps({"summary": "inc", "effort": 1, "file_table": [], "sequence_diagram": None})
+    findings_24 = json.dumps({
+        "findings": [{
+            "file": "src/x.py",
+            "start_line": 2,
+            "end_line": 2,
+            "side": "RIGHT",
+            "severity": "major",
+            "category": "bug",
+            "title": "Unvalidated incremental finding",
+            "body": "Keep in summary only.",
+            "confidence": 0.9,
+        }]
+    })
+
+    async def llm_24(messages, _json_mode):
+        # Pass A and Pass B run concurrently; answer by prompt type, not call order.
+        system = messages[0]["content"]
+        if "PR walkthrough" in system:
+            return walkthrough_24
+        if '"findings": [' in system:
+            return findings_24
+        return json.dumps({"verdicts": []})
     res_24 = asyncio.run(
         run_structured_review(
             {"id": "a", "name": "Bot"},
@@ -2477,7 +2491,7 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
                 "github_token": "tok",
             },
             github_client=_MockGitHubClient(anchor_fail_gh),
-            llm_call=lambda m, j: asyncio.sleep(0, result=next(p24_replies)),
+            llm_call=llm_24,
         )
     )
     assert res_24["status"] == "completed"

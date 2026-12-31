@@ -77,8 +77,10 @@ async function request<T>(
           : `HTTP ${res.status}`;
     throw new ApiError(msg, res.status);
   }
-  if (method !== "GET" && typeof window !== "undefined") {
-    window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  if (method !== "GET") {
+    // Never let a GET that started before this mutation satisfy a later read.
+    inflightGets.clear();
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
   }
   return data as T;
 }

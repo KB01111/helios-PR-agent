@@ -12,6 +12,15 @@ const apiToken = () => useApp.getState().secrets.api;
 // call always reads fresh data.
 const inflightGets = new Map<string, Promise<unknown>>();
 
+// Bumped after a successful mutation so callers never join a GET that started
+// before the mutation landed.
+let dataEpoch = 0;
+export const dataEpochNow = () => dataEpoch;
+function markDataChanged() {
+  dataEpoch += 1;
+  inflightGets.clear();
+}
+
 function fetchOptions(extra?: RequestInit, timeoutMs = 15000): RequestInit {
   const opts: RequestInit = { ...(extra || {}) };
   if (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
@@ -83,6 +92,7 @@ export async function apiMut<T = any>(
   }
   if (raw !== undefined) {
     const d = parseJsonLoose(raw);
+    markDataChanged();
     return (d !== null ? d : raw) as T;
   }
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -100,6 +110,7 @@ export async function apiMut<T = any>(
   );
   if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
   const t = await r.text();
+  markDataChanged();
   return (t ? parseJsonLoose(t) : {}) as T;
 }
 

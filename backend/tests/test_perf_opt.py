@@ -30,31 +30,31 @@ def test_tenant_path_allowed_reads_agents_only_for_scoped_paths(monkeypatch):
     monkeypatch.setattr(main, "_visible_agents_sync", fake_visible)
     ctx = tenancy.TenantContext(tenant_id="org_a", role="admin", user_id="u1", legacy=False)
 
-    assert main._tenant_path_allowed(ctx, "/tenancy/me") is True
-    assert calls["n"] == 0
+    assert main._tenant_path_allowed(ctx, "/tenancy/me") is True  # nosec B101
+    assert calls["n"] == 0  # nosec B101
 
-    assert main._tenant_path_allowed(ctx, "/repos/acme/x/pulls/1/readiness") is True
-    assert calls["n"] == 1
+    assert main._tenant_path_allowed(ctx, "/repos/acme/x/pulls/1/readiness") is True  # nosec B101
+    assert calls["n"] == 1  # nosec B101
 
     cache: dict = {}
-    assert main._tenant_path_allowed(ctx, "/repos/acme/x/memory", agent_cache=cache) is True
-    assert calls["n"] == 2
-    assert cache["agents"][0]["id"] == "a1"
-    assert main._tenant_path_allowed(ctx, "/repos/acme/x/memory", agent_cache=cache) is True
-    assert calls["n"] == 2
+    assert main._tenant_path_allowed(ctx, "/repos/acme/x/memory", agent_cache=cache) is True  # nosec B101
+    assert calls["n"] == 2  # nosec B101
+    assert cache["agents"][0]["id"] == "a1"  # nosec B101
+    assert main._tenant_path_allowed(ctx, "/repos/acme/x/memory", agent_cache=cache) is True  # nosec B101
+    assert calls["n"] == 2  # nosec B101
 
 
 def test_diff_risk_and_numbered_rendering_are_cached():
     df = parse_unified_diff(DIFF).files[0]
-    assert df._risk_score is None and df._noisy is None and df._numbered is None
+    assert df._risk_score is None and df._noisy is None and df._numbered is None  # nosec B101
 
     first_score = file_risk_score(df)
-    assert file_risk_score(df) == first_score
-    assert df._risk_score == first_score and df._noisy is False
+    assert file_risk_score(df) == first_score  # nosec B101
+    assert df._risk_score == first_score and df._noisy is False  # nosec B101
 
     first_render = df.render_numbered()
-    assert df.render_numbered() is first_render
-    assert df._numbered is first_render
+    assert df.render_numbered() is first_render  # nosec B101
+    assert df._numbered is first_render  # nosec B101
 
 
 def test_fetch_linked_issues_runs_concurrently_and_preserves_order():
@@ -79,9 +79,9 @@ def test_fetch_linked_issues_runs_concurrently_and_preserves_order():
             return _Resp(int(url.rsplit("/", 1)[1]))
 
     out, missing = asyncio.run(publisher._fetch_linked_issues(_Client(), "acme/x", [3, 1, 2], "tok"))
-    assert [item["number"] for item in out] == [3, 1, 2]
-    assert missing == []
-    assert peak > 1
+    assert [item["number"] for item in out] == [3, 1, 2]  # nosec B101
+    assert missing == []  # nosec B101
+    assert peak > 1  # nosec B101
 
 
 def test_fact_check_batches_run_concurrently():
@@ -110,6 +110,6 @@ def test_fact_check_batches_run_concurrently():
     out = asyncio.run(factcheck.fact_check_findings(
         findings, parse_unified_diff(DIFF), llm=llm, extract_json=extract_json, stats=stats,
     ))
-    assert len(out) == 11
-    assert stats["fact_checked"] == 11
-    assert peak > 1
+    assert len(out) == 11  # nosec B101
+    assert stats["fact_checked"] == 11  # nosec B101
+    assert peak > 1  # nosec B101

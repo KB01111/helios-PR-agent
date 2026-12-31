@@ -1,4 +1,4 @@
-import { apiGet, apiMut, backendUrl } from "./api";
+import { apiGet, apiMut, backendUrl, dataEpochNow } from "./api";
 import { syncProviderToCloud } from "./cloud";
 import {
   defaultModelFor,
@@ -105,9 +105,12 @@ export function agentList(data: any): Agent[] {
 }
 
 let agentsInFlight: Promise<Agent[] | null> | null = null;
+let agentsInFlightEpoch = -1;
 
 export function refreshAgents(): Promise<Agent[] | null> {
-  if (agentsInFlight) return agentsInFlight;
+  const epoch = dataEpochNow();
+  if (agentsInFlight && agentsInFlightEpoch === epoch) return agentsInFlight;
+  agentsInFlightEpoch = epoch;
   agentsInFlight = (async () => {
     try {
       const list = agentList(await apiGet("/agents"));
@@ -118,16 +121,19 @@ export function refreshAgents(): Promise<Agent[] | null> {
       return null;
     }
   })().finally(() => {
-    agentsInFlight = null;
+    if (agentsInFlightEpoch === epoch) agentsInFlight = null;
   });
   return agentsInFlight;
 }
 
 /* ---------- runs ---------- */
 let runsInFlight: Promise<void> | null = null;
+let runsInFlightEpoch = -1;
 
 export function syncRuns(): Promise<void> {
-  if (runsInFlight) return runsInFlight;
+  const epoch = dataEpochNow();
+  if (runsInFlight && runsInFlightEpoch === epoch) return runsInFlight;
+  runsInFlightEpoch = epoch;
   runsInFlight = (async () => {
     const { setRuns, setRunsMsg, setRunsSyncError } = useApp.getState();
     setRunsMsg("Syncing runs…");
@@ -144,16 +150,19 @@ export function syncRuns(): Promise<void> {
       toastErr("Runs sync failed", errText(e, 200));
     }
   })().finally(() => {
-    runsInFlight = null;
+    if (runsInFlightEpoch === epoch) runsInFlight = null;
   });
   return runsInFlight;
 }
 
 /* ---------- quota ---------- */
 let quotaInFlight: Promise<void> | null = null;
+let quotaInFlightEpoch = -1;
 
 export function fetchQuota(): Promise<void> {
-  if (quotaInFlight) return quotaInFlight;
+  const epoch = dataEpochNow();
+  if (quotaInFlight && quotaInFlightEpoch === epoch) return quotaInFlight;
+  quotaInFlightEpoch = epoch;
   quotaInFlight = (async () => {
     const { setQuota, setRunsMsg } = useApp.getState();
     try {
@@ -172,7 +181,7 @@ export function fetchQuota(): Promise<void> {
       toastErr("Quota failed", errText(e, 200));
     }
   })().finally(() => {
-    quotaInFlight = null;
+    if (quotaInFlightEpoch === epoch) quotaInFlight = null;
   });
   return quotaInFlight;
 }

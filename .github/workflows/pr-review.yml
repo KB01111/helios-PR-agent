@@ -5,14 +5,6 @@ on:
   issue_comment:
     types: [created]
 
-concurrency:
-  # Keyed by PR number so a fresh push (or a fresh /command) cancels an
-  # in-flight run for the same PR instead of racing it -- otherwise rapid
-  # pushes burn through the user's own LLM quota on runs whose diff is
-  # already stale before the review is even posted.
-  group: ai-pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     # For issue_comment: only PR comments (not plain issues) starting with a
@@ -26,6 +18,12 @@ jobs:
         startsWith(github.event.comment.body, '/') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
       )
+    # Job-level concurrency so a bot comment that skips this job cannot cancel
+    # an in-flight review. A fresh push (or a fresh /command) still cancels a
+    # stale run for the same PR instead of racing it.
+    concurrency:
+      group: ai-pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
